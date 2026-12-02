@@ -1,6 +1,10 @@
 # DeepVariant quick start
 
-This is an explanation of how to use DeepVariant.
+This is an explanation of how to use DeepVariant. There are two ways to run this
+quickstart: a step-by-step process using Docker or Singularity (detailed below),
+and a
+[streamlined Nextflow pipeline](#running-with-the-deepvariant_nf-nextflow-pipeline)
+(`deepvariant_nf`) that automates data staging, variant calling, and evaluation.
 
 ## Background
 
@@ -97,9 +101,9 @@ ucsc.hg19.chr20.unittest.fasta.gz.gzi
 
 ### Model location (optional)
 
-Starting from r0.8, we put the model files inside the released Docker images.
-So there is no need to download model files anymore. If you want to find the
-model files of all releases, you can find them in our bucket on the Google Cloud
+Starting from r0.8, we put the model files inside the released Docker images. So
+there is no need to download model files anymore. If you want to find the model
+files of all releases, you can find them in our bucket on the Google Cloud
 Storage. You can view them in the browser:
 https://console.cloud.google.com/storage/browser/deepvariant/models/DeepVariant
 
@@ -135,8 +139,8 @@ sudo docker run \
 ```
 
 NOTE: If you want to look at all the commands being run, you can add
-`--dry_run=true` to the command above, which will print out all the commands
-but not execute them.
+`--dry_run=true` to the command above, which will print out all the commands but
+not execute them.
 
 This will generate 5 files and 1 directory in `${OUTPUT_DIR}`:
 
@@ -260,16 +264,64 @@ sudo docker run -it \
   -l chr20:10000000-10010000
 ```
 
-You should see output similar to the following.
+You can view the benchmarking summary with:
 
+```bash
+cat "${OUTPUT_DIR}/happy.output.summary.csv"
 ```
-Benchmarking Summary:
-Type Filter  TRUTH.TOTAL  TRUTH.TP  TRUTH.FN  QUERY.TOTAL  QUERY.FP  QUERY.UNK  FP.gt  FP.al  METRIC.Recall  METRIC.Precision  METRIC.Frac_NA  METRIC.F1_Score  TRUTH.TOTAL.TiTv_ratio  QUERY.TOTAL.TiTv_ratio  TRUTH.TOTAL.het_hom_ratio  QUERY.TOTAL.het_hom_ratio
-INDEL    ALL            4         4         0           13         0          9      0      0            1.0               1.0        0.692308              1.0                     NaN                     NaN                   0.333333                   1.000000
-INDEL   PASS            4         4         0           13         0          9      0      0            1.0               1.0        0.692308              1.0                     NaN                     NaN                   0.333333                   1.000000
-  SNP    ALL           44        44         0           60         0         16      0      0            1.0               1.0        0.266667              1.0                     1.2                1.307692                   0.333333                   0.395349
-  SNP   PASS           44        44         0           60         0         16      0      0            1.0               1.0        0.266667              1.0                     1.2                1.307692                   0.333333                   0.395349
+
+## Running with the `deepvariant_nf` nextflow pipeline
+
+You can also run DeepVariant and evaluate the results automatically using our
+[deepvariant-nf Nextflow pipeline](https://github.com/google/deepvariant/blob/r1.10/pipelines/deepvariant_nf/README.md).
+
+Running this pipeline requires
+[Nextflow](https://docs.seqera.io/nextflow/install). If executing locally,
+ensure [Docker](https://docs.docker.com/get-started/get-docker/) is also
+installed and running.
+
+Create a sample sheet (`quickstart.yaml`):
+
+```yaml
+uid: quickstart-wgs
+sample: NA12878
+bam: gs://deepvariant/quickstart-testdata/NA12878_S1.chr20.10_10p1mb.bam
+model_type: WGS
+ref: gs://deepvariant/quickstart-testdata/ucsc.hg19.chr20.unittest.fasta
+regions: "chr20:10,000,000-10,010,000"
+truth_vcf: gs://deepvariant/quickstart-testdata/test_nist.b37_chr20_100kbp_at_10mb.vcf.gz
+truth_bed: gs://deepvariant/quickstart-testdata/test_nist.b37_chr20_100kbp_at_10mb.bed
+docker_image: google/deepvariant:1.10.0
 ```
+
+Run the pipeline locally with Docker (or use `-profile gcs` to run on Google
+Cloud Batch):
+
+```bash
+NXF_VER=25.04.2 nextflow run pipelines/deepvariant_nf/deepvariant.nf \
+  -config pipelines/nextflow.config \
+  -profile local \
+  --sample_sheet quickstart.yaml \
+  --output_dir ./quickstart-nf-output
+```
+
+## Results
+
+After the pipeline completes, you can inspect the accuracy summary table in the
+output directory.
+
+```bash
+cat quickstart-nf-output/happy.summary.md
+```
+
+<!-- mdformat: keep-sorted start -->
+
+uid            | sample  | Type  | TRUTH.TOTAL | TRUTH.TP | TRUTH.FN | QUERY.TOTAL | QUERY.FP | Recall | Precision | F1_Score
+:------------- | :------ | :---- | ----------: | -------: | -------: | ----------: | -------: | -----: | --------: | -------:
+quickstart-wgs | NA12878 | INDEL | 4           | 4        | 0        | 13          | 0        | 1.0    | 1.0       | 1.0
+quickstart-wgs | NA12878 | SNP   | 44          | 44       | 0        | 60          | 0        | 1.0    | 1.0       | 1.0
+
+<!-- mdformat: keep-sorted end -->
 
 [BAM]: http://genome.sph.umich.edu/wiki/BAM
 [BWA]: https://academic.oup.com/bioinformatics/article/25/14/1754/225615/Fast-and-accurate-short-read-alignment-with

@@ -31,15 +31,16 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+
+from deepvariant.labeler import haplotype_labeler
+from deepvariant.protos import deepvariant_pb2
 from third_party.nucleus.io import fasta
 from third_party.nucleus.io import vcf
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.util import ranges
+from third_party.nucleus.util import struct_utils
 from third_party.nucleus.util import variant_utils
-
-from deepvariant.labeler import haplotype_labeler
-from deepvariant.protos import deepvariant_pb2
 
 
 def _test_variant(start=10, alleles=('A', 'C'), gt=None):
@@ -62,7 +63,7 @@ def _variants_from_grouped_positions(grouped_positions):
       [_test_variant(start=s) for s in starts] for starts in grouped_positions
   ]
   variants = [v for subgroup in groups for v in subgroup]
-  return variants, [(g, []) for g in groups]
+  return variants, [(g, [], False) for g in groups]
 
 
 def _make_labeler(
@@ -133,7 +134,7 @@ class HaplotypeLabelerClassUnitTest(parameterized.TestCase):
     # Because separation <= max_separation, all variants should be in a
     # single group.
     self.assertEqual(
-        [(variants, [])],
+        [(variants, [], False)],
         haplotype_labeler.group_variants(
             variants, [], max_separation=max_separation
         ),
@@ -143,7 +144,7 @@ class HaplotypeLabelerClassUnitTest(parameterized.TestCase):
   def test_group_variants_works_with_any_number_of_variants(self, n_variants):
     variants = [_test_variant(start=10 + i) for i in range(n_variants)]
     self.assertEqual(
-        [(variants, [])],
+        [(variants, [], False)],
         haplotype_labeler.group_variants(
             variants, [], max_group_size=n_variants, max_separation=n_variants
         ),
@@ -301,7 +302,7 @@ class HaplotypeLabelerClassUnitTest(parameterized.TestCase):
     self.assertEqual(
         [
             ([v.start for v in variant_group], [v.start for v in truth_group])
-            for variant_group, truth_group in actual
+            for variant_group, truth_group, _ in actual
         ],
         expected_positions,
     )
@@ -328,11 +329,11 @@ class HaplotypeLabelerClassUnitTest(parameterized.TestCase):
     # containing the grouped candidates and truth. The order they appear depends
     # on the truth_position, since our deletion starts at 10.
     if expected_together:
-      expected = [([deletion], [truth])]
+      expected = [([deletion], [truth], False)]
     elif truth_position < 10:
-      expected = [([], [truth]), ([deletion], [])]
+      expected = [([], [truth], False), ([deletion], [], False)]
     else:
-      expected = [([deletion], []), ([], [truth])]
+      expected = [([deletion], [], False), ([], [truth], False)]
 
     self.assertEqual(
         haplotype_labeler.group_variants([deletion], [truth], max_separation=1),
@@ -582,6 +583,94 @@ class HaplotypeLabelerClassUnitTest(parameterized.TestCase):
     region = ranges.make_range('20', 6299000, 6299999)
     self.assertIsNotNone(labeler.label_variants([], region))
 
+  def test_label_variants_complexity_split_tagging(self):
+    # Two nearby SNPs that would normally be labeled jointly. By setting
+    # max_gt_options_product=1, the second variant exceeds the limit and gets
+    # split into its own group (is_complexity_split=True). That group should
+    # have FALLBACK_LABELED=True tagged on its labeled variants.
+    candidates = [
+        _test_variant(start=10, alleles=('A', 'T')),
+        _test_variant(start=11, alleles=('A', 'C')),
+    ]
+    truths = [
+        _test_variant(start=10, alleles=('A', 'T'), gt=(0, 1)),
+        _test_variant(start=11, alleles=('A', 'C'), gt=(0, 1)),
+    ]
+
+    labeler = _make_labeler(
+        truths=truths,
+        ref_reader=fasta.InMemoryFastaReader([('20', 0, 'A' * 100)]),
+        # Force every variant beyond the first into its own complexity-split
+        # group by setting the product limit to 1.
+        max_gt_options_product=1,
+    )
+
+    labels = list(
+        labeler.label_variants(
+            candidates, region=ranges.make_range('20', 1, 100)
+        )
+    )
+
+    self.assertLen(labels, 2)
+    # First group is not complexity-split (it's the first group).
+    self.assertFalse(
+        struct_utils.get_bool_field(labels[0].variant.info, 'FALLBACK_LABELED')
+    )
+    # Second group was split off due to complexity.
+    self.assertTrue(
+        struct_utils.get_bool_field(labels[1].variant.info, 'FALLBACK_LABELED')
+    )
+
+  def test_label_variants_extreme_complexity_poly_a(self):
+    # 15 overlapping candidate variants mimicking the homopolymer
+    # chr6:99419170-99419191.
+    # They all share the same end coordinate (42) and have dense overlapping
+    # deletions.
+    # This creates a combinatorial explosion of product
+    # 3^13 * 6^2 = 57,395,628 combinations.
+    variants = [
+        _test_variant(
+            start=20, alleles=('A' * 22, 'A', 'G' + 'A' * 21)
+        ),  # product 6, end 42
+        _test_variant(start=21, alleles=('A' * 22, 'A')),  # end 43
+        _test_variant(start=22, alleles=('A' * 20, 'A')),  # end 42
+        _test_variant(start=25, alleles=('A' * 18, 'A')),  # end 43
+        _test_variant(
+            start=26, alleles=('A' * 16, 'A', 'A' * 15 + 'G')
+        ),  # product 6, end 42
+        _test_variant(start=27, alleles=('A' * 16, 'A')),  # end 43
+        _test_variant(start=31, alleles=('A' * 11, 'A')),  # end 42
+        _test_variant(start=33, alleles=('A' * 10, 'A')),  # end 43
+        _test_variant(start=35, alleles=('A' * 7, 'A')),  # end 42
+        _test_variant(start=36, alleles=('A' * 7, 'A')),  # end 43
+        _test_variant(start=37, alleles=('A' * 5, 'A')),  # end 42
+        _test_variant(start=39, alleles=('A' * 4, 'A')),  # end 43
+        _test_variant(start=41, alleles=('A', 'T')),  # end 42
+        _test_variant(start=41, alleles=('A', 'G')),  # end 42
+        _test_variant(start=41, alleles=('AA', 'T')),  # end 43
+    ]
+    truths = [
+        _test_variant(start=41, alleles=('A', 'T'), gt=(0, 1)),
+    ]
+
+    labeler = _make_labeler(
+        truths=truths,
+        max_separation=30,
+        ref_reader=fasta.InMemoryFastaReader([('20', 0, 'A' * 100)]),
+    )
+    region = ranges.make_range('20', 1, 100)
+
+    # Under the old code, this would HANG indefinitely because the
+    # 57M combinations are too expensive to enumerate.
+    # With the safety ceiling mocked to a small limit (1,000 iterations),
+    # the enumeration aborts quickly, and the fallback in label_variants
+    # assigns hom-ref genotypes gracefully.
+    with mock.patch.object(
+        haplotype_labeler, '_MAX_ENUMERATION_ITERATIONS', 1000
+    ):
+      result = list(labeler.label_variants(variants, region))
+    self.assertEqual(len(result), len(variants))
+
   @parameterized.parameters(
       # A single TP bi-allelic variant.
       dict(
@@ -818,6 +907,92 @@ class HaplotypeLabelerClassUnitTest(parameterized.TestCase):
     self.assertEqual(labeler.metrics.n_non_confident_candidate_variant_sites, 2)
     self.assertEqual(labeler.metrics.n_false_positive_sites, 1)
     self.assertEqual(labeler.metrics.n_false_positive_alleles, 1)
+
+  def test_unconfident_candidate_group_without_truths_fast_paths(self):
+    """Candidates with zero overlap with confident regions and no truth fast-paths."""
+    candidates = [
+        _test_variant(start=10),
+        _test_variant(start=12),
+        _test_variant(start=14),
+    ]
+    mock_ref_reader = mock.MagicMock()
+    mock_ref_reader.query.side_effect = AssertionError(
+        'ref_reader should not be queried on fast path'
+    )
+    labeler = _make_labeler(
+        truths=[],
+        confident_regions=ranges.RangeSet(
+            [ranges.make_range(candidates[0].reference_name, 100, 200)]
+        ),
+        ref_reader=mock_ref_reader,
+    )
+    labels = list(
+        labeler.label_variants(candidates, ranges.make_range('20', 0, 50))
+    )
+    self.assertLen(labels, 3)
+    for label in labels:
+      self.assertFalse(label.is_confident)
+      self.assertEqual(label.genotype, (0, 0))
+      self.assertEqual(tuple(label.variant.calls[0].genotype), (0, 0))
+    self.assertEqual(labeler.metrics.n_non_confident_candidate_variant_sites, 3)
+    mock_ref_reader.query.assert_not_called()
+
+  def test_confident_candidate_group_without_truths_fast_paths(self):
+    """Confident candidates with no truth variants fast-path as false positives."""
+    candidates = [
+        _test_variant(start=10),
+        _test_variant(start=12),
+        _test_variant(start=14),
+    ]
+    mock_ref_reader = mock.MagicMock()
+    mock_ref_reader.query.side_effect = AssertionError(
+        'ref_reader should not be queried on fast path'
+    )
+    labeler = _make_labeler(
+        truths=[],
+        confident_regions=ranges.RangeSet(
+            [ranges.make_range(candidates[0].reference_name, 0, 50)]
+        ),
+        ref_reader=mock_ref_reader,
+    )
+    labels = list(
+        labeler.label_variants(candidates, ranges.make_range('20', 0, 50))
+    )
+    self.assertLen(labels, 3)
+    for label in labels:
+      self.assertTrue(label.is_confident)
+      self.assertEqual(label.genotype, (0, 0))
+      self.assertEqual(tuple(label.variant.calls[0].genotype), (0, 0))
+    self.assertEqual(labeler.metrics.n_candidate_variant_sites, 3)
+    self.assertEqual(labeler.metrics.n_candidate_variant_alleles, 3)
+    self.assertEqual(labeler.metrics.n_false_positive_sites, 3)
+    self.assertEqual(labeler.metrics.n_false_positive_alleles, 3)
+    self.assertEqual(labeler.metrics.n_non_confident_candidate_variant_sites, 0)
+    mock_ref_reader.query.assert_not_called()
+
+  def test_candidate_group_without_truths_preserves_fallback_labeled(self):
+    """Complexity-split groups without truth variants preserve FALLBACK_LABELED tag."""
+    candidates = [_test_variant(start=10)]
+    labeler = _make_labeler(
+        truths=[],
+        confident_regions=ranges.RangeSet(
+            [ranges.make_range(candidates[0].reference_name, 0, 50)]
+        ),
+        ref_reader=fasta.InMemoryFastaReader([('20', 0, 'A' * 250)]),
+    )
+    with mock.patch.object(
+        haplotype_labeler,
+        'group_variants',
+        return_value=[(candidates, [], True)],
+    ):
+      labels = list(
+          labeler.label_variants(candidates, ranges.make_range('20', 0, 50))
+      )
+    self.assertLen(labels, 1)
+    self.assertEqual(labels[0].genotype, (0, 0))
+    self.assertTrue(
+        labels[0].variant.info['FALLBACK_LABELED'].values[0].bool_value
+    )
 
 
 class HaplotypeMatchTests(parameterized.TestCase):
@@ -1517,13 +1692,13 @@ class LabelExamplesTest(parameterized.TestCase):
         haplotype_labeler.genotype_options_for_variants(
             [_test_variant(1)], enum_type
         ),
-        [{(0, 0), (0, 1), (1, 1)}],
+        [[(0, 0), (0, 1), (1, 1)]],
     )
     self.assertEqual(
         haplotype_labeler.genotype_options_for_variants(
             [_test_variant(1, alleles=('A', 'C', 'G'))], enum_type
         ),
-        [{(0, 0), (0, 1), (1, 1), (0, 2), (1, 2), (2, 2)}],
+        [[(0, 0), (0, 1), (1, 1), (0, 2), (1, 2), (2, 2)]],
     )
 
   def test_genotype_options_for_variants_only_hom_ref(self):
@@ -2198,6 +2373,411 @@ class LabelExamplesTest(parameterized.TestCase):
             [0, 1],
         ],
     )
+
+
+class HaplotypeLabelerMismatchCasesTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      # Case 1: chr1:4639231 Truth(FN) REF=CT ALT=C,CTT GT=2|1  |
+      # chr1:4639231 Oracle(FP) REF=C ALT=CT GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=4639230, alleles=('CT', 'C', 'CTT'), gt=(2, 1)
+              )
+          ],
+          candidates=[_test_variant(start=4639230, alleles=('C', 'CT'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 2: chr1:7111885 Truth(FN) REF=CA ALT=C,CAA GT=1|2  |
+      # chr1:7111885 Oracle(FP) REF=C ALT=CA GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=7111884, alleles=('CA', 'C', 'CAA'), gt=(1, 2)
+              )
+          ],
+          candidates=[_test_variant(start=7111884, alleles=('C', 'CA'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 3: chr1:9380276 Truth(FN) REF=G ALT=A GT=1|0  |
+      # chr1:9380279 Oracle(FP) REF=G ALT=A GT=0/1
+      dict(
+          truths=[_test_variant(start=9380275, alleles=('G', 'A'), gt=(1, 0))],
+          candidates=[_test_variant(start=9380278, alleles=('G', 'A'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 4: chr1:9380279 Truth(FN) REF=GGAGGAA ALT=AGAGGAA,G GT=2|1  |
+      # chr1:9380279 Oracle(FP) REF=G ALT=A GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=9380278, alleles=('GGAGGAA', 'AGAGGAA', 'G'), gt=(2, 1)
+              )
+          ],
+          candidates=[_test_variant(start=9380278, alleles=('G', 'A'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 5: chr1:9470066 Truth(FN) REF=AAAGGAAGGAAGGAAGGAAGG
+      # ALT=A,AAAGGAAGGAAGGAAGGAAGGAAGGAAGG GT=2|1  |  chr1:9470066
+      # Oracle(FP) REF=A ALT=AAAGGAAGG GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=9470065,
+                  alleles=(
+                      'AAAGGAAGGAAGGAAGGAAGG',
+                      'A',
+                      'AAAGGAAGGAAGGAAGGAAGGAAGGAAGG',
+                  ),
+                  gt=(2, 1),
+              )
+          ],
+          candidates=[_test_variant(start=9470065, alleles=('A', 'AAAGGAAGG'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 6: chr1:10586628 Truth(FN) REF=CT ALT=C,CTT GT=2|1  |
+      # chr1:10586628 Oracle(FP) REF=C ALT=CT GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=10586627, alleles=('CT', 'C', 'CTT'), gt=(2, 1)
+              )
+          ],
+          candidates=[_test_variant(start=10586627, alleles=('C', 'CT'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 7: chr1:11427156 Truth(FN) REF=TTGTGTGTGTG ALT=T,TTGAG GT=2|1  |
+      # chr1:11427160 Oracle(FP) REF=GTGTGTG ALT=G GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=11427155,
+                  alleles=('TTGTGTGTGTG', 'T', 'TTGAG'),
+                  gt=(2, 1),
+              )
+          ],
+          candidates=[_test_variant(start=11427159, alleles=('GTGTGTG', 'G'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 8: chr1:14133377 Truth(FN)
+      # REF=AAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAG
+      # ALT=AAA,AAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAG GT=2|1  |
+      # chr1:14133377 Oracle(FP) REF=AAAAGAAAG ALT=A GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=14133376,
+                  alleles=(
+                      'AAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAG',
+                      'AAA',
+                      'AAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAGAAAG',
+                  ),
+                  gt=(2, 1),
+              )
+          ],
+          candidates=[
+              _test_variant(start=14133376, alleles=('AAAAGAAAG', 'A'))
+          ],
+          expected_genotype=(0, 0),
+      ),
+      # Case 9: chr1:14149099 Truth(FN) REF=C ALT=T GT=0|1  |
+      # chr1:14149104 Oracle(FP) REF=C ALT=CTTTT GT=0/1
+      dict(
+          truths=[_test_variant(start=14149098, alleles=('C', 'T'), gt=(0, 1))],
+          candidates=[_test_variant(start=14149103, alleles=('C', 'CTTTT'))],
+          expected_genotype=(0, 0),
+      ),
+      # Case 10: chr1:14149102 Truth(FN) REF=TCC ALT=T,TCCTTTT GT=2|1  |
+      # chr1:14149104 Oracle(FP) REF=C ALT=CTTTT GT=0/1
+      dict(
+          truths=[
+              _test_variant(
+                  start=14149101, alleles=('TCC', 'T', 'TCCTTTT'), gt=(2, 1)
+              )
+          ],
+          candidates=[_test_variant(start=14149103, alleles=('C', 'CTTTT'))],
+          expected_genotype=(0, 0),
+      ),
+  )
+  def test_representation_mismatch(self, truths, candidates, expected_genotype):
+    # This test proves that the haplotype_labeler algorithm confidently assigns
+    # labels to variants that have representation mismatches with the truth,
+    # causing downstream hap.py evaluation failures (FN for Truth, FP for
+    # Query).
+
+    start = min(v.start for v in truths + candidates) - 100
+    end = max(v.end for v in truths + candidates) + 100
+
+    ref_bases = bytearray(b'A' * (end - start))
+    for v in truths + candidates:
+      v_start_idx = v.start - start
+      for i, b in enumerate(v.reference_bases.encode('utf-8')):
+        ref_bases[v_start_idx + i] = b
+
+    ref_reader = fasta.InMemoryFastaReader(
+        [('20', start, ref_bases.decode('utf-8'))]
+    )
+
+    labeler = _make_labeler(
+        truths=truths,
+        max_separation=100,
+        ref_reader=ref_reader,
+    )
+    region = ranges.make_range('20', start, end)
+
+    result = list(labeler.label_variants(candidates, region))
+    self.assertLen(result, len(candidates))
+
+    for label in result:
+      self.assertTrue(label.is_confident)
+      if label.variant.start == candidates[0].start:
+        # We assert that it assigns (0, 0), but the test will fail because
+        # haplotype_labeler incorrectly assigns the FP genotype (0, 1).
+        self.assertEqual(
+            tuple(label.variant.calls[0].genotype), expected_genotype
+        )
+
+
+class HaplotypeLabelerInternalHelpersTest(parameterized.TestCase):
+
+  def test_is_partial_representation_cases(self):
+    # Case 1: Same start, different REF -> True
+    candidate = _test_variant(start=10, alleles=('A', 'C'))
+    truth = _test_variant(start=10, alleles=('AT', 'A'))
+    self.assertTrue(
+        haplotype_labeler._is_partial_representation(candidate, truth)
+    )
+
+    # Case 2: Same start, same REF (subset of ALT alleles) -> False
+    candidate = _test_variant(start=10, alleles=('A', 'C'))
+    truth = _test_variant(start=10, alleles=('A', 'C', 'G'))
+    self.assertFalse(
+        haplotype_labeler._is_partial_representation(candidate, truth)
+    )
+
+    # Case 3: Candidate starts within truth reference span -> True
+    candidate = _test_variant(start=12, alleles=('A', 'C'))
+    truth = _test_variant(start=10, alleles=('AAAA', 'A'))
+    # truth.start=10, candidate.start=12, truth.end=14. 10 < 12 < 14.
+    self.assertTrue(
+        haplotype_labeler._is_partial_representation(candidate, truth)
+    )
+
+    # Case 4: Candidate starts before truth, but overlaps
+    # (covers line 1269) -> False
+    candidate = _test_variant(start=8, alleles=('AAA', 'C'))  # end=11
+    truth = _test_variant(start=10, alleles=('AAAA', 'A'))  # end=14
+    # Overlaps because 8 < 14 and 10 < 11.
+    # candidate.start (8) != truth.start (10)
+    # truth.start < candidate.start < truth.end (10 < 8 < 14) is False.
+    # Should fall through to line 1269.
+    self.assertFalse(
+        haplotype_labeler._is_partial_representation(candidate, truth)
+    )
+
+  def test_demote_partial_matches_returns_same_instance_if_no_changes(self):
+    # Setup a degraded truth at pos 10
+    truth = _test_variant(start=10, alleles=('A', 'C'), gt=(1, 1))
+    # Setup a candidate at pos 100 (no overlap)
+    candidate = _test_variant(start=100, alleles=('A', 'C'))
+
+    match = haplotype_labeler.HaplotypeMatch(
+        haplotypes=['A'],
+        candidates=[candidate],
+        candidate_genotypes=[(0, 1)],
+        truths=[truth],
+        truth_genotypes=[(0, 1)],  # Degraded
+    )
+
+    result = haplotype_labeler._demote_partial_matches(match)
+    # Asserts identity to kill changed=True mutant.
+    self.assertIs(result, match)
+
+  def test_demote_partial_matches_returns_new_instance_if_changed(self):
+    # Setup a degraded truth at pos 10
+    truth = _test_variant(start=10, alleles=('AAAA', 'A'), gt=(1, 1))  # end=14
+    # Setup an overlapping candidate at pos 12 (starts inside)
+    candidate = _test_variant(start=12, alleles=('AA', 'C'))  # end=14
+
+    match = haplotype_labeler.HaplotypeMatch(
+        haplotypes=['AAAA'],
+        candidates=[candidate],
+        candidate_genotypes=[(0, 1)],
+        truths=[truth],
+        truth_genotypes=[(0, 1)],  # Degraded
+    )
+
+    result = haplotype_labeler._demote_partial_matches(match)
+    self.assertIsNot(result, match)
+    self.assertEqual(result.candidate_genotypes, [(0, 0)])  # Genotype demoted
+
+  def test_select_best_haplotype_match_determinism(self):
+    candidate = _test_variant(start=10, alleles=('C', 'CT', 'CTT'))
+
+    # Match 1: GT 1/1 -> candidate_genotypes=[(1, 1)]
+    match1 = haplotype_labeler.HaplotypeMatch(
+        haplotypes=['CT', 'CT'],
+        candidates=[candidate],
+        candidate_genotypes=[(1, 1)],
+        truths=[],
+        truth_genotypes=[],
+    )
+
+    # Match 2: GT 0/2 -> candidate_genotypes=[(0, 2)]
+    match2 = haplotype_labeler.HaplotypeMatch(
+        haplotypes=['C', 'CTT'],
+        candidates=[candidate],
+        candidate_genotypes=[(0, 2)],
+        truths=[],
+        truth_genotypes=[],
+    )
+
+    # Both have 0 FN, 0 FP, 1 TP (match_metrics = (0, 0, 1))
+    self.assertEqual(match1.match_metrics, (0, 0, 1))
+    self.assertEqual(match2.match_metrics, (0, 0, 1))
+
+    # Since (0, 2) < (1, 1), match2 should always be selected as it is
+    # lexicographically smaller.
+
+    # Order 1: [match1, match2]
+    best1 = haplotype_labeler.select_best_haplotype_match([match1, match2])
+    self.assertEqual(best1.candidate_genotypes, [(0, 2)])
+
+    # Order 2: [match2, match1]
+    best2 = haplotype_labeler.select_best_haplotype_match([match2, match1])
+    self.assertEqual(best2.candidate_genotypes, [(0, 2)])
+
+
+def _phased_truth(start, alleles, gt):
+  """Returns a truth variant with a phased genotype."""
+  variant = _test_variant(start=start, alleles=alleles, gt=gt)
+  variant.calls[0].is_phased = True
+  return variant
+
+
+class HaplotypeLabelerPhasingTest(parameterized.TestCase):
+  """Tests for use_phasing (--haplotype_labeler_use_phasing)."""
+
+  REF = haplotype_labeler.ReferenceRegion('ACGTACGTAC', start=0)
+
+  @parameterized.parameters(
+      dict(gt=(0, 1), is_phased=True, allele_index=1, expected=2),
+      dict(gt=(1, 0), is_phased=True, allele_index=1, expected=1),
+      dict(gt=(1, 2), is_phased=True, allele_index=2, expected=2),
+      dict(gt=(1, 1), is_phased=True, allele_index=1, expected=0),
+      dict(gt=(0, 1), is_phased=True, allele_index=0, expected=0),
+      dict(gt=(0, 1), is_phased=False, allele_index=1, expected=0),
+  )
+  def test_truth_allele_phase(self, gt, is_phased, allele_index, expected):
+    truth = _test_variant(start=2, alleles=('G', 'T', 'C'), gt=gt)
+    truth.calls[0].is_phased = is_phased
+    self.assertEqual(
+        haplotype_labeler._truth_allele_phase(truth, allele_index), expected
+    )
+
+  def test_extend_haplotypes_with_phases_drops_conflicts(self):
+    prefixes = [{('A', 1), ('C', 2)}]
+    suffixes = {('G', 1), ('T', 2)}
+    self.assertEqual(
+        list(haplotype_labeler.extend_haplotypes(prefixes, suffixes)),
+        [{('AG', 1), ('CT', 2)}],
+    )
+
+  @parameterized.named_parameters(
+      # Non-overlapping SNPs (G->T at 2, G->C at 6): filtered in
+      # _extend_phased_haplotypes.
+      dict(
+          testcase_name='trans',
+          truths=[
+              _phased_truth(2, ('G', 'T'), (0, 1)),
+              _phased_truth(6, ('G', 'C'), (1, 0)),
+          ],
+          trans=frozenset({'ACTTACGTAC', 'ACGTACCTAC'}),
+          cis=frozenset({'ACTTACCTAC', 'ACGTACGTAC'}),
+          cis_allowed=False,
+      ),
+      # Both on haplotype 2. Only opposite sides on one haplotype are
+      # forbidden, so trans is still enumerated (documented limitation).
+      dict(
+          testcase_name='cis',
+          truths=[
+              _phased_truth(2, ('G', 'T'), (0, 1)),
+              _phased_truth(6, ('G', 'C'), (0, 1)),
+          ],
+          trans=frozenset({'ACTTACGTAC', 'ACGTACCTAC'}),
+          cis=frozenset({'ACTTACCTAC', 'ACGTACGTAC'}),
+          cis_allowed=True,
+      ),
+      # Overlapping variants (GTA->GA at 2..5 and A->C at 4..5) stay in one
+      # group, so the opposite-phase cis pair is filtered inside
+      # all_diploid_haplotypes.
+      dict(
+          testcase_name='overlapping_trans',
+          truths=[
+              _phased_truth(2, ('GTA', 'GA'), (0, 1)),
+              _phased_truth(4, ('A', 'C'), (1, 0)),
+          ],
+          trans=frozenset({'ACGACGTAC', 'ACGTCCGTAC'}),
+          cis=frozenset({'ACGCCGTAC', 'ACGTACGTAC'}),
+          cis_allowed=False,
+      ),
+  )
+  def test_enumerate_truth_follows_phased_genotypes(
+      self, truths, trans, cis, cis_allowed
+  ):
+    unphased = haplotype_labeler.enumerate_all_possible_haplotypes(
+        truths, self.REF, haplotype_labeler.EnumerationType.TRUTH
+    )
+    phased = haplotype_labeler.enumerate_all_possible_haplotypes(
+        truths,
+        self.REF,
+        haplotype_labeler.EnumerationType.TRUTH,
+        use_phasing=True,
+    )
+    # TRUTH enumeration also includes false-negative genotypes, so only check
+    # the two configurations with both variants present.
+    self.assertContainsSubset({trans, cis}, set(unphased))
+    self.assertIn(trans, phased)
+    self.assertEqual(cis in phased, cis_allowed)
+
+  def test_phasing_breaks_tie_in_repeat(self):
+    # Real case from HG002 chr21 (internal). Truth: T>TAAAAA at 22924334
+    # (1|0) and A>AATATAT at 22924347 (0|1), in a poly-A run followed by an AT
+    # repeat. Without phasing, truth also enumerates the cis pair (both indels
+    # on one haplotype, reference on the other). Candidates TAAAA + AAATATAT
+    # on one haplotype spell the same pair, and ((0, 1), (0, 1)) wins by
+    # smaller allele indices. With phasing, truth only enumerates the trans
+    # pair, which only ((0, 2), (0, 3)) (TAAAAA + AATATAT) spells.
+    ref_start = 22924299
+    ref_bases = (
+        'CTGCATTCTAGCCTGGGTGACAGTGAGACTCCATCTAAAAAAAAAAAAAATATATATATATAT'
+        'ATATATACACACACACACATATATATATGTTTGACACCAAAATGAATAAGACAGTATG'
+    )
+    ref_reader = fasta.InMemoryFastaReader([('20', ref_start, ref_bases)])
+    region = ranges.make_range('20', ref_start, ref_start + len(ref_bases))
+    candidates = [
+        _test_variant(start=22924334, alleles=('T', 'TAAAA', 'TAAAAA')),
+        _test_variant(
+            start=22924347, alleles=('A', 'AAATATAT', 'AATAT', 'AATATAT')
+        ),
+    ]
+    truths = [
+        _phased_truth(22924334, ('T', 'TAAAAA'), (1, 0)),
+        _phased_truth(22924347, ('A', 'AATATAT'), (0, 1)),
+    ]
+    unphased_labeler = _make_labeler(truths=truths, ref_reader=ref_reader)
+    self.assertFalse(unphased_labeler.use_phasing)
+    unphased = list(unphased_labeler.label_variants(candidates, region))
+    phased = list(
+        _make_labeler(
+            truths=truths, ref_reader=ref_reader, use_phasing=True
+        ).label_variants(candidates, region)
+    )
+    # Without phasing: TAAAA and AAATATAT. With phasing: the alleles that the
+    # truth VCF lists, TAAAAA and AATATAT.
+    self.assertEqual([l.genotype for l in unphased], [(0, 1), (0, 1)])
+    self.assertEqual([l.genotype for l in phased], [(0, 2), (0, 3)])
 
 
 if __name__ == '__main__':

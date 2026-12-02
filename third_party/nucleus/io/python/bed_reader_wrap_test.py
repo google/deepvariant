@@ -26,21 +26,15 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for bed_reader CLIF python wrappers."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+"""Tests for bed_reader python wrappers."""
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from third_party.nucleus.io import clif_postproc
 from third_party.nucleus.io.python import bed_reader
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.protos import bed_pb2
 from third_party.nucleus.protos import range_pb2
 from third_party.nucleus.testing import test_utils
-
 
 class BedReaderTest(parameterized.TestCase):
 
@@ -73,7 +67,7 @@ class BedReaderTest(parameterized.TestCase):
     with bed_reader.BedReader.from_file(self.bed, self.options) as reader:
       self.assertEqual(reader.header.num_fields, 12)
       iterable = reader.iterate()
-      self.assertIsInstance(iterable, clif_postproc.WrappedCppIterable)
+      self.assertIsInstance(iterable, bed_reader.BedIterable)
       actual = list(iterable)
       self.assertLen(actual, 2)
       self.assertEqual(actual[0], self.first)
@@ -84,7 +78,7 @@ class BedReaderTest(parameterized.TestCase):
     self.assertEqual(zreader.header.num_fields, 12)
     with zreader:
       ziterable = zreader.iterate()
-      self.assertIsInstance(ziterable, clif_postproc.WrappedCppIterable)
+      self.assertIsInstance(ziterable, bed_reader.BedIterable)
       zactual = list(ziterable)
       self.assertLen(zactual, 2)
       self.assertEqual(zactual[0], self.first)
@@ -98,7 +92,15 @@ class BedReaderTest(parameterized.TestCase):
       query = reader.query(r)
       line = next(query)
       self.assertEqual(line, self.query_record)
-      self.assertIsInstance(query, clif_postproc.WrappedCppIterable)
+      self.assertIsInstance(query, bed_reader.BedIterable)
+
+  def test_bed_query_range_struct(self):
+    with bed_reader.BedReader.from_file(self.bed_tabix, self.options) as reader:
+      r = range_struct.RangeStruct('chr2', 19, 31)
+      query = reader.query(r)
+      line = next(query)
+      self.assertEqual(line, self.query_record)
+      self.assertIsInstance(query, bed_reader.BedIterable)
 
   def test_from_file_raises_with_missing_bed(self):
     # TODO: OpError exception not propagated.
@@ -121,7 +123,6 @@ class BedReaderTest(parameterized.TestCase):
     self.assertIsNotNone(next(iterable))
     with self.assertRaises(ValueError):
       list(iterable)
-
 
 if __name__ == '__main__':
   absltest.main()

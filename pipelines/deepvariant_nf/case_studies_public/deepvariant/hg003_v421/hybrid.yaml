@@ -1,0 +1,16 @@
+# DeepVariant Release Case Studies — Hybrid PacBio + Illumina (HG003, GIAB v4.2.1)
+
+# Hybrid (PacBio + Illumina)
+uid: hybrid-pacbio-illumina
+sample: HG003
+bam: gs://deepvariant/hybrid-case-study-testdata/HG003_hybrid_35x_ilmn_35x_pacb.grch38.phased.bam
+model_type: HYBRID_PACBIO_ILLUMINA
+model: ''
+truth_vcf: gs://deepvariant/case-study-testdata/HG003_GRCh38_1_22_v4.2.1_benchmark.vcf.gz
+truth_bed: gs://deepvariant/case-study-testdata/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed
+docker_image: google/deepvariant:1.10.0
+regions: ''
+ref: gs://deepvariant/case-study-testdata/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna
+# For male samples.
+haploid_contigs: 'chrX,chrY'
+par_regions_bed: 'gs://deepvariant/case-study-testdata/GRCh38_PAR.bed'

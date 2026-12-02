@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 namespace learning {
 namespace genomics {
@@ -44,9 +45,10 @@ namespace deepvariant {
 void StrandChannel::FillReadBase(std::vector<unsigned char>& data, int col,
                                  char read_base, char ref_base,
                                  int base_quality, const Read& read,
-                                 int read_index, const DeepVariantCall& dv_call,
+                                 int read_index,
+                                 const DeepVariantCallStruct& dv_call,
                                  const std::vector<std::string>& alt_alleles) {
-  is_forward_strand_ = !read.alignment().position().reverse_strand();
+  is_forward_strand_ = !read.alignment.position.reverse_strand;
   data[col] = static_cast<std::uint8_t>(StrandColor(is_forward_strand_));
 }
 

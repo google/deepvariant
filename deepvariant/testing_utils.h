@@ -33,18 +33,14 @@
 #define LEARNING_GENOMICS_DEEPVARIANT_TESTING_UTILS_H_
 
 #include <cstdint>
-
-#include "absl/strings/string_view.h"
-#include "absl/types/span.h"
-#endif  // LEARNING_GENOMICS_DEEPVARIANT_TESTING_UTILS_H_
-
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "deepvariant/pileup_image_native.h"
 #include "deepvariant/protos/deepvariant.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/testing/test_utils.h"
@@ -62,17 +58,16 @@ inline constexpr int64_t kStart = 10;
 
 // Creates reference contig from a given sequence. This is useful to create
 // InMemoryReferenceReader for testing purposes.
-void CreateTestSeq(const std::string& name, int pos_in_fasta,
-                   int range_start, int range_end,
-                   const std::string& bases,
+void CreateTestSeq(const std::string& name, int pos_in_fasta, int range_start,
+                   int range_end, const std::string& bases,
                    std::vector<nucleus::genomics::v1::ContigInfo>* contigs,
                    std::vector<nucleus::genomics::v1::ReferenceSequence>* seqs);
 
 // Creates Read proto.
-nucleus::genomics::v1::Read MakeRead(
-    absl::string_view chromosome, int start, const std::string& bases,
-    absl::Span<const std::string> cigar_elements, absl::string_view read_name,
-    int hp_tag = -1);
+nucleus::ReadStruct MakeRead(absl::string_view chromosome, int start,
+                             const std::string& bases,
+                             absl::Span<const std::string> cigar_elements,
+                             absl::string_view read_name, int hp_tag = -1);
 
 // Creates a simple variant for unit testing.
 nucleus::genomics::v1::Variant MakeVariant(
@@ -87,9 +82,10 @@ std::unique_ptr<ImageRow> MakeImageRow(
     absl::Span<const std::vector<unsigned char>> data, int width,
     int num_channels);
 
-PileupImageOptions MakeDefaultPileupImageOptions(int width,
-                                                 int height,
+PileupImageOptions MakeDefaultPileupImageOptions(int width, int height,
                                                  int ref_band_height);
 }  // namespace deepvariant
 }  // namespace genomics
 }  // namespace learning
+
+#endif  // LEARNING_GENOMICS_DEEPVARIANT_TESTING_UTILS_H_

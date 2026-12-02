@@ -33,7 +33,7 @@ from third_party.nucleus.util import variant_utils
 from third_party.nucleus.util import vcf_constants
 
 # Current release version of DeepVariant.
-DEEP_VARIANT_VERSION = '1.10.0'
+DEEP_VARIANT_VERSION = '1.11.0'
 
 # FILTER field IDs.
 DEEP_VARIANT_PASS = 'PASS'
@@ -42,12 +42,15 @@ DEEP_VARIANT_QUAL_FILTER = 'LowQual'
 DEEP_VARIANT_NO_CALL = 'NoCall'
 DEEP_VARIANT_GERMLINE = 'GERMLINE'
 DEEP_VARIANT_PON = 'PON'
+DEEP_VARIANT_RESCUED = 'RESCUED'
 
 # FORMAT field IDs.
 DEEP_VARIANT_MIN_DP_FORMAT = 'MIN_DP'
 DEEP_VARIANT_MED_DP_FORMAT = 'MED_DP'
 DEEP_VARIANT_VAF_FORMAT = 'VAF'
 DEEP_VARIANT_MODEL_ID_FORMAT = 'MID'
+DEEP_VARIANT_AD_HP1_FORMAT = 'AD_HP1'
+DEEP_VARIANT_AD_HP2_FORMAT = 'AD_HP2'
 
 # Genotype codes:
 UNCALLED_GENOTYPE = -1
@@ -72,7 +75,7 @@ SOMATIC_FORMAT_FIELDS = [
     ),
     variants_pb2.VcfFormatInfo(
         id='NAF',
-        number='R',
+        number='A',
         type=vcf_constants.FLOAT_TYPE,
         description='VAF of ALT alleles in the normal sample.',
     ),
@@ -132,6 +135,18 @@ def deepvariant_header(
           type='Float',
           description='Variant allele fractions.',
       ),
+      variants_pb2.VcfFormatInfo(
+          id=DEEP_VARIANT_AD_HP1_FORMAT,
+          number='R',
+          type='Integer',
+          description='Allele depths for HP1 reads.',
+      ),
+      variants_pb2.VcfFormatInfo(
+          id=DEEP_VARIANT_AD_HP2_FORMAT,
+          number='R',
+          type='Integer',
+          description='Allele depths for HP2 reads.',
+      ),
       vcf_constants.reserved_format_field('PL'),
       vcf_constants.reserved_format_field('PS'),
       vcf_constants.reserved_format_field('MF'),
@@ -174,26 +189,43 @@ def deepvariant_header(
   if include_somatic_fields:
     formats.extend(SOMATIC_FORMAT_FIELDS)
 
+  filters = [
+      vcf_constants.reserved_filter_field(DEEP_VARIANT_PASS),
+      variants_pb2.VcfFilterInfo(
+          id=DEEP_VARIANT_REF_FILTER,
+          description='Genotyping model thinks this site is reference.',
+      ),
+      variants_pb2.VcfFilterInfo(
+          id=DEEP_VARIANT_QUAL_FILTER,
+          description=(
+              'Confidence in this variant being real is below '
+              'calling threshold.'
+          ),
+      ),
+      variants_pb2.VcfFilterInfo(
+          id=DEEP_VARIANT_NO_CALL,
+          description=(
+              'Site has insufficient depth or low confidence resulting in no'
+              ' call.'
+          ),
+      ),
+  ]
+  if include_somatic_fields:
+    filters.append(
+        variants_pb2.VcfFilterInfo(
+            id=DEEP_VARIANT_RESCUED,
+            description=(
+                'Rescued somatic tandem duplication: insertion matching'
+                ' adjacent reference (exact match >= 5bp, or near match'
+                ' > 10bp with >= 70% similarity) with high tumor VAF and'
+                ' zero normal alt allele depth (NAD alt = 0).'
+            ),
+        )
+    )
+
   return variants_pb2.VcfHeader(
       fileformat='VCFv4.2',
-      filters=[
-          vcf_constants.reserved_filter_field(DEEP_VARIANT_PASS),
-          variants_pb2.VcfFilterInfo(
-              id=DEEP_VARIANT_REF_FILTER,
-              description='Genotyping model thinks this site is reference.',
-          ),
-          variants_pb2.VcfFilterInfo(
-              id=DEEP_VARIANT_QUAL_FILTER,
-              description=(
-                  'Confidence in this variant being real is below '
-                  'calling threshold.'
-              ),
-          ),
-          variants_pb2.VcfFilterInfo(
-              id=DEEP_VARIANT_NO_CALL,
-              description='Site has depth=0 resulting in no call.',
-          ),
-      ],
+      filters=filters,
       infos=info_fields,
       formats=formats,
       contigs=contigs,

@@ -33,6 +33,11 @@
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
 #include <pybind11/pybind11.h>
+
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
+#include "third_party/nucleus/platform/types.h"
+#include "third_party/nucleus/util/proto_ptr.h"
 #endif
 
 #include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
@@ -42,10 +47,60 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(utils, m) {
   using namespace ::nucleus;
-  m.def("read_end", &ReadEndPython, py::arg("read"));
-  m.def("read_range", &ReadRangePython, py::arg("read"), py::arg("range_pb"));
-  m.def("read_overlaps_region", &ReadOverlapsRegionPython, py::arg("read"),
-        py::arg("range_pb"));
+  m.def(
+      "read_end",
+      static_cast<nucleus::int64 (*)(
+          const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Read>&)>(
+          &ReadEndPython),
+      py::arg("read"));
+  m.def("read_end",
+        static_cast<nucleus::int64 (*)(const nucleus::ReadStruct&)>(&ReadEnd),
+        py::arg("read"));
+  m.def("read_range",
+        static_cast<void (*)(
+            const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Read>&,
+            nucleus::EmptyProtoPtr<::nucleus::genomics::v1::Range>)>(
+            &ReadRangePython),
+        py::arg("read"), py::arg("range_pb"));
+  m.def("read_range",
+        static_cast<void (*)(
+            const nucleus::ReadStruct&,
+            nucleus::EmptyProtoPtr<::nucleus::genomics::v1::Range>)>(
+            &ReadRangePython),
+        py::arg("read"), py::arg("range_pb"));
+  m.def(
+      "read_overlaps_region",
+      static_cast<bool (*)(
+          const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Read>&,
+          const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Range>)>(
+          &ReadOverlapsRegionPython),
+      py::arg("read"), py::arg("range_pb"));
+  m.def(
+      "read_overlaps_region",
+      static_cast<bool (*)(
+          const nucleus::ReadStruct&,
+          const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Range>)>(
+          &ReadOverlapsRegionPython),
+      py::arg("read"), py::arg("range_pb"));
+  m.def(
+      "read_overlaps_region",
+      static_cast<bool (*)(
+          const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Read>&,
+          const nucleus::RangeStruct&)>(
+          [](const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Read>&
+                 read_wrapped,
+             const nucleus::RangeStruct& range) {
+            return ReadOverlapsRegion(*(read_wrapped.p_), range);
+          }),
+      py::arg("read"), py::arg("range"));
+  m.def("read_overlaps_region",
+        static_cast<bool (*)(const nucleus::ReadStruct&,
+                             const nucleus::RangeStruct&)>(
+            [](const nucleus::ReadStruct& read,
+               const nucleus::RangeStruct& range) {
+              return ReadOverlapsRegion(read, range);
+            }),
+        py::arg("read"), py::arg("range"));
 
   // For unit testing only.
   m.def("TestOnlyPassEmptyProtoPtrRead",

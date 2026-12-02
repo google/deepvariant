@@ -38,6 +38,7 @@
 #include <string>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "deepvariant/utils.h"
 #include "deepvariant/variant_calling_multisample.h"
@@ -49,6 +50,7 @@
 #include "absl/container/node_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/testing/protocol-buffer-matchers.h"
@@ -100,13 +102,13 @@ VariantCallerOptions BasicOptions() {
   return options;
 }
 
-Variant MakeExpectedVariant(const std::string& ref,
+Variant MakeExpectedVariant(absl::string_view ref,
                             absl::Span<const std::string> alts,
                             const int64_t start = kStart) {
   Variant variant;
   variant.set_reference_name(kChr);
   variant.set_start(start);
-  variant.set_reference_bases(ref);
+  variant.set_reference_bases(std::string(ref));
   for (const std::string& alt_allele : alts)
     variant.add_alternate_bases(alt_allele);
 
@@ -185,14 +187,12 @@ TEST(VariantCallingSomaticTest, TestCallVariantWithMaxFractionForNormal) {
       VariantCaller::MakeTestVariantCallerFromAlleleCounts(
           options, allele_counts_context, "tumor");
 
-  const std::optional<DeepVariantCall> optional_variant =
-      caller->CallVariant(allele_counts_per_sample,
-                         &target_sample_iterator,
-                          skip_next_count,
-                         prev_deletion_end);
+  const std::optional<DeepVariantCallStruct> optional_variant =
+      caller->CallVariant(allele_counts_per_sample, &target_sample_iterator,
+                          skip_next_count, prev_deletion_end);
   EXPECT_TRUE(static_cast<bool>(optional_variant));
   Variant variant = WithCounts(MakeExpectedVariant("A", {"T"}, 10), {1, 19});
-  EXPECT_THAT(optional_variant->variant(), EqualsProto(variant));
+  EXPECT_THAT(optional_variant->variant.ToProto(), EqualsProto(variant));
   caller->Clear();
 
   const double EPSILON = 1e-6;
@@ -203,13 +203,11 @@ TEST(VariantCallingSomaticTest, TestCallVariantWithMaxFractionForNormal) {
   std::unique_ptr<VariantCaller> caller2 =
       VariantCaller::MakeTestVariantCallerFromAlleleCounts(
           options, allele_counts_context, "tumor");
-  const std::optional<DeepVariantCall> optional_variant2 =
-      caller2->CallVariant(allele_counts_per_sample,
-                         &target_sample_iterator,
-                          skip_next_count,
-                         prev_deletion_end);
+  const std::optional<DeepVariantCallStruct> optional_variant2 =
+      caller2->CallVariant(allele_counts_per_sample, &target_sample_iterator,
+                           skip_next_count, prev_deletion_end);
   EXPECT_TRUE(static_cast<bool>(optional_variant2));
-  EXPECT_THAT(optional_variant2->variant(), EqualsProto(variant));
+  EXPECT_THAT(optional_variant2->variant.ToProto(), EqualsProto(variant));
   caller2->Clear();
 
   // Now we set max_fraction_snps_for_non_target_sample to 0.7-EPSILON, which
@@ -218,11 +216,9 @@ TEST(VariantCallingSomaticTest, TestCallVariantWithMaxFractionForNormal) {
   std::unique_ptr<VariantCaller> caller3 =
       VariantCaller::MakeTestVariantCallerFromAlleleCounts(
           options, allele_counts_context, "tumor");
-  const std::optional<DeepVariantCall> optional_variant3 =
-      caller3->CallVariant(allele_counts_per_sample,
-                         &target_sample_iterator,
-                          skip_next_count,
-                         prev_deletion_end);
+  const std::optional<DeepVariantCallStruct> optional_variant3 =
+      caller3->CallVariant(allele_counts_per_sample, &target_sample_iterator,
+                           skip_next_count, prev_deletion_end);
   EXPECT_FALSE(static_cast<bool>(optional_variant3));
   caller3->Clear();
 }
@@ -253,13 +249,12 @@ std::unique_ptr<VariantCaller> caller =
        "tumor");
 int skip_next_count = 0;
 int prev_deletion_end = 0;
-const std::optional<DeepVariantCall> optional_variant_1 =
-   caller->CallVariant(allele_counts,
-                      &allele_counter_iterators["tumor"],
-                      skip_next_count, prev_deletion_end);
+const std::optional<DeepVariantCallStruct> optional_variant_1 =
+    caller->CallVariant(allele_counts, &allele_counter_iterators["tumor"],
+                        skip_next_count, prev_deletion_end);
 EXPECT_TRUE(static_cast<bool>(optional_variant_1));
 
-DeepVariantCall variant = optional_variant_1.value();
+DeepVariantCall variant = optional_variant_1->ToProto();
 auto call = variant.variant().calls(0);
 EXPECT_THAT(call.info().contains("NDP"), true);
 EXPECT_THAT(call.info().contains("NAD"), true);
@@ -299,13 +294,12 @@ std::unique_ptr<VariantCaller> caller =
        "tumor");
 int skip_next_count = 0;
 int prev_deletion_end = 0;
-const std::optional<DeepVariantCall> optional_variant_1 =
-   caller->CallVariant(allele_counts,
-                      &allele_counter_iterators["tumor"],
-                      skip_next_count, prev_deletion_end);
+const std::optional<DeepVariantCallStruct> optional_variant_1 =
+    caller->CallVariant(allele_counts, &allele_counter_iterators["tumor"],
+                        skip_next_count, prev_deletion_end);
 EXPECT_TRUE(static_cast<bool>(optional_variant_1));
 
-DeepVariantCall variant = optional_variant_1.value();
+DeepVariantCall variant = optional_variant_1->ToProto();
 auto call = variant.variant().calls(0);
 EXPECT_THAT(call.info().contains("NDP"), true);
 EXPECT_THAT(call.info().contains("NAD"), true);

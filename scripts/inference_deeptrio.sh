@@ -540,7 +540,7 @@ function copy_gs_or_http_file() {
     fi
   elif [[ "$1" == gs://* ]]; then
     status=0
-    run --skip-dry-run-print gsutil -q stat "$1" || status=1
+    run --skip-dry-run-print gcloud storage objects list --stat "$1" || status=1
     if [[ $status == 0 ]]; then
       run echo "Copying from \"$1\" to \"$2\""
       run gcloud storage cp "$1" "$2"
@@ -687,7 +687,7 @@ function setup_args() {
     run echo "Copy from gs:// path ${CUSTOMIZED_MODEL_CHILD} to ${INPUT_DIR}/child_model"
     # Check if it's saved Model
     saved_modelpath=${CUSTOMIZED_MODEL_CHILD}/saved_model.pb
-    using_saved_model=$(gsutil -q stat "$saved_modelpath" || echo 1)
+    using_saved_model=$(gcloud storage objects list --stat "$saved_modelpath" || echo 1)
     if [[ $using_saved_model != 1 ]]; then
       echo "Using saved model"
       run mkdir -p "${INPUT_DIR}/child_savedmodel"
@@ -696,17 +696,18 @@ function setup_args() {
       extra_args+=( --customized_model_child "/input/child_savedmodel")
     else
       echo "Using checkpoint"
-      run gcloud storage cp "${CUSTOMIZED_MODEL_CHILD}".data-00000-of-00001 "${INPUT_DIR}/child_model/model.ckpt.data-00000-of-00001"
-      run gcloud storage cp "${CUSTOMIZED_MODEL_CHILD}".index "${INPUT_DIR}/child_model/model.ckpt.index"
+      run gcloud storage cp "${CUSTOMIZED_MODEL_CHILD}".data-* "${INPUT_DIR}/child_model/"
+      run gcloud storage cp "${CUSTOMIZED_MODEL_CHILD}".index "${INPUT_DIR}/child_model/"
+      child_model_name="$(basename "${CUSTOMIZED_MODEL_CHILD}")"
       CUSTOMIZED_MODEL_CHILD_DIR="$(dirname "${CUSTOMIZED_MODEL_CHILD}")"
-      run "gcloud storage cp ${CUSTOMIZED_MODEL_CHILD_DIR}/example_info.json ${INPUT_DIR}/child_model/example_info.json"
-      extra_args+=( --customized_model_child "/input/child_model/model.ckpt")
+      run "gcloud storage cp ${CUSTOMIZED_MODEL_CHILD_DIR}/example_info.json ${INPUT_DIR}/child_model/example_info.json" || true
+      extra_args+=( --customized_model_child "/input/child_model/${child_model_name}")
     fi
   fi
   if [[ -n "${CUSTOMIZED_MODEL_PARENT}" ]]; then
     # Check if it's saved Model
     saved_modelpath=${CUSTOMIZED_MODEL_PARENT}/saved_model.pb
-    using_saved_model=$(gsutil -q stat "$saved_modelpath" || echo 1)
+    using_saved_model=$(gcloud storage objects list --stat "$saved_modelpath" || echo 1)
     if [[ $using_saved_model != 1 ]]; then
       echo "Using saved model"
       run mkdir -p "${INPUT_DIR}/parent_savedmodel"
@@ -715,11 +716,12 @@ function setup_args() {
       extra_args+=( --customized_model_parent "/input/parent_savedmodel")
     else
       run echo "Copy from gs:// path ${CUSTOMIZED_MODEL_PARENT} to ${INPUT_DIR}/parent_model"
-      run gcloud storage cp "${CUSTOMIZED_MODEL_PARENT}".data-00000-of-00001 "${INPUT_DIR}/parent_model/model.ckpt.data-00000-of-00001"
-      run gcloud storage cp "${CUSTOMIZED_MODEL_PARENT}".index "${INPUT_DIR}/parent_model/model.ckpt.index"
+      run gcloud storage cp "${CUSTOMIZED_MODEL_PARENT}".data-* "${INPUT_DIR}/parent_model/"
+      run gcloud storage cp "${CUSTOMIZED_MODEL_PARENT}".index "${INPUT_DIR}/parent_model/"
+      parent_model_name="$(basename "${CUSTOMIZED_MODEL_PARENT}")"
       CUSTOMIZED_MODEL_PARENT_DIR="$(dirname "${CUSTOMIZED_MODEL_PARENT}")"
-      run "gcloud storage cp ${CUSTOMIZED_MODEL_PARENT_DIR}/example_info.json ${INPUT_DIR}/parent_model/example_info.json"
-      extra_args+=( --customized_model_parent "/input/parent_model/model.ckpt")
+      run "gcloud storage cp ${CUSTOMIZED_MODEL_PARENT_DIR}/example_info.json ${INPUT_DIR}/parent_model/example_info.json" || true
+      extra_args+=( --customized_model_parent "/input/parent_model/${parent_model_name}")
     fi
   fi
   if [[ -z "${CUSTOMIZED_MODEL_CHILD}" ]] && [[ -z "${CUSTOMIZED_MODEL_PARENT}" ]]; then
@@ -930,9 +932,6 @@ function main() {
 
   setup_test
   copy_data
-  if [[ ${DOCKER_SOURCE} =~ ^gcr.io ]]; then
-    run "gcloud auth print-access-token | sudo docker login -u oauth2accesstoken --password-stdin https://gcr.io"
-  fi
   get_docker_image
   setup_args
   run_deeptrio

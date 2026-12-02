@@ -130,12 +130,15 @@ class VariantCaller(metaclass=abc.ABCMeta):
         self.options
     )
 
+    self._synced_par_regions = None
     self.par_regions = None
     if self.options.par_regions_bed:
       self.par_regions = ranges.RangeSet.from_bed(
           self.options.par_regions_bed, enable_logging=False
       )
+      self._sync_cpp_par_regions()
 
+    self._use_cache_table = use_cache_table
     self.max_cache_coverage = max_cache_coverage
     # pylint: disable=g-complex-comprehension
     if use_cache_table:
@@ -152,6 +155,19 @@ class VariantCaller(metaclass=abc.ABCMeta):
     else:
       self.table = None
     # pylint: enable=g-complex-comprehension
+
+  def _sync_cpp_par_regions(self) -> None:
+    """Synchronizes C++ PAR intervals when `self.par_regions` changes."""
+    if self.par_regions is self._synced_par_regions:
+      return
+    if isinstance(self.par_regions, ranges.RangeSet):
+      self.cpp_variant_caller.set_par_regions([
+          (region.reference_name, region.start, region.end)
+          for region in self.par_regions
+      ])
+    else:
+      self.cpp_variant_caller.set_par_regions([])
+    self._synced_par_regions = self.par_regions
 
   def reference_confidence(self, n_ref, n_total, is_haploid=False):
     """Computes the confidence that a site in the genome has no variation.
@@ -281,11 +297,7 @@ class VariantCaller(metaclass=abc.ABCMeta):
       coordinate-sorted order containing gVCF records.
     """
 
-    par_regions = None
-    if self.options.par_regions_bed:
-      par_regions = ranges.RangeSet.from_bed(
-          self.options.par_regions_bed, enable_logging=False
-      )
+    par_regions = self.par_regions
 
     def with_gq_and_likelihoods(summary_counts):
       """Returns summary_counts along with GQ and genotype likelihoods.
@@ -457,15 +469,54 @@ class VariantCaller(metaclass=abc.ABCMeta):
 
     gvcfs = []
     if include_gvcfs:
-      gvcfs = list(
-          self.make_gvcfs(
-              allele_counters[target_sample].summary_counts(
-                  left_padding, right_padding
-              ),
-              include_med_dp=include_med_dp,
-          )
+      gvcfs = self.gvcfs_from_counter(
+          allele_counters[target_sample],
+          include_med_dp=include_med_dp,
+          left_padding=left_padding,
+          right_padding=right_padding,
       )
     return candidates, gvcfs
+
+  def gvcfs_from_counter(
+      self,
+      allele_counter: allelecounter.AlleleCounter,
+      include_med_dp: bool = False,
+      left_padding: int = 0,
+      right_padding: int = 0,
+  ) -> list[variants_pb2.Variant]:
+    """Makes the gVCF records for all sites counted by allele_counter.
+
+    Args:
+      allele_counter: AlleleCounter holding the allele counts of the region.
+      include_med_dp: boolean. If True, in the gVCF records, we will include
+        MED_DP.
+      left_padding: int. Left padding that is added to the region and needs to
+        be discarded for the gvcf calculation.
+      right_padding: int. Right padding that is added to the region and needs to
+        be discarded for the gvcf calculation.
+
+    Returns:
+      A list of gVCF blocks in Variant proto format.
+    """
+    if isinstance(allele_counter, allelecounter.AlleleCounter) and (
+        self.par_regions is None
+        or isinstance(self.par_regions, ranges.RangeSet)
+    ):
+      self._sync_cpp_par_regions()
+      return self.cpp_variant_caller.make_gvcfs(
+          allele_counter,
+          include_med_dp=include_med_dp,
+          left_padding=left_padding,
+          right_padding=right_padding,
+          use_cache_table=self._use_cache_table,
+          max_cache_coverage=self.max_cache_coverage,
+      )
+    return list(
+        self.make_gvcfs(
+            allele_counter.summary_counts(left_padding, right_padding),
+            include_med_dp=include_med_dp,
+        )
+    )
 
   @abc.abstractmethod
   def get_candidates(

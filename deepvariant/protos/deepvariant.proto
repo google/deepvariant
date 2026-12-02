@@ -26,7 +26,6 @@
 // CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
-// LINT: LEGACY_NAMES // copybara:strip
 
 syntax = "proto3";
 
@@ -401,7 +400,7 @@ message CallVariantsOutput {
 }
 
 // Options to control how our candidate VariantCaller works.
-// Next ID: 30
+// Next ID: 37
 message VariantCallerOptions {
   // Alleles occurring at least this many times in our AlleleCount are
   // considered candidate variants.
@@ -487,6 +486,29 @@ message VariantCallerOptions {
   float vsc_min_indel_fraction_for_large_indels = 28;
   int32 vsc_small_indel_threshold = 29;
 
+  // Split insertion/deletion thresholds. When set (all > 0), these override
+  // the unified indel thresholds above for the respective allele type.
+  // For insertions: if allele size <= vsc_small_insertion_threshold,
+  // use vsc_min_fraction_for_small_insertions, else use
+  // vsc_min_fraction_for_large_insertions.
+  float vsc_min_fraction_for_small_insertions = 30;
+  float vsc_min_fraction_for_large_insertions = 31;
+  int32 vsc_small_insertion_threshold = 32;
+
+  // For deletions: if allele size <= vsc_small_deletion_threshold,
+  // use vsc_min_fraction_for_small_deletions, else use
+  // vsc_min_fraction_for_large_deletions.
+  float vsc_min_fraction_for_small_deletions = 33;
+  float vsc_min_fraction_for_large_deletions = 34;
+  int32 vsc_small_deletion_threshold = 35;
+
+  // If true, `AlleleFilter` only applies `min_fraction_multiplier` rescue over
+  // `all_sample_alleles` when at least one non-target sample (e.g. a pangenome
+  // haplotype) also carries the exact candidate allele (`count > 0`),
+  // preventing pure target-sample sequencing noise with zero non-target support
+  // from passing at the reduced fraction threshold.
+  bool require_non_target_allele_for_multiplier = 36;
+
   reserved 26;
 }
 
@@ -496,7 +518,7 @@ message VariantLabelerOptions {
 }
 
 // Options to control how we construct pileup images.
-// Next ID: 42.
+// Next ID: 44.
 message PileupImageOptions {
   // The height, in pixels, of the pileup image we'll construct.
   int32 height = 1;
@@ -609,6 +631,10 @@ message PileupImageOptions {
 
   bool reverse_haplotypes = 40;
 
+  // If true, randomly reverse haplotypes (1 <-> 2) per region with 50%
+  // probability, deterministically seeded from random_seed and the region.
+  bool random_reverse_haplotypes = 43;
+
   // Minimal non-zero allele frequency. This is used when normalizing color
   // intensities for the allele frequency channel.
   float min_non_zero_allele_frequency = 33;
@@ -623,8 +649,8 @@ message PileupImageOptions {
   // indicates the HP value.
   bool add_hp_channel = 37 [deprecated = true];
 
-  // For assembly polishing, specifies the HP tag we're calling for.
-  int32 hp_tag_for_assembly_polishing = 38;
+  reserved 38;
+  reserved "hp_tag_for_assembly_polishing";
 
   // The set of channels to collect
   repeated string channels = 39;
@@ -635,10 +661,12 @@ message PileupImageOptions {
   // If true, reads will be sorted by the alternate allele they support.
   // For detailed behavior, see pileup_image_native.cc.
   bool sort_by_alt_allele_support = 41;
+
+  int32 base_differs_from_ref_max_insertion_length = 42;
 }
 
 // Options that may differ by sample.
-// Next ID: 22.
+// Next ID: 26.
 message SampleOptions {
   // A string to identify the role of this sample in the analysis, e.g. in
   // trios 'child', 'parent1', or 'parent2'. Importantly, `role` strings should
@@ -663,6 +691,13 @@ message SampleOptions {
   // indicates the probability that a read will be kept (randomly) when read
   // from the input. This option makes it easy to simulate lower coverage data.
   float downsample_fraction = 2;
+
+  // If both > 0.0, reads are downsampled per region by drawing a
+  // probability uniformly from U(downsample_fraction_min,
+  // downsample_fraction_max), deterministically seeded from random_seed and
+  // the region.
+  float downsample_fraction_min = 24;
+  float downsample_fraction_max = 25;
 
   // Options for finding candidate variants.
   VariantCallerOptions variant_caller_options = 3;
@@ -722,6 +757,18 @@ message SampleOptions {
   // Set sample-specific alt-aligned pileup option. If set, overrides the global
   // setting. Valid options are "none", "single_row" and "rows".
   string alt_aligned_pileup = 21;
+
+  // If true, reads will be sorted by the alternate allele they support
+  // for this sample's pileup image. When set, overrides the global
+  // PileupImageOptions.sort_by_alt_allele_support for this sample.
+  // Set via --per_sample_overrides flag.
+  bool sort_by_alt_allele_support = 22;
+
+  // If true, skip the initial allele counting pass and candidate variant
+  // calling for this sample. The allele counter rebuild pass (which also
+  // performs in-place CIGAR normalization for pileup images) is preserved,
+  // ensuring multi-sample allele support remains available.
+  bool skip_candidate_calling = 23;
 }
 
 // Options for the direct phasing algorithm.
@@ -733,7 +780,7 @@ message DirectPhasingOptions {
 
 // High-level options that encapsulates all of the parameters needed to run
 // DeepVariant end-to-end.
-// Next ID: 102.
+// Next ID: 121.
 message MakeExamplesOptions {
   // A list of contig names we never want to call variants on. For example,
   // chrM in humans is the mitocondrial genome and the caller isn't trained to
@@ -869,6 +916,8 @@ message MakeExamplesOptions {
     // The labeling algorithm which combines the positional and haplotype
     // labelers.
     COMBINED_LABELER = 4;
+    // Haplotype-aware labeler v2. Under development, not usable yet.
+    HAPLOTYPE_LABELER_V2 = 5;
   }
   // The labeling algorithm we are using in this DeepVariant run. Only needed
   // when in CALLING mode.
@@ -952,7 +1001,8 @@ message MakeExamplesOptions {
 
   bool discard_non_dna_regions = 56;
 
-  bool output_sitelist = 58;
+  reserved 58;
+  reserved "output_sitelist";
 
   // Related to de novo variants labeling
   string denovo_regions_filename = 59;
@@ -982,16 +1032,8 @@ message MakeExamplesOptions {
   int32 small_model_vaf_context_window_size = 77;
   // If true, write out all small model candidates and DV examples.
   bool small_model_emit_all_candidates = 94;
-  // Following 3 attribute are for the fast pipeline.
-
-  // Stream examples to shared memory buffer instead of writing them to disk.
-  bool stream_examples = 67;
-
-  // Shared memory objects name prefix.
-  string shm_prefix = 68;
-
-  // Size of the shared memory buffer per each shard.
-  int32 shm_buffer_size = 69;
+  reserved 67, 68, 69;
+  reserved "stream_examples", "shm_prefix", "shm_buffer_size";
 
   // Proportion of examples to keep when in training mode.
   repeated float downsample_classes = 72;
@@ -1015,13 +1057,8 @@ message MakeExamplesOptions {
 
   bool output_phase_info = 81;
 
-  // If true, the sequences of the gbz file is already loaded into shared
-  // memory and the SamReader reads the sequences from the shared memory.
-  bool use_loaded_gbz_shared_memory = 83;
-
-  // The name of the shared memory segment that contains the sequences of the
-  // gbz file.
-  string gbz_shared_memory_name = 84;
+  reserved 83, 84;
+  reserved "use_loaded_gbz_shared_memory", "gbz_shared_memory_name";
 
   // Methylation calling related options.
   // If true, methylation calling mode will be enabled.
@@ -1057,6 +1094,10 @@ message MakeExamplesOptions {
   // sample to assign phase to the tumor sample.
   bool assign_phase_from_normal = 96;
 
+  // If True, in a Pangenome run, use phase information from the pangenome
+  // sample to assign phase to the reads.
+  bool assign_phase_from_pangenome = 103;
+
   // If true, use read support information from rejected alleles in pileup.
   bool use_rejected_alleles = 97;
 
@@ -1073,6 +1114,73 @@ message MakeExamplesOptions {
   // If filtering low VAF candidates, only filter if average mapping
   // quality is less than this value.
   int32 low_vaf_max_mapping_quality = 101;
+
+  // If true, quality scores are stripped from reads at read time: the reader
+  // fills aligned_quality with zeros instead of real quality values. All
+  // quality-based filtering thresholds (min_base_quality, dbg_min_base_quality,
+  // ws_min_base_quality, low_vaf_max_base_quality) are automatically set to 0,
+  // and quality-dependent pileup channels are removed.
+  bool strip_base_quality_scores = 102;
+
+  // If true, write examples with an empty image/encoded field, skipping
+  // pileup image generation entirely. This is specifically for oracle
+  // inference analysis where only variant/encoded and label are needed
+  // (used with labeled_examples_to_vcf). Not intended for standard
+  // variant calling or model training.
+  bool skip_image_data_for_oracle_analysis = 104;
+
+  reserved 105;
+
+  // Previously use_chunked_gbz (chunked per-contig GBZ support was removed).
+  reserved 106;
+  reserved "use_chunked_gbz";
+  reserved 107;
+
+  reserved 108;
+
+  reserved 109;
+  // Maximum insertion size (in bp) for candidate variants to be labeled.
+  // Candidate insertions exceeding this threshold that do not match a truth
+  // variant will be marked unconfident (is_confident=False).
+  int32 customized_classes_labeler_max_insertion_size = 110;
+
+  // Maximum deletion size (in bp) for candidate variants to be labeled.
+  // Candidate deletions exceeding this threshold that do not match a truth
+  // variant will be marked unconfident (is_confident=False).
+  int32 customized_classes_labeler_max_deletion_size = 111;
+
+  // If true, only filter candidate indels exceeding max size that do not match
+  // a truth variant. If false, filter all indels exceeding max size regardless
+  // of truth match.
+  bool customized_classes_labeler_filter_unmatched_indels_only = 112;
+  // If true, filter partition regions by confident regions.
+  bool intersect_calling_regions_with_confident_regions = 113;
+  // Path to write candidate variants and labels as a TSV file.
+  // Supports sharded paths (e.g. candidates@64.tsv).
+  string candidates_tsv = 114;
+
+  // If true, use GbzBaseReader to read from an indexed GBZ-base SQLite database
+  // on disk instead of loading the full GBZ file into shared memory.
+  bool use_gbz_base = 115;
+
+  // Path to the GBZ-base SQLite database file.
+  string gbz_base_db = 116;
+
+  reserved 117;
+
+  // If true, in training mode with round-robin sampling (tfrecord output),
+  // process this task's partitions in a reproducible random order instead of
+  // genomic order.
+  bool shuffle_training_regions = 118;
+
+  // If true, the haplotype labeler builds truth haplotypes only in ways that
+  // agree with phased truth genotypes, breaking ties between candidate
+  // labelings that spell the same haplotypes in repeats.
+  bool haplotype_labeler_use_phasing = 119;
+
+  // Maximum number of non-reference pangenome haplotypes allowed in the
+  // pangenome database. If 0, no limit is enforced.
+  int32 max_pangenome_haplotypes = 120;
 }
 
 // Config describe information needed for a dataset that can be used for
@@ -1087,7 +1195,7 @@ message DeepVariantDatasetConfig {
   // Number of examples for this dataset. Right now this needs to be manually
   // filled in order to compute how the learning rate decays, and also used
   // in make_training_batches.
-  uint32 num_examples = 3;
+  uint64 num_examples = 3;
 }
 
 
@@ -1258,32 +1366,53 @@ message LabelingMetrics {
   int32 n_truth_multiallelics_sites_with_missed_alleles = 16;
 }
 
+// Statistics about regions and candidates.
+message CandidateMetrics {
+  int32 n_regions = 1;
+  int32 n_candidates = 2;
+  int32 n_phased_candidates = 3;
+  int32 n_filtered_low_vaf = 4;
+}
+
 // Statistics about MakeExamples.
-// Next ID: 9.
+// Next ID: 14.
+// LINT.IfChange
 message MakeExamplesStats {
   int32 num_examples = 1;
-
   int32 num_indels = 2;
   int32 num_snps = 3;
-
   int32 num_class_0 = 4;
   int32 num_class_1 = 5;
   int32 num_class_2 = 6;
   int32 num_denovo = 7;
   int32 num_nondenovo = 8;
+  int32 num_small_model_calls = 9;
+  int32 num_reads_unphased = 10;
+  int32 num_reads_hp1 = 11;
+  int32 num_reads_hp2 = 12;
+  // CNN examples whose labeled variant has FALLBACK_LABELED set (always 0 in
+  // small_model_stats).
+  int32 num_fallback_labeled = 13;
 }
+// LINT.ThenChange(../make_examples_core.py:_accumulate_make_examples_stats)
 
 // Configuration and runtime information about a MakeExamples run in
 // DeepVariant.
-// Next ID: 5.
+// Next ID: 9.
 message MakeExamplesRunInfo {
   MakeExamplesOptions options = 1;
   LabelingMetrics labeling_metrics = 2;
   ResourceMetrics resource_metrics = 3;
-  MakeExamplesStats stats = 4;
+  MakeExamplesStats cnn_stats = 4;
+  MakeExamplesStats small_model_stats = 5;
+  CandidateMetrics candidate_metrics = 6;
+  // cnn_stats and small_model_stats per contig, for contigs with any nonzero
+  // count; all fields except num_reads_* sum to the totals.
+  map<string, MakeExamplesStats> cnn_stats_by_contig = 7;
+  map<string, MakeExamplesStats> small_model_stats_by_contig = 8;
 }
 
-// Next ID: 31.
+// Next ID: 32.
 enum DeepVariantChannelEnum {
   // Default should be unspecified.
   CH_UNSPECIFIED = 0;
@@ -1339,4 +1468,8 @@ enum DeepVariantChannelEnum {
   CH_HOMOPOLYMER_INSERTION_QUALITY = 28;
   CH_HOMOPOLYMER_DELETION_QUALITY = 29;
   CH_INTER_HOMOPOLYMER_INSERTION_QUALITY = 30;
+
+  // A variant of the 'base_dffers_from_ref' channel
+  // that scales by insertion length.
+  CH_INSERTION_LENGTH_BASE_DIFFERS_FROM_REF = 31;
 }

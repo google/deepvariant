@@ -27,15 +27,22 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 """Postprocess output from call_variants to produce a VCF file."""
+
 # TODO: Add type annotations to this module
 import collections
+from collections.abc import Callable, Iterable, Iterator, Sequence
+import concurrent.futures
+import contextlib
 import functools
 import itertools
 import json
+from multiprocessing import context as mp_context
 import os
+import resource
+import struct
 import tempfile
 import time
-from typing import Iterable, Iterator, Sequence
+import types
 
 from absl import flags
 from absl import logging
@@ -61,8 +68,8 @@ from third_party.nucleus.io import tabix
 from third_party.nucleus.io import tfrecord
 from third_party.nucleus.io import vcf
 from third_party.nucleus.io.python import merge_variants
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.io.python import vcf_concat
-from third_party.nucleus.protos import range_pb2
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.util import errors
@@ -72,7 +79,6 @@ from third_party.nucleus.util import ranges
 from third_party.nucleus.util import struct_utils
 from third_party.nucleus.util import variant_utils
 from third_party.nucleus.util import variantcall_utils
-
 
 
 _INFILE = flags.DEFINE_string(
@@ -151,20 +157,20 @@ _CHECKPOINT_JSON = flags.DEFINE_string(
 )
 _PHASED_READS_SWITCHES_OUTPUT_PATH = flags.DEFINE_string(
     'phased_reads_switches_output_path',
-    '/tmp/phased_reads_switches.tsv',
+    None,
     (
-        'Optional. Path to a TSV file containing switches information, '
-        'typically an output of the make_examples step. This information '
-        'will be used to extend phase blocks in the output VCF.'
+        'Optional. Path to a TSV file where switches information '
+        'will be written during postprocessing. If not set, '
+        'a unique temporary path is generated automatically.'
     ),
 )
 _PHASED_READS_CORRECTED_OUTPUT_PATH = flags.DEFINE_string(
     'phased_reads_corrected_output_path',
-    '/tmp/phased_reads_corrected.tsv',
+    None,
     (
-        'Optional. Path to a TSV file containing phased read information, '
-        'typically an output of the make_examples step. This information '
-        'will be used to extend phase blocks in the output VCF.'
+        'Optional. Path to a TSV file where corrected phased read information '
+        'will be written during postprocessing. If not set, no corrected reads '
+        'file is produced.'
     ),
 )
 _GVCF_OUTFILE = flags.DEFINE_string(
@@ -182,25 +188,12 @@ _GROUP_VARIANTS = flags.DEFINE_boolean(
         'Variants.'
     ),
 )
-_VCF_STATS_REPORT = flags.DEFINE_boolean(
-    'vcf_stats_report',
-    False,
-    'Deprecated. Use vcf_stats_report.py instead.',
-)
 _SAMPLE_NAME = flags.DEFINE_string(
     'sample_name',
     None,
     (
         'Optional. If set, this will only be used if the sample name cannot be '
         'determined from the CallVariantsOutput or non-variant sites protos.'
-    ),
-)
-_USE_MULTIALLELIC_MODEL = flags.DEFINE_boolean(
-    'use_multiallelic_model',
-    False,
-    (
-        'If True, use a specialized model for genotype resolution of'
-        ' multiallelic cases with two alts.'
     ),
 )
 _MULTIALLELIC_MODE = flags.DEFINE_enum(
@@ -218,7 +211,6 @@ _DEBUG_OUTPUT_ALL_CANDIDATES = flags.DEFINE_enum(
         ' alleles  or as an INFO field. For ALT, filtered candidates are'
         ' assigned a GL=0 and added as ALTs alleles, but do not appear in any'
         ' sample genotypes. This flag is useful for debugging purposes.'
-        ' ALT-mode is incompatible with the multiallelic caller.'
     ),
 )
 _ONLY_KEEP_PASS = flags.DEFINE_boolean(
@@ -244,10 +236,21 @@ _CPUS = flags.DEFINE_integer(
 _NUM_PARTITIONS = flags.DEFINE_integer(
     'num_partitions',
     0,
-    'Number of partitions to use for parallel or sequential processing. --Set'
-    ' --num_partitions > --cpus to trade runtime for lower memory usage. Set'
-    ' --num_partitions < 2 and --cpus < 2 to disable partitioning.',
+    'Number of partitions to use for parallel or sequential processing. When'
+    ' --cpus > 1, at least 2 * --cpus partitions are used (smaller values are'
+    ' raised to that). Set a larger --num_partitions to trade runtime for'
+    ' lower memory usage. Set --num_partitions < 2 and --cpus < 2 to disable'
+    ' partitioning.',
     required=False,
+)
+_TEMP_DIR = flags.DEFINE_string(
+    'temp_dir',
+    None,
+    (
+        'Optional. Local directory to use for temporary partition and bucket'
+        ' files during postprocessing. Defaults to the system temporary'
+        ' directory (e.g., TMPDIR).'
+    ),
 )
 _PAR_REGIONS = flags.DEFINE_string(
     'par_regions_bed',
@@ -284,6 +287,56 @@ _PON_FILTERING = flags.DEFINE_string(
         'removed.'
     ),
 )
+_PON_MIN_AF = flags.DEFINE_float(
+    'pon_min_af',
+    1e-4,
+    (
+        'Optional. Only used if --process_somatic is true and --pon_filtering'
+        ' is set. Minimum allele frequency (INFO/AF) in the PON VCF required to'
+        ' mark a matching variant with the PON filter. PON records without an'
+        ' INFO/AF field (such as sites-only PON VCFs) are always filtered'
+        ' regardless of this threshold. Set to 0.0 to filter all variants in'
+        ' the PON.'
+    ),
+    lower_bound=0.0,
+    upper_bound=1.0,
+)
+_RESCUED_MIN_VAF = flags.DEFINE_float(
+    'rescued_min_vaf',
+    0.0,
+    (
+        'Only used if --process_somatic is true. Minimum tumor VAF to rescue a'
+        ' (near-)tandem duplication insertion as potentially somatic. Set to 0'
+        ' to disable rescue. When enabled, (near-)tandem duplication insertions'
+        ' (labeled IS_TANDEM_DUP or IS_NEAR_TANDEM_DUP by make_examples) with'
+        ' tumor VAF >= this threshold and zero normal alt allele depth (NAD alt'
+        ' = 0) will be assigned the RESCUED filter regardless of their original'
+        ' filter (RefCall, GERMLINE, LowQual, PASS, or NoCall). Short'
+        ' insertions (< 5bp for exact tandem dups, <= 10bp for near-tandem'
+        ' dups) are excluded as they are typically homopolymer or STR'
+        ' expansions. This is an experimental feature. Current use case is for'
+        ' DeepSomatic Hybrid (PacBio Tumor and Illumina Normal) model.'
+    ),
+)
+_SOMATIC_MIN_PROB_RATIO = flags.DEFINE_float(
+    'somatic_min_prob_ratio',
+    None,
+    (
+        'Optional. Only used if --process_somatic is true. When set, a'
+        ' biallelic call whose most likely class is germline (0/1) is called'
+        ' somatic (1/1) instead if P(somatic) / (P(germline) + P(somatic)) >='
+        ' this value. Values below 0.5 favor somatic calls over the GERMLINE'
+        ' filter, trading germline false positives for somatic recall.'
+        ' Intended for tumor-only calling of samples known to be high purity'
+        ' (e.g. >= ~80%), where clonal somatic variants have germline-like'
+        ' VAFs; ~0.3 is a reasonable starting point. It reduces accuracy on'
+        ' lower-purity samples, so leave it unset unless purity is known to'
+        ' be high. Multi-allelic sites are unaffected. Unset (default) keeps'
+        ' the argmax genotype.'
+    ),
+    lower_bound=0.0,
+    upper_bound=1.0,
+)
 _RESOLVE_CALL_VARIANTS_OUTPUTS_BY_MODEL = flags.DEFINE_bool(
     'resolve_call_variants_outputs_by_model',
     False,
@@ -307,14 +360,7 @@ _SMALL_MODEL_GQ_THRESHOLD = flags.DEFINE_integer(
 # listed here will be have its values cleaned up if we've removed any alt
 # alleles.
 # Each tuple contains: field name, ref_is_zero.
-_ALT_ALLELE_INDEXED_FORMAT_FIELDS = frozenset([
-    ('AD', True),
-    ('VAF', False),
-    ('MF', True),
-    ('MD', True),
-    ('NAD', True),
-    ('NAF', False),
-])
+_ALT_ALLELE_INDEXED_FORMAT_FIELDS = dv_utils.ALT_ALLELE_INDEXED_FORMAT_FIELDS
 
 # The number of places past the decimal point to round QUAL estimates to.
 _QUAL_PRECISION = 7
@@ -328,6 +374,14 @@ _FILTERED_ALT_PROB = -9.0
 
 # The number of genotype probabilities in a diploid sample.
 _NUM_GENOTYPE_PROBABILITIES = 3
+
+RESCUABLE_FILTERS = frozenset([
+    dv_vcf_constants.DEEP_VARIANT_REF_FILTER,
+    dv_vcf_constants.DEEP_VARIANT_GERMLINE,
+    dv_vcf_constants.DEEP_VARIANT_QUAL_FILTER,
+    dv_vcf_constants.DEEP_VARIANT_PASS,
+    dv_vcf_constants.DEEP_VARIANT_NO_CALL,
+])
 
 
 def _extract_single_sample_name(
@@ -365,15 +419,6 @@ def _pysam_resolve_file_path(file_path: str) -> str:
   Returns:
     str. The full configured file path for pysam to open.
   """
-  # BEGN_INTERNAL
-  if (
-      file_path.startswith('/cns/')
-      or file_path.startswith('/placer/')
-      or file_path.startswith('/readahead/')
-      or file_path.startswith('/bigstore/')
-  ):
-    return f'google:{file_path}'
-  # END_INTERNAL
   return file_path
 
 
@@ -494,7 +539,7 @@ def uncall_homref_gt_if_lowqual(
     variant.filter[:] = [dv_vcf_constants.DEEP_VARIANT_NO_CALL]
 
 
-# TODO Implement ingration test to test phased output.
+# TODO: Implement ingration test to test phased output.
 def maybe_phase_genotype(
     variant: variants_pb2.Variant,
     genotype: list[int],
@@ -552,11 +597,45 @@ def maybe_phase_genotype(
   return is_phased, genotype
 
 
+def maybe_promote_germline_to_somatic(
+    predictions: Sequence[float],
+    index: int,
+    genotype: list[int],
+    n_alleles: int,
+    somatic_min_prob_ratio: float | None,
+) -> tuple[int, list[int]]:
+  """Calls a biallelic germline (0/1) prediction somatic (1/1) if warranted.
+
+  DeepSomatic's three classes are (ref, germline, somatic), written as 0/0, 0/1
+  and 1/1. By default the argmax class is used, so a site is GERMLINE whenever
+  P(germline) > P(somatic). This lets callers rebalance that decision.
+
+  Args:
+    predictions: Real-space class probabilities (ref, germline, somatic).
+    index: Index of the argmax genotype from most_likely_genotype.
+    genotype: Genotype corresponding to `index`.
+    n_alleles: Number of alleles (ref + alts) at the site.
+    somatic_min_prob_ratio: Minimum P(somatic) / (P(germline) + P(somatic))
+      required to call a germline-argmax site somatic. None disables.
+
+  Returns:
+    The (possibly updated) genotype index and genotype.
+  """
+  if somatic_min_prob_ratio is None or n_alleles != 2 or index != 1:
+    return index, genotype
+  p_germline, p_somatic = predictions[1], predictions[2]
+  denom = p_germline + p_somatic
+  if denom > 0 and p_somatic / denom >= somatic_min_prob_ratio:
+    return 2, [1, 1]
+  return index, genotype
+
+
 def add_call_to_variant(
     variant: variants_pb2.Variant,
     predictions: Sequence[float],
     qual_filter: float,
     sample_name: str | None,
+    somatic_min_prob_ratio: float | None = None,
 ) -> variants_pb2.Variant:
   """Fills in Variant record using the prediction probabilities.
 
@@ -574,6 +653,8 @@ def add_call_to_variant(
       be marked as FILTERed.
     sample_name: str. The name of the sample to assign to the Variant proto
       call_set_name field.
+    somatic_min_prob_ratio: Optional. See maybe_promote_germline_to_somatic.
+      Only meaningful for somatic calling.
 
   Returns:
     A tuple of the Variant record and its phase information.
@@ -584,6 +665,9 @@ def add_call_to_variant(
   call = variant_utils.only_call(variant)
   n_alleles = len(variant.alternate_bases) + 1
   index, genotype = most_likely_genotype(predictions, n_alleles=n_alleles)
+  index, genotype = maybe_promote_germline_to_somatic(
+      predictions, index, genotype, n_alleles, somatic_min_prob_ratio
+  )
   gq, variant.quality = compute_quals(predictions, index)
   call.call_set_name = sample_name
   call.is_phased, genotype = maybe_phase_genotype(
@@ -883,177 +967,6 @@ def is_methylated(call: variants_pb2.VariantCall) -> bool:
   return False
 
 
-class AlleleRemapper:
-  """Facilitates removing alt alleles from a Variant.
-
-  This class provides a one-to-shop for managing the information needed to
-  remove alternative alleles from Variant. It provides functions and properties
-  to get the original alts, the new alts, and asking if alleles (strings) or
-  indices (integers) should be retained or eliminated.
-  """
-
-  def __init__(
-      self, original_alt_alleles: Sequence[str], alleles_to_remove: set[str]
-  ):
-    self.original_alts = list(original_alt_alleles)
-    self.alleles_to_remove = set(alleles_to_remove)
-
-  def keep_index(
-      self, allele_index: int, ref_is_zero: bool | str = False
-  ) -> bool:
-    if ref_is_zero:
-      return True if allele_index == 0 else self.keep_index(allele_index - 1)
-    else:
-      return self.original_alts[allele_index] not in self.alleles_to_remove
-
-  def retained_alt_alleles(self) -> Sequence[str]:
-    return [
-        alt for alt in self.original_alts if alt not in self.alleles_to_remove
-    ]
-
-  def reindex_allele_indexed_fields(
-      self, variant: variants_pb2.Variant, fields: frozenset[tuple[str, bool]]
-  ) -> None:
-    """Updates variant.call fields indexed by ref + alt_alleles.
-
-    Args:
-      variant: Variant proto. We will update the info fields of the Variant.call
-        protos.
-      fields: Iterable of string. Each string should provide a key to an
-        alternative allele indexed field in VariantCall.info fields. Each field
-        specified here will be updated to remove values associated with alleles
-        no longer wanted according to this remapper object.
-    """
-    for field_info in fields:
-      field = field_info[0]
-      ref_is_zero = field_info[1]
-      for call in variant.calls:
-        if field in call.info:
-          entry = call.info[field]
-          updated = [
-              v
-              for i, v in enumerate(entry.values)
-              if self.keep_index(i, ref_is_zero=ref_is_zero)
-          ]
-          # We cannot do entry.values[:] = updated as the ListValue type "does
-          # not support assignment" so we have to do this grossness.
-          del entry.values[:]
-          entry.values.extend(updated)
-
-
-def prune_alleles(
-    variant: variants_pb2.Variant, alt_alleles_to_remove: set[str]
-) -> variants_pb2.Variant:
-  """Remove the alt alleles in alt_alleles_to_remove from canonical_variant.
-
-  Args:
-    variant: variants_pb2.Variant.
-    alt_alleles_to_remove: iterable of str. Alt alleles to remove from variant.
-
-  Returns:
-    variants_pb2.Variant with the alt alleles removed from alternate_bases.
-  """
-  # If we aren't removing any alt alleles, just return the unmodified variant.
-  if not alt_alleles_to_remove:
-    return variant
-
-  new_variant = variants_pb2.Variant()
-  new_variant.CopyFrom(variant)
-
-  # Cleanup any VariantCall.info fields indexed by alt allele.
-  remapper = AlleleRemapper(variant.alternate_bases, alt_alleles_to_remove)
-  remapper.reindex_allele_indexed_fields(
-      new_variant, _ALT_ALLELE_INDEXED_FORMAT_FIELDS
-  )
-  new_variant.alternate_bases[:] = remapper.retained_alt_alleles()
-
-  return new_variant
-
-
-def get_multiallelic_distributions(
-    call_variants_outputs: Sequence[deepvariant_pb2.CallVariantsOutput],
-    pruned_alleles: set[str],
-) -> np.ndarray:
-  """Return 9 values for 3 distributions from given multiallelic CVOs.
-
-  This function is only called for sites with two alt alleles remaining after
-  pruning. However, call_variants_outputs contains CVOs from pruned and unpruned
-  alleles, so we ignore the CVOs containing alleles that were pruned.
-
-  Args:
-    call_variants_outputs: list of CVOs for a multiallelic site with exactly two
-      alts after pruning. For such a site, we would expect 3 CVOs (alt1, alt2,
-      alt1/2). However, there may be more than 3 CVOs if some alleles were
-      pruned at this site.
-    pruned_alleles: set of strings corresponding to pruned alleles. Used to
-      filter CVOs for pruned alleles.
-
-  Returns:
-    final_probs: array of shape (1, 9). The 9 values correspond to three model
-      output distributions. The first is from the image containing alt1, the
-      second is from the image for alt2, the third is from the image with both
-      alt1 and alt2.
-  """
-
-  alt_allele_indices_to_probs = {}
-  first_alt_index = None
-  second_alt_index = None
-
-  # Find the CVOs with two alts, corresponding to the image with alt1 and alt2.
-  for cvo in call_variants_outputs:
-    indices = cvo.alt_allele_indices.indices[:]
-    curr_alleles = [cvo.variant.alternate_bases[i] for i in indices]
-    curr_alleles_pruned = any([a in pruned_alleles for a in curr_alleles])
-
-    # Ignore CVOs containing pruned alleles.
-    if len(indices) == 2 and not curr_alleles_pruned:
-      first_alt_index = min(indices)
-      second_alt_index = max(indices)
-      probs = cvo.genotype_probabilities[:]
-      alt_allele_indices_to_probs[(first_alt_index, second_alt_index)] = probs
-
-  # Find the single alt CVOs.
-  for cvo in call_variants_outputs:
-    if len(cvo.alt_allele_indices.indices[:]) == 1:
-      index = cvo.alt_allele_indices.indices[0]
-      if index == first_alt_index or index == second_alt_index:
-        probs = cvo.genotype_probabilities[:]
-        alt_allele_indices_to_probs[index] = probs
-
-  assert len(alt_allele_indices_to_probs) == 3
-  # Concatenate all probabilities into one array.
-  final_probs = np.array([
-      alt_allele_indices_to_probs[first_alt_index]
-      + alt_allele_indices_to_probs[second_alt_index]
-      + alt_allele_indices_to_probs[(first_alt_index, second_alt_index)]
-  ])
-  return final_probs
-
-
-@functools.lru_cache
-def get_multiallelic_model(
-    use_multiallelic_model: bool,
-) -> tf.keras.Model | None:
-  """Loads and returns the model, which must be in saved model format.
-
-  Args:
-    use_multiallelic_model: if True, use a specialized model for genotype
-      resolution of multiallelic cases with two alts.
-
-  Returns:
-    A keras model instance if use_multiallelic_model, else None.
-  """
-
-  if not use_multiallelic_model:
-    return None
-
-  curr_dir = os.path.dirname(__file__)
-  multiallelic_model_path = os.path.join(curr_dir, 'multiallelic_model')
-
-
-  return tf.keras.models.load_model(multiallelic_model_path, compile=False)
-
-
 def normalize_predictions(predictions: Sequence[float]) -> Sequence[float]:
   """Normalize predictions and handle soft-filtered alt alleles."""
   if sum(predictions) == 0:
@@ -1098,7 +1011,7 @@ def is_non_autosome(variant: variants_pb2.Variant) -> bool:
   # pylint: disable=g-complex-comprehension
   haploid_contigs = [item for part in parts for item in part.split()]
   # pylint: enable=g-complex-comprehension
-  return haploid_contigs and variant.reference_name in haploid_contigs  # pytype: disable=bad-return-type
+  return haploid_contigs and variant.reference_name in haploid_contigs  # pyrefly: ignore[bad-return]
 
 
 def is_in_regions(
@@ -1167,7 +1080,6 @@ def resolve_call_variant_outputs_by_model(
 def merge_predictions(
     call_variants_outputs: Sequence[deepvariant_pb2.CallVariantsOutput],
     qual_filter: float | None = None,
-    multiallelic_model: tf.keras.Model | None = None,
     debug_output_all_candidates: str | None = None,
 ) -> tuple[variants_pb2.Variant, Sequence[float]]:
   """Merges the predictions from the multi-allelic calls."""
@@ -1195,7 +1107,7 @@ def merge_predictions(
         canonical_variant
     )
     if is_non_autosome(canonical_variant) and not is_in_regions(
-        canonical_variant, par_regions
+        canonical_variant, par_regions  # pyrefly: ignore[bad-argument-type]
     ):
       return canonical_variant, correct_nonautosome_probabilities(
           list(first_call.genotype_probabilities), canonical_variant
@@ -1204,15 +1116,7 @@ def merge_predictions(
 
   # Special handling of multiallelic variants
   alt_alleles_to_remove = get_alt_alleles_to_remove(
-      call_variants_outputs, qual_filter
-  )
-
-  # flattened_probs_dict is only used with the multiallelic model
-  flattened_probs_dict = convert_call_variants_outputs_to_probs_dict(
-      canonical_variant,
-      call_variants_outputs,
-      alt_alleles_to_remove,
-      debug_output_all_candidates,
+      call_variants_outputs, qual_filter  # pyrefly: ignore[bad-argument-type]
   )
 
   if debug_output_all_candidates == 'INFO':
@@ -1222,16 +1126,10 @@ def merge_predictions(
         '|'.join(canonical_variant.alternate_bases),
     )
   if debug_output_all_candidates != 'ALT':
-    canonical_variant = prune_alleles(canonical_variant, alt_alleles_to_remove)
-  # Run alternate model for multiallelic cases.
-  num_alts = len(canonical_variant.alternate_bases)
-  if num_alts == 2 and multiallelic_model is not None:
-    # We have 3 CVOs for 2 alts. In this case, there are 6 possible genotypes.
-    cvo_probs = get_multiallelic_distributions(
-        call_variants_outputs, alt_alleles_to_remove
+    canonical_variant = dv_utils.prune_alleles(
+        canonical_variant, alt_alleles_to_remove
     )
-    normalized_predictions = multiallelic_model(cvo_probs).numpy().tolist()[0]
-  elif _MULTIALLELIC_MODE.value == 'product':
+  if _MULTIALLELIC_MODE.value == 'product':
     # New logic: "overlap-count" with product fusion.
     # 1. Collect information about each CVO's example.
     example_info = []
@@ -1279,6 +1177,12 @@ def merge_predictions(
     # 4. Normalize the final predictions.
     normalized_predictions = normalize_predictions(predictions)
   else:
+    flattened_probs_dict = convert_call_variants_outputs_to_probs_dict(
+        call_variants_outputs[0].variant,
+        call_variants_outputs,
+        alt_alleles_to_remove,
+        debug_output_all_candidates,
+    )
 
     def min_alt_filter(probs):
       return min([x for x in probs if x != _FILTERED_ALT_PROB] or [0])
@@ -1298,21 +1202,54 @@ def merge_predictions(
   # simplify can change those alleles so we cannot simplify until afterwards.
   canonical_variant = variant_utils.simplify_variant_alleles(canonical_variant)
   if is_non_autosome(canonical_variant) and not is_in_regions(
-      canonical_variant, par_regions
+      canonical_variant, par_regions  # pyrefly: ignore[bad-argument-type]
   ):
     return canonical_variant, correct_nonautosome_probabilities(
-        normalized_predictions, canonical_variant
+        normalized_predictions, canonical_variant  # pyrefly: ignore[bad-argument-type]
     )
   else:
     return canonical_variant, normalized_predictions
 
 
+def get_vcf_contigs(vcf_reader: vcf.VcfReader) -> frozenset[str]:
+  """Returns the names of the contigs declared in the VCF header."""
+  header = vcf_reader.header
+  contigs = frozenset(c.name for c in header.contigs) if header else frozenset()
+  if not contigs:
+    raise ValueError('The VCF header has no ##contig lines.')
+  return contigs
+
+
+def _pon_variant_meets_min_af(
+    pon_variant: variants_pb2.Variant, min_af_f32: float
+) -> bool:
+  """Returns True if pon_variant has no INFO/AF or max(INFO/AF) >= min_af_f32."""
+  if min_af_f32 <= 0.0 or 'AF' not in pon_variant.info:
+    return True
+  af_values = struct_utils.get_number_field(pon_variant.info, 'AF')
+  if not af_values:
+    return True
+  return max(af_values) >= min_af_f32
+
+
 def should_filter(
     variant: variants_pb2.Variant,
-    pon_vcf_reader: vcf.VcfReader,
+    pon_vcf_reader: vcf.VcfReader | None,
     padding_bases: int = 0,
+    pon_min_af: float = 0.0,
 ) -> bool:
-  """Returns True if the variant should be filtered based on PON."""
+  """Returns True if the variant should be filtered based on PON.
+
+  Args:
+    variant: The variant to look up in the PON.
+    pon_vcf_reader: Reader for the PON VCF, or None when there is no PON.
+    padding_bases: Number of bases to pad the lookup region on each side.
+    pon_min_af: Minimum INFO/AF in the PON VCF required to filter a matching
+      variant. PON records without INFO/AF are always filtered.
+
+  Returns:
+    True if a matching PON record lacks INFO/AF or has INFO/AF >= pon_min_af.
+  """
   if pon_vcf_reader is None:
     return False
   query_region = ranges.make_range(
@@ -1323,11 +1260,21 @@ def should_filter(
   pon_variants = list(pon_vcf_reader.query(query_region))
   if not pon_variants:
     return False
+  # htslib stores VCF Float INFO values as IEEE-754 float32, so a literal like
+  # AF=0.0001 reads back as 9.999999747378752e-05 in float64. Round pon_min_af
+  # to float32 so variants at the exact threshold are kept in the filter.
+  min_af_f32 = (
+      struct.unpack('f', struct.pack('f', pon_min_af))[0]
+      if pon_min_af > 0.0
+      else 0.0
+  )
   # TODO: Consider improving this logic to directly match the
   # contig name, the position, and REF and ALT directly.
   variant_key = variant_utils.variant_key(variant)
   for pon_variant in pon_variants:
-    if variant_key == variant_utils.variant_key(pon_variant):
+    if variant_key == variant_utils.variant_key(
+        pon_variant
+    ) and _pon_variant_meets_min_af(pon_variant, min_af_f32):
       return True
   return False
 
@@ -1335,13 +1282,157 @@ def should_filter(
 def add_pon_filter(
     variant_generator: Iterator[variants_pb2.Variant],
     pon_vcf_reader: vcf.VcfReader,
+    pon_min_af: float = 0.0,
 ) -> Iterator[variants_pb2.Variant]:
+  """Yields variants, replacing PASS with the PON filter for PON variants."""
+  pon_contigs = get_vcf_contigs(pon_vcf_reader)
+  skipped_contigs = set()
   for variant in variant_generator:
-    if dv_vcf_constants.DEEP_VARIANT_PASS in variant.filter and should_filter(
-        variant, pon_vcf_reader
-    ):
-      variant.filter.remove(dv_vcf_constants.DEEP_VARIANT_PASS)
-      variant.filter.append(dv_vcf_constants.DEEP_VARIANT_PON)
+    if dv_vcf_constants.DEEP_VARIANT_PASS in variant.filter:
+      if variant.reference_name not in pon_contigs:
+        if variant.reference_name not in skipped_contigs:
+          skipped_contigs.add(variant.reference_name)
+          logging.warning(
+              'Contig %s is not in the PON VCF; calls on it are not PON'
+              ' filtered.',
+              variant.reference_name,
+          )
+      elif should_filter(
+          variant,
+          pon_vcf_reader,
+          pon_min_af=pon_min_af,
+      ):
+        variant.filter.remove(dv_vcf_constants.DEEP_VARIANT_PASS)
+        variant.filter.append(dv_vcf_constants.DEEP_VARIANT_PON)
+    yield variant
+
+
+def maybe_rescue_missed_calls(
+    variant: variants_pb2.Variant, min_vaf: float
+) -> None:
+  """Rescues tandem dup insertions with high tumor VAF and no normal support.
+
+  For somatic calling, tandem duplications can be missed because normal short
+  reads may still align to the alt haplotype. This function rescues such
+  variants by checking:
+    1. The variant is labeled as a tandem duplication (IS_TANDEM_DUP for
+       exact matches >= 5bp, or IS_NEAR_TANDEM_DUP for near matches > 10bp
+       with >= 70% sequence similarity to the adjacent reference).
+    2. The resolved alt allele is an insertion >= 5bp for IS_TANDEM_DUP or
+       > 10bp for IS_NEAR_TANDEM_DUP (guards against multi-allelic candidates
+       where a sibling alt was the tandem dup).
+    3. The variant is currently filtered as RefCall, GERMLINE, LowQual,
+       PASS, or NoCall. (PASS variants are included because WriteSomatic in
+       vcf_writer.cc can overwrite heterozygous PASS to GERMLINE.)
+    4. Tumor VAF is >= min_vaf.
+    5. Normal has zero alt allele depth (NAD alt = 0).
+
+  If all conditions are met, the FILTER is changed to RESCUED. For variants
+  that are already GERMLINE, or that are heterozygous PASS (which WriteSomatic
+  in vcf_writer.cc would override to GERMLINE), the filter is set to
+  GERMLINE;RESCUED to preserve the germline classification.
+
+  Args:
+    variant: Variant proto to potentially rescue.
+    min_vaf: Minimum tumor VAF threshold for rescue.
+  """
+  if not min_vaf or min_vaf <= 0:
+    return  # Rescue disabled.
+
+  # Check for tandem duplication labels set by make_examples.
+  is_tandem_dup = struct_utils.get_bool_field(
+      variant.info, 'IS_TANDEM_DUP', is_single_field=True
+  )
+  is_near_tandem_dup = struct_utils.get_bool_field(
+      variant.info, 'IS_NEAR_TANDEM_DUP', is_single_field=True
+  )
+  if not is_tandem_dup and not is_near_tandem_dup:
+    return
+
+  # Verify the resolved alt allele is actually an insertion of sufficient
+  # length. IS_TANDEM_DUP requires >= 5bp, IS_NEAR_TANDEM_DUP requires > 10bp.
+  if len(variant.alternate_bases) != 1:
+    return  # Unexpected: postprocess should have resolved to a single alt.
+  alt = variant.alternate_bases[0]
+  ref = variant.reference_bases
+  insert_len = len(alt) - len(ref)
+  if is_tandem_dup and insert_len < dv_constants.MIN_TANDEM_DUP_INSERT_LENGTH:
+    return  # Not an insertion >= 5bp; skip.
+  if (
+      is_near_tandem_dup
+      and not is_tandem_dup
+      and insert_len < dv_constants.MIN_NEAR_TANDEM_DUP_INSERT_LENGTH
+  ):
+    return  # Not an insertion > 10bp; skip.
+
+  # Only rescue variants with a rescuable filter.
+  if not set(variant.filter).intersection(RESCUABLE_FILTERS):
+    return
+
+  call = variant_utils.only_call(variant)
+
+  # Check tumor VAF.
+  if 'VAF' not in call.info:
+    return
+  vaf_values = [v.number_value for v in call.info['VAF'].values]
+  if not vaf_values:
+    return
+  max_vaf = max(vaf_values)
+  if max_vaf < min_vaf:
+    return  # Tumor VAF too low.
+
+  # Check normal allelic depth (NAD).
+  nad_values = variantcall_utils.get_nad(call)
+  if nad_values:
+    # NAD[0] is ref count, NAD[1:] are alt counts.
+    alt_nad = nad_values[1:] if len(nad_values) > 1 else []
+    if any(count > 0 for count in alt_nad):
+      return  # Normal has alt support; likely germline.
+
+  # All conditions met: rescue this variant.
+  # Preserve GERMLINE alongside RESCUED (written as "GERMLINE;RESCUED" in VCF)
+  # because it is informative: it tells downstream users the model classified
+  # the variant as germline but we overrode that based on tandem dup evidence.
+  # For other filters (RefCall, LowQual, NoCall), just RESCUED is sufficient.
+  #
+  # There are TWO sources of the GERMLINE filter:
+  # 1. add_somatic_germline_filter() in Python (based on NAF threshold) — this
+  #    runs before rescue, so GERMLINE is already in variant.filter.
+  # 2. WriteSomatic() in vcf_writer.cc — overrides heterozygous PASS variants
+  #    to GERMLINE.  This runs AFTER rescue, so we must proactively detect
+  #    would-be-GERMLINE variants (heterozygous + PASS) and tag them now.
+  is_germline = dv_vcf_constants.DEEP_VARIANT_GERMLINE in variant.filter
+  if not is_germline:
+    # Check if WriteSomatic would override this to GERMLINE:
+    # heterozygous genotype (not 0/0, not ./., not 1/1) and currently PASS.
+    genotype = tuple(call.genotype)
+    is_het = len(genotype) == 2 and genotype not in ((0, 0), (-1, -1), (1, 1))
+    if is_het and dv_vcf_constants.DEEP_VARIANT_PASS in variant.filter:
+      is_germline = True
+  if is_germline:
+    variant.filter[:] = [
+        dv_vcf_constants.DEEP_VARIANT_GERMLINE,
+        dv_vcf_constants.DEEP_VARIANT_RESCUED,
+    ]
+  else:
+    variant.filter[:] = [dv_vcf_constants.DEEP_VARIANT_RESCUED]
+
+
+def add_rescue_filter(
+    variant_generator: Iterator[variants_pb2.Variant],
+    min_vaf: float,
+) -> Iterator[variants_pb2.Variant]:
+  """Applies rescue filtering to a variant stream.
+
+  Args:
+    variant_generator: Iterator of Variant protos.
+    min_vaf: Minimum tumor VAF to rescue.
+
+  Yields:
+    Variant protos with RESCUED filter applied where appropriate.
+  """
+  for variant in variant_generator:
+    maybe_rescue_missed_calls(variant, min_vaf)
     yield variant
 
 
@@ -1368,6 +1459,7 @@ def write_variants_to_vcf(
       ]:
         count += 1
         if _PROCESS_SOMATIC.value:
+          maybe_rescue_missed_calls(variant, _RESCUED_MIN_VAF.value)
           writer.write_somatic(variant)
         else:
           writer.write(variant)
@@ -1386,12 +1478,11 @@ def _transform_call_variant_group_to_output_variant(
     qual_filter: float,
     multi_allelic_qual_filter: float,
     sample_name: str,
-    use_multiallelic_model: bool,
     debug_output_all_candidates: str | None,
 ) -> variants_pb2.Variant:
   """Transforms a group of CalVariantOutput to VariantOutput.
 
-  The group of CVOs present in the call_variants_group are converted to the
+  The group of CVOs present in the call_variant_group are converted to the
   Variant proto, with the following filters applied: 1) variants are omitted
   if their quality is lower than the `qual_filter` threshold. 2) multi-allelic
   variants omit individual alleles whose qualities are lower than the
@@ -1403,22 +1494,16 @@ def _transform_call_variant_group_to_output_variant(
     multi_allelic_qual_filter: double. The qual value below which to filter
       multi-allelic variants.
     sample_name: str. Sample name to write to VCF file.
-    use_multiallelic_model: if True, use a specialized model for genotype
-      resolution of multiallelic cases with two alts.
     debug_output_all_candidates: if 'ALT', output all alleles considered by
       DeepVariant as ALT alleles.
 
   Returns:
     the Variant proto.
   """
-  multiallelic_model = get_multiallelic_model(
-      use_multiallelic_model=use_multiallelic_model
-  )
   outputs = _sort_grouped_variants(call_variant_group)
   canonical_variant, predictions = merge_predictions(
       outputs,
       multi_allelic_qual_filter,
-      multiallelic_model=multiallelic_model,
       debug_output_all_candidates=debug_output_all_candidates,
   )
   return add_call_to_variant(
@@ -1426,6 +1511,9 @@ def _transform_call_variant_group_to_output_variant(
       predictions,
       qual_filter=qual_filter,
       sample_name=sample_name,
+      somatic_min_prob_ratio=(
+          _SOMATIC_MIN_PROB_RATIO.value if _PROCESS_SOMATIC.value else None
+      ),
   )
 
 
@@ -1451,15 +1539,27 @@ def _transform_call_variants_output_to_variants(
         _QUAL_FILTER.value,
         _MULT_ALLELIC_QUAL_FILTER.value,
         sample_name,
-        _USE_MULTIALLELIC_MODEL.value,
         _DEBUG_OUTPUT_ALL_CANDIDATES.value,
     )
+
+
+def _get_temp_dir() -> str | None:
+  """Returns the configured temporary directory, creating it if needed.
+
+  Returns:
+    Path string from `--temp_dir` if set, or `None` to use the system default
+    temporary directory (`TMPDIR`).
+  """
+  if _TEMP_DIR.value:
+    os.makedirs(_TEMP_DIR.value, exist_ok=True)
+    return _TEMP_DIR.value
+  return None
 
 
 def dump_variants_to_temp_file(
     variant_protos: Iterator[variants_pb2.Variant],
 ) -> tempfile._TemporaryFileWrapper:
-  temp = tempfile.NamedTemporaryFile()
+  temp = tempfile.NamedTemporaryFile(dir=_get_temp_dir())
   tfrecord.write_tfrecords(variant_protos, temp.name)
   return temp
 
@@ -1488,39 +1588,53 @@ def group_call_variants_outputs(
 
 
 def _concat_vcf(
-    output_file: str, temp_vcf_files: Sequence[tempfile._TemporaryFileWrapper]
+    output_file: str,
+    temp_vcf_files: Sequence[str | tempfile._TemporaryFileWrapper],
 ) -> None:
-  """Concatenates a set of temp (g)VCF files."""
-  vcf_files_to_concat = [f.name for f in temp_vcf_files]
+  """Concatenates an ordered sequence of temporary (g)VCF shard files."""
+  vcf_files_to_concat = [
+      f if isinstance(f, str) else f.name for f in temp_vcf_files
+  ]
   vcf_concat.concat(output_file, vcf_files_to_concat)
 
 
 def process_contiguous_partition(
-    contiguous_range_set: Sequence[range_pb2.Range],
+    contiguous_range_set: Sequence[range_struct.RangeStruct],
     contigs: Sequence[reference_pb2.ContigInfo],
     cvo_paths: Sequence[str],
     temp_file_name: str,
     sample_name: str,
+    pre_routed: bool = False,
 ) -> Iterator[variants_pb2.Variant]:
   """Postprocess all CVOs in the given partition and returns an iterator.
 
   Args:
     contiguous_range_set: set of contiguous ranges to load and transform.
     contigs: all contigs from ref
-    cvo_paths: paths to all CVO files
-    temp_file_name: path to temp file to variants to.
+    cvo_paths: paths to all CVO files (or pre-routed bucket files for this
+      partition when `pre_routed` is True).
+    temp_file_name: path to temp file to write sorted variants to.
     sample_name: the sample name to use for the output VCF and gVCF.
+    pre_routed: if True, `cvo_paths` already contain only records belonging to
+      `contiguous_range_set`, so range re-filtering is skipped and the temporary
+      `cvo_paths` bucket files are deleted immediately after sorting.
 
   Returns:
     An iterator of processed variants.
   """
   start_time = time.time()
-  num_cvo_records = postprocess_variants_lib.process_single_sites_tfrecords(
-      contigs,
-      cvo_paths,
-      temp_file_name,
-      contiguous_range_set,
-  )
+  if not cvo_paths:
+    num_cvo_records = 0
+  else:
+    num_cvo_records = postprocess_variants_lib.process_single_sites_tfrecords(
+        contigs,
+        cvo_paths,
+        temp_file_name,
+        [] if pre_routed else contiguous_range_set,
+    )
+    if pre_routed:
+      for bucket_path in cvo_paths:
+        _safe_remove(bucket_path)
   if contiguous_range_set:
     logging.info(
         'Processing region %s:%s-%s:%s',
@@ -1718,30 +1832,10 @@ def _merge_phasing_blocks(
   merger.correct_and_print_read_stats(output_path)
 
 
-def _load_phasing_info(
-    switches_output_path: str,
-) -> dict[tuple[str, str], int]:
-  """Loads the phasing info from the merge_reads output.
-
-  Args:
-    switches_output_path: path to the switches output TSV file.
-
-  Returns:
-    A map from (shard, region) to a boolean indicating whether the phasing
-    blocks in the shard and region need to be switched.
-  """
-  phasing_info = {}
-  with open(switches_output_path, 'r') as f:
-    for line in f:
-      shard, region, switch_status = line.split('\t')
-      phasing_info[shard, region] = int(switch_status)
-  return phasing_info
-
-
 def run_postprocess_variants_on_region(
     output_vcf: str,
     output_gvcf: str,
-    partition: Sequence[range_pb2.Range],
+    partition: Sequence[range_struct.RangeStruct],
     contigs: Sequence[reference_pb2.ContigInfo],
     all_cvo_paths: Sequence[str],
     header: variants_pb2.VcfHeader,
@@ -1749,6 +1843,8 @@ def run_postprocess_variants_on_region(
     sample_name: str,
     emit_variants_as_tfrecords: bool,
     output_tfrecord_file: str,
+    pre_routed_cvo: bool = False,
+    pre_routed_nonvariant_paths: Sequence[str] | None = None,
 ) -> None:
   """Runs postprocess_variants on the given partition.
 
@@ -1758,19 +1854,23 @@ def run_postprocess_variants_on_region(
   Args:
     output_vcf: path to the output VCF file.
     output_gvcf: path to the output gVCF file.
-    partition: a list of nucleus.genomics.v1.Range protos.
+    partition: a list of nucleus.RangeStruct objects.
     contigs: all contigs from ref
-    all_cvo_paths: paths to all CVO files
+    all_cvo_paths: paths to all CVO files (or pre-routed bucket files for this
+      partition when `pre_routed_cvo` is True).
     header: the VCF header
     is_empty: if the partition is empty.
     sample_name: the sample name to use for the output VCF and gVCF.
     emit_variants_as_tfrecords: if True, emit variants as TFRecords.
     output_tfrecord_file: path to the output TFRecord file.
+    pre_routed_cvo: if True, `all_cvo_paths` are pre-bucketed for `partition`.
+    pre_routed_nonvariant_paths: optional pre-bucketed non-variant gVCF TFRecord
+      bucket files restricted to `partition`.
 
   Returns:
     None (the output is written to the output_vcf and output_gvcf files).
   """
-  temp = tempfile.NamedTemporaryFile()
+  temp = tempfile.NamedTemporaryFile(dir=_get_temp_dir())
   start_time = time.time()
   if not is_empty:
     variant_generator = process_contiguous_partition(
@@ -1779,11 +1879,15 @@ def run_postprocess_variants_on_region(
         all_cvo_paths,
         temp.name,
         sample_name,
+        pre_routed=pre_routed_cvo,
     )
     pon_reader = (
         vcf.VcfReader(_PON_FILTERING.value) if _PON_FILTERING.value else None
     )
-    variant_generator = add_pon_filter(variant_generator, pon_reader)
+    if pon_reader is not None:
+      variant_generator = add_pon_filter(
+          variant_generator, pon_reader, pon_min_af=_PON_MIN_AF.value
+      )
   else:
     logging.info('call_variants_output is empty. Writing out empty VCF.')
     variant_generator = iter([])
@@ -1805,6 +1909,8 @@ def run_postprocess_variants_on_region(
         header,
         partition,
         variant_generator,
+        pre_routed_nonvariant_paths=pre_routed_nonvariant_paths,
+        contigs=contigs,
     )
   temp.close()
 
@@ -1813,9 +1919,11 @@ def emit_variants_to_vcf(
     output_vcf: str,
     output_gvcf: str,
     header: variants_pb2.VcfHeader,
-    partition: Sequence[range_pb2.Range],
+    partition: Sequence[range_struct.RangeStruct],
     variant_generator: Iterator[variants_pb2.Variant],
     variant_tfrecord_path: str = '',
+    pre_routed_nonvariant_paths: Sequence[str] | None = None,
+    contigs: Sequence[reference_pb2.ContigInfo] | None = None,
 ) -> None:
   """Writes variants either from an iterator or a TFRecord file to VCF/gVCF.
 
@@ -1823,9 +1931,16 @@ def emit_variants_to_vcf(
     output_vcf: path to the output VCF file.
     output_gvcf: path to the output gVCF file.
     header: the VCF header
-    partition: a list of nucleus.genomics.v1.Range protos.
+    partition: a list of nucleus.RangeStruct objects.
     variant_generator: an iterator of variants to write to the VCF file.
     variant_tfrecord_path: path to the variant TFRecord file.
+    pre_routed_nonvariant_paths: optional pre-bucketed non-variant gVCF TFRecord
+      bucket files restricted to `partition`. Passing `None` falls back to
+      scanning all unrouted shards from `--nonvariant_site_tfrecord_path`;
+      passing an empty sequence `[]` indicates pre-routing found zero
+      non-variant records for `partition`.
+    contigs: optional reference ContigInfo sequence used to sort
+      `pre_routed_nonvariant_paths` into a single sorted TFRecord.
   """
   start_time = time.time()
   if not _NONVARIANT_SITE_TFRECORD_PATH.value:
@@ -1846,30 +1961,304 @@ def emit_variants_to_vcf(
         'VCF creation took %s minutes', (time.time() - start_time) / 60
     )
   else:
-    tmp_variant_file = None
-    if not variant_tfrecord_path:
-      tmp_variant_file = dump_variants_to_temp_file(variant_generator)
-      variant_tfrecord_path = tmp_variant_file.name
+    with contextlib.ExitStack() as stack:
+      if not variant_tfrecord_path:
+        tmp_variant_file = stack.enter_context(
+            dump_variants_to_temp_file(variant_generator)
+        )
+        variant_tfrecord_path = tmp_variant_file.name
 
-    merge_variants.merge_and_write_variants_and_nonvariants(
-        _ONLY_KEEP_PASS.value,
-        variant_tfrecord_path,
-        tfrecord.expanded_paths_if_sharded(
+      if pre_routed_nonvariant_paths is not None:
+        if not pre_routed_nonvariant_paths:
+          nonvariant_paths_for_merge = []
+        else:
+          if contigs is None:
+            raise ValueError(
+                'contigs must be provided when pre_routed_nonvariant_paths is'
+                ' non-empty.'
+            )
+          # Keep the sorted file and the external-sort chunks inside the
+          # bucket directory, so the parent's TemporaryDirectory removes them
+          # even if this worker dies mid-sort.
+          scratch_dir = os.path.dirname(pre_routed_nonvariant_paths[0])
+          sorted_gvcf_path = os.path.join(
+              scratch_dir,
+              'sorted_' + os.path.basename(pre_routed_nonvariant_paths[0]),
+          )
+          stack.callback(_safe_remove, sorted_gvcf_path)
+          postprocess_variants_lib.sort_variant_tfrecords(
+              contigs,
+              pre_routed_nonvariant_paths,
+              sorted_gvcf_path,
+              scratch_dir=scratch_dir,
+          )
+          for bucket_path in pre_routed_nonvariant_paths:
+            _safe_remove(bucket_path)
+          nonvariant_paths_for_merge = [sorted_gvcf_path]
+      else:
+        nonvariant_paths_for_merge = tfrecord.expanded_paths_if_sharded(
             _NONVARIANT_SITE_TFRECORD_PATH.value
-        ),
-        _REF.value,
-        output_vcf,
-        output_gvcf,
-        header,
-        partition,
-        _PROCESS_SOMATIC.value,
-    )
-    if tmp_variant_file:
-      tmp_variant_file.close()
+        )
+
+      merge_variants.merge_and_write_variants_and_nonvariants(
+          _ONLY_KEEP_PASS.value,
+          variant_tfrecord_path,
+          nonvariant_paths_for_merge,
+          _REF.value,
+          output_vcf,
+          output_gvcf,
+          header,
+          partition,
+          _PROCESS_SOMATIC.value,
+      )
     logging.info(
         'VCF and gVCF creation took %s minutes.',
         (time.time() - start_time) / 60,
     )
+
+
+def _emit_stitched_partition_to_vcf(
+    output_vcf: str,
+    output_gvcf: str,
+    header: variants_pb2.VcfHeader,
+    partition: Sequence[range_struct.RangeStruct],
+    variant_tfrecord_path: str,
+    pre_routed_nonvariant_paths: Sequence[str] | None,
+    contigs: Sequence[reference_pb2.ContigInfo],
+) -> None:
+  """Top-level ProcessPoolExecutor worker emitting a stitched partition VCF.
+
+  Args:
+    output_vcf: Destination path for the partition VCF shard.
+    output_gvcf: Destination path for the partition gVCF shard.
+    header: VCF header proto.
+    partition: Genomic intervals belonging to this partition.
+    variant_tfrecord_path: Path to the phase-stitched Variant TFRecord shard.
+    pre_routed_nonvariant_paths: Pre-bucketed non-variant gVCF TFRecord paths
+      for this partition, or None.
+    contigs: Reference ContigInfo sequence for sorting gVCF buckets.
+  """
+  emit_variants_to_vcf(
+      output_vcf,
+      output_gvcf,
+      header,
+      partition,
+      iter([]),
+      variant_tfrecord_path=variant_tfrecord_path,
+      pre_routed_nonvariant_paths=pre_routed_nonvariant_paths,
+      contigs=contigs,
+  )
+
+
+def _get_mp_context() -> mp_context.BaseContext:
+  """Returns a multiprocessing BaseContext for ProcessPoolExecutor.
+
+  Returns:
+    A `multiprocessing.context.BaseContext` supporting worker pool creation.
+  """
+  if isinstance(multiprocessing, types.ModuleType):
+    return multiprocessing.get_context()
+  return multiprocessing
+
+
+def _snapshot_postprocess_flags() -> dict[str, object]:
+  """Captures resolved postprocessing flag values for child worker processes.
+
+  Ensures `ABSL_FORKSERVER` and `spawn` worker processes inherit in-memory flag
+  overrides applied in `main()` (e.g. `apply_flags_for_postprocessing` from
+  `--checkpoint_json`), imported postprocessing flags (`haplotypes` and
+  `logging_level`), and `flagsaver` overrides in unit tests even after
+  `g3_multiprocessing` mutates `sys.argv[0]`.
+
+  Returns:
+    Mapping from flag name to resolved flag value for postprocessing workers.
+  """
+  tracked_flags = [
+      *[v for v in globals().values() if isinstance(v, flags.FlagHolder)],
+      *flags.FLAGS.get_flags_for_module(haplotypes),
+      *flags.FLAGS.get_flags_for_module(logging_level),
+  ]
+  return {
+      f.name: flags.FLAGS[f.name].value
+      for f in tracked_flags
+      if f.name in flags.FLAGS
+  }
+
+
+def _init_worker_flags(flag_values: dict[str, object]) -> None:
+  """Initializes worker process flags to match the parent process state.
+
+  Args:
+    flag_values: Mapping from flag name to resolved value captured in parent.
+  """
+  flags.FLAGS.mark_as_parsed()
+  for name, value in flag_values.items():
+    if name in flags.FLAGS:
+      flags.FLAGS[name].value = value
+
+
+def _compute_safe_router_threads(
+    max_workers: int,
+    num_inputs: int,
+    num_partitions: int,
+) -> int:
+  """Computes a router thread count bounded by open file-descriptor limits.
+
+  Raises the soft `RLIMIT_NOFILE` toward the hard limit (up to 65536) when
+  permitted by the OS, then caps concurrent C++ router threads so `num_routers *
+  (num_partitions + 2) + 256` never exceeds the active soft `RLIMIT_NOFILE`.
+
+  Args:
+    max_workers: Requested maximum worker count.
+    num_inputs: Number of input TFRecord shards to route.
+    num_partitions: Number of destination partition buckets per router thread.
+
+  Returns:
+    Safe router thread count in `[1, 16]`.
+  """
+  desired = min(max(1, max_workers), max(1, num_inputs), 16)
+  try:
+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target_soft = (
+        65536
+        if hard_limit == resource.RLIM_INFINITY
+        else min(max(soft_limit, 65536), hard_limit)
+    )
+    if soft_limit != resource.RLIM_INFINITY and soft_limit < target_soft:
+      try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, hard_limit))
+        soft_limit = target_soft
+      except (OSError, ValueError):
+        pass
+    if soft_limit != resource.RLIM_INFINITY:
+      usable_fds = max(1, soft_limit - 256)
+      fds_per_router = max(1, num_partitions + 2)
+      max_by_fds = max(1, usable_fds // fds_per_router)
+      return min(desired, max_by_fds)
+  except (OSError, ValueError):
+    pass
+  return desired
+
+
+def _split_into_contiguous_chunks(
+    items: Sequence[str], num_chunks: int
+) -> list[list[str]]:
+  """Splits `items` into `num_chunks` contiguous, near-equal, ordered chunks.
+
+  Contiguous (rather than round-robin) assignment means concatenating the
+  chunks in order reproduces `items` exactly. Routed buckets are concatenated
+  in router order, so records keep the original shard order and stable-sort
+  tie-breaking does not depend on the number of router threads.
+
+  Args:
+    items: Ordered items to split.
+    num_chunks: Number of chunks to return; must be >= 1.
+
+  Returns:
+    List of `num_chunks` lists whose concatenation equals `items`. Chunk sizes
+    differ by at most one; trailing chunks are empty when `num_chunks >
+    len(items)`.
+  """
+  base, extra = divmod(len(items), num_chunks)
+  chunks = []
+  start = 0
+  for chunk_idx in range(num_chunks):
+    size = base + (1 if chunk_idx < extra else 0)
+    chunks.append(list(items[start : start + size]))
+    start += size
+  return chunks
+
+
+def _preroute_tfrecords_to_partitions(
+    *,
+    input_paths: Sequence[str],
+    partitions: Sequence[Sequence[range_struct.RangeStruct]],
+    bucket_dir: str,
+    prefix: str,
+    max_workers: int,
+    route_fn: Callable[
+        [
+            Sequence[str],
+            Sequence[Sequence[range_struct.RangeStruct]],
+            Sequence[str],
+        ],
+        Sequence[int],
+    ],
+) -> list[list[str]]:
+  """Routes input TFRecords into per-partition uncompressed buckets in 1 pass.
+
+  Reads each input TFRecord file once across up to 16 parallel C++ router
+  threads (with the Python GIL released), avoiding `O(num_partitions)` duplicate
+  GZIP decompression and preventing multi-GB per-worker in-memory vectors.
+
+  Input files are assigned to router threads in contiguous ranges, so each
+  partition's buckets, read in the returned order, preserve the input order.
+
+  Buckets are uncompressed: `bucket_dir` needs room for the full uncompressed
+  size of all routed records (several times the GZIP-compressed input size).
+
+  Args:
+    input_paths: Input TFRecord shard paths to route.
+    partitions: Partition range lists defining each target bucket.
+    bucket_dir: Temporary directory where bucket TFRecords are written.
+    prefix: Filename prefix (`'cvo'` or `'gvcf'`) for bucket files.
+    max_workers: Maximum parallel router threads to use.
+    route_fn: C++ pybind routing function (`route_single_site_tfrecords` or
+      `route_variant_tfrecords`).
+
+  Returns:
+    List of length `len(partitions)`, where entry `p` is the ordered list of
+    non-empty uncompressed bucket TFRecord paths belonging to partition `p`.
+  """
+  num_partitions = len(partitions)
+  routed_by_partition: list[list[str]] = [[] for _ in range(num_partitions)]
+  if not input_paths or num_partitions == 0:
+    return routed_by_partition
+
+  num_routers = _compute_safe_router_threads(
+      max_workers=max_workers,
+      num_inputs=len(input_paths),
+      num_partitions=num_partitions,
+  )
+  chunks = _split_into_contiguous_chunks(input_paths, num_routers)
+
+  chunk_bucket_paths: list[list[str]] = []
+  for router_idx in range(num_routers):
+    chunk_bucket_paths.append([
+        os.path.join(
+            bucket_dir, f'{prefix}_r{router_idx:02d}_p{part_idx:04d}.tfrecord'
+        )
+        for part_idx in range(num_partitions)
+    ])
+
+  start_time = time.time()
+  with concurrent.futures.ThreadPoolExecutor(max_workers=num_routers) as pool:
+    futures = [
+        pool.submit(route_fn, chunks[r], partitions, chunk_bucket_paths[r])
+        for r in range(num_routers)
+    ]
+    chunk_counts = [fut.result() for fut in futures]
+
+  total_routed = 0
+  for router_idx, counts in enumerate(chunk_counts):
+    for part_idx, count in enumerate(counts):
+      if count > 0:
+        routed_by_partition[part_idx].append(
+            chunk_bucket_paths[router_idx][part_idx]
+        )
+        total_routed += count
+
+  logging.info(
+      'Pre-routed %d %s records from %d files into %d partitions using %d'
+      ' threads in %.2f minutes.',
+      total_routed,
+      prefix,
+      len(input_paths),
+      num_partitions,
+      num_routers,
+      (time.time() - start_time) / 60.0,
+  )
+  return routed_by_partition
 
 
 def stitch_phase_sets(
@@ -1884,6 +2273,40 @@ def stitch_phase_sets(
   )
 
 
+def _safe_remove(path: str) -> None:
+  """Removes a file, ignoring errors if it doesn't exist."""
+  try:
+    os.remove(path)
+  except FileNotFoundError:
+    pass
+
+
+def _wait_for_futures_or_cancel(
+    executor: concurrent.futures.Executor,
+    futures: Sequence[concurrent.futures.Future[object]],
+) -> None:
+  """Waits for `futures`, failing fast when any of them raises.
+
+  Leaving a `with ProcessPoolExecutor` block on an exception calls
+  `shutdown(wait=True)` without cancelling, so every queued partition would
+  still run to completion before the error surfaced. This cancels all pending
+  work first, then re-raises the first error.
+
+  Args:
+    executor: Executor that owns `futures`.
+    futures: Futures to wait for.
+
+  Raises:
+    Exception: The first exception raised by any future.
+  """
+  try:
+    for fut in concurrent.futures.as_completed(futures):
+      fut.result()
+  except BaseException:
+    executor.shutdown(wait=False, cancel_futures=True)
+    raise
+
+
 def _process_partitions_in_parallel(
     *,
     contigs: Sequence[reference_pb2.ContigInfo],
@@ -1892,31 +2315,45 @@ def _process_partitions_in_parallel(
     is_empty: bool,
     sample_name: str,
     emit_variants_as_tfrecords: bool,
-    temp_vcf_files: Sequence[tempfile._TemporaryFileWrapper],
-    temp_gvcf_files: Sequence[tempfile._TemporaryFileWrapper],
-    temp_tfrecord_files: Sequence[tempfile._TemporaryFileWrapper],
-    temp_tfrecord_output_files: Sequence[tempfile._TemporaryFileWrapper],
-    partitions: Sequence[Sequence[range_pb2.Range]],
+    temp_vcf_paths: Sequence[str],
+    temp_gvcf_paths: Sequence[str],
+    temp_tfrecord_paths: Sequence[str],
+    temp_tfrecord_output_paths: Sequence[str],
+    partitions: Sequence[Sequence[range_struct.RangeStruct]],
     num_partitions: int,
-):
-  """Processes multiple partitions in parallel.
+    switches_output_path: str,
+    routed_cvo_by_partition: Sequence[Sequence[str]] | None = None,
+    routed_gvcf_by_partition: Sequence[Sequence[str]] | None = None,
+) -> None:
+  """Processes multiple partitions in parallel with crash-safe supervision.
+
+  Uses `concurrent.futures.ProcessPoolExecutor` instead of
+  `multiprocessing.Pool` so an unexpected child `SIGKILL` (e.g. OOM) raises
+  `BrokenProcessPool` immediately rather than deadlocking
+  `starmap_async().get()`.
 
   Args:
-    contigs: all contigs from ref
-    all_cvo_paths: paths to all CVO files
-    header: the VCF header
-    is_empty: if the partition is empty.
-    sample_name: the sample name to use for the output VCF and gVCF.
-    emit_variants_as_tfrecords: if True, emit variants as TFRecords.
-    temp_vcf_files: temporary VCF files.
-    temp_gvcf_files: temporary gVCF files.
-    temp_tfrecord_files: temporary TFRecord files.
-    temp_tfrecord_output_files: temporary TFRecord output files.
-    partitions: the partitions to process.
-    num_partitions: the number of partitions.
-
-  Returns:
-    None (the output is written to the output_vcf and output_gvcf files).
+    contigs: Reference ContigInfo messages defining chromosomal sort order.
+    all_cvo_paths: Fallback unrouted CallVariantsOutput shard paths.
+    header: VCF header proto.
+    is_empty: True when all CallVariantsOutput inputs contain zero records.
+    sample_name: Sample name to use for the output VCF and gVCF.
+    emit_variants_as_tfrecords: If True, write intermediate Variant TFRecords
+      for cross-partition phase stitching before final VCF/gVCF emission.
+    temp_vcf_paths: Per-partition destination VCF shard file paths.
+    temp_gvcf_paths: Per-partition destination gVCF shard file paths.
+    temp_tfrecord_paths: Per-partition intermediate Variant TFRecord file paths.
+    temp_tfrecord_output_paths: Per-partition stitched Variant TFRecord paths.
+    partitions: Genomic range lists defining each partition.
+    num_partitions: Total number of partitions.
+    switches_output_path: Path to phase switches TSV file written by
+      `_merge_phasing_blocks` and consumed by `stitch_phase_sets`.
+    routed_cvo_by_partition: Optional pre-bucketed CVO TFRecord path lists per
+      partition. `None` falls back to scanning `all_cvo_paths`; an empty entry
+      `[]` indicates pre-routing found zero CVO records for that partition.
+    routed_gvcf_by_partition: Optional pre-bucketed non-variant gVCF TFRecord
+      path lists per partition. `None` falls back to scanning unrouted gVCF
+      shards; an empty entry `[]` indicates zero gVCF records in that partition.
   """
   logging.info(
       'Running postprocess_variants with parallelism using %s CPUs over'
@@ -1924,44 +2361,70 @@ def _process_partitions_in_parallel(
       _CPUS.value,
       num_partitions,
   )
-  with multiprocessing.Pool(_CPUS.value) as pool:
-    tasks = []
+  pre_routed_cvo = routed_cvo_by_partition is not None
+  with concurrent.futures.ProcessPoolExecutor(
+      max_workers=_CPUS.value,
+      mp_context=_get_mp_context(),
+      initializer=_init_worker_flags,
+      initargs=(_snapshot_postprocess_flags(),),
+  ) as executor:
+    futures = []
     for task_id in range(num_partitions):
-      tasks.append(
-          (
-              temp_vcf_files[task_id].name,
-              temp_gvcf_files[task_id].name,
+      task_cvo_paths = (
+          routed_cvo_by_partition[task_id]
+          if routed_cvo_by_partition is not None
+          else all_cvo_paths
+      )
+      task_gvcf_paths = (
+          None
+          if emit_variants_as_tfrecords or routed_gvcf_by_partition is None
+          else routed_gvcf_by_partition[task_id]
+      )
+      futures.append(
+          executor.submit(
+              run_postprocess_variants_on_region,
+              temp_vcf_paths[task_id],
+              temp_gvcf_paths[task_id],
               partitions[task_id],
               contigs,
-              all_cvo_paths,
+              task_cvo_paths,
               header,
               is_empty,
               sample_name,
               emit_variants_as_tfrecords,
-              temp_tfrecord_files[task_id].name,
-          ),
+              temp_tfrecord_paths[task_id],
+              pre_routed_cvo,
+              task_gvcf_paths,
+          )
       )
-    async_result = pool.starmap_async(run_postprocess_variants_on_region, tasks)
-    async_result.get()
+    _wait_for_futures_or_cancel(executor, futures)
 
     if emit_variants_as_tfrecords:
       stitch_phase_sets(
-          tfrecord_paths=[t.name for t in temp_tfrecord_files],
-          switches_output_path=_PHASED_READS_SWITCHES_OUTPUT_PATH.value,
-          output_tfrecord_paths=[t.name for t in temp_tfrecord_output_files],
+          tfrecord_paths=temp_tfrecord_paths,
+          switches_output_path=switches_output_path,
+          output_tfrecord_paths=temp_tfrecord_output_paths,
       )
-      tasks = []
+      emit_futures = []
       for task_id in range(num_partitions):
-        tasks.append((
-            temp_vcf_files[task_id].name,
-            temp_gvcf_files[task_id].name,
-            header,
-            partitions[task_id],
-            iter([]),
-            temp_tfrecord_output_files[task_id].name,
-        ))
-      async_result = pool.starmap_async(emit_variants_to_vcf, tasks)
-      async_result.get()
+        task_gvcf_paths = (
+            routed_gvcf_by_partition[task_id]
+            if routed_gvcf_by_partition is not None
+            else None
+        )
+        emit_futures.append(
+            executor.submit(
+                _emit_stitched_partition_to_vcf,
+                temp_vcf_paths[task_id],
+                temp_gvcf_paths[task_id],
+                header,
+                partitions[task_id],
+                temp_tfrecord_output_paths[task_id],
+                task_gvcf_paths,
+                contigs,
+            )
+        )
+      _wait_for_futures_or_cancel(executor, emit_futures)
 
 
 def _process_partitions_sequentially(
@@ -1972,65 +2435,92 @@ def _process_partitions_sequentially(
     is_empty: bool,
     sample_name: str,
     emit_variants_as_tfrecords: bool,
-    temp_vcf_files: Sequence[tempfile._TemporaryFileWrapper],
-    temp_gvcf_files: Sequence[tempfile._TemporaryFileWrapper],
-    temp_tfrecord_files: Sequence[tempfile._TemporaryFileWrapper],
-    temp_tfrecord_output_files: Sequence[tempfile._TemporaryFileWrapper],
-    partitions: Sequence[Sequence[range_pb2.Range]],
+    temp_vcf_paths: Sequence[str],
+    temp_gvcf_paths: Sequence[str],
+    temp_tfrecord_paths: Sequence[str],
+    temp_tfrecord_output_paths: Sequence[str],
+    partitions: Sequence[Sequence[range_struct.RangeStruct]],
     num_partitions: int,
-):
-  """Processes multiple partitions sequentially.
-
-  This mode minimizes the memory usage.
+    switches_output_path: str,
+    routed_cvo_by_partition: Sequence[Sequence[str]] | None = None,
+    routed_gvcf_by_partition: Sequence[Sequence[str]] | None = None,
+) -> None:
+  """Processes multiple partitions sequentially in a single process.
 
   Args:
-    contigs: all contigs from ref
-    all_cvo_paths: paths to all CVO files
-    header: the VCF header
-    is_empty: if the partition is empty.
-    sample_name: the sample name to use for the output VCF and gVCF.
-    emit_variants_as_tfrecords: if true, emit variants as TFRecords.
-    temp_vcf_files: temporary VCF files.
-    temp_gvcf_files: temporary gVCF files.
-    temp_tfrecord_files: temporary TFRecord files.
-    temp_tfrecord_output_files: temporary TFRecord output files.
-    partitions: the partitions to process.
-    num_partitions: the number of partitions.
-
-  Returns:
-    None (the output is written to the output_vcf and output_gvcf files).
+    contigs: Reference ContigInfo messages defining chromosomal sort order.
+    all_cvo_paths: Fallback unrouted CallVariantsOutput shard paths.
+    header: VCF header proto.
+    is_empty: True when all CallVariantsOutput inputs contain zero records.
+    sample_name: Sample name to use for the output VCF and gVCF.
+    emit_variants_as_tfrecords: If True, write intermediate Variant TFRecords
+      for cross-partition phase stitching before final VCF/gVCF emission.
+    temp_vcf_paths: Per-partition destination VCF shard file paths.
+    temp_gvcf_paths: Per-partition destination gVCF shard file paths.
+    temp_tfrecord_paths: Per-partition intermediate Variant TFRecord file paths.
+    temp_tfrecord_output_paths: Per-partition stitched Variant TFRecord paths.
+    partitions: Genomic range lists defining each partition.
+    num_partitions: Total number of partitions.
+    switches_output_path: Path to phase switches TSV file written by
+      `_merge_phasing_blocks` and consumed by `stitch_phase_sets`.
+    routed_cvo_by_partition: Optional pre-bucketed CVO TFRecord path lists per
+      partition. `None` falls back to scanning `all_cvo_paths`; an empty entry
+      `[]` indicates pre-routing found zero CVO records for that partition.
+    routed_gvcf_by_partition: Optional pre-bucketed non-variant gVCF TFRecord
+      path lists per partition. `None` falls back to scanning unrouted gVCF
+      shards; an empty entry `[]` indicates zero gVCF records in that partition.
   """
   logging.info(
       'Running postprocess_variants sequentially over %s partitions.',
       num_partitions,
   )
+  pre_routed_cvo = routed_cvo_by_partition is not None
   for task_id in range(num_partitions):
+    task_cvo_paths = (
+        routed_cvo_by_partition[task_id]
+        if routed_cvo_by_partition is not None
+        else all_cvo_paths
+    )
+    task_gvcf_paths = (
+        None
+        if emit_variants_as_tfrecords or routed_gvcf_by_partition is None
+        else routed_gvcf_by_partition[task_id]
+    )
     run_postprocess_variants_on_region(
-        temp_vcf_files[task_id].name,
-        temp_gvcf_files[task_id].name,
+        temp_vcf_paths[task_id],
+        temp_gvcf_paths[task_id],
         partitions[task_id],
         contigs,
-        all_cvo_paths,
+        task_cvo_paths,
         header,
         is_empty,
         sample_name,
         emit_variants_as_tfrecords,
-        temp_tfrecord_files[task_id].name,
+        temp_tfrecord_paths[task_id],
+        pre_routed_cvo=pre_routed_cvo,
+        pre_routed_nonvariant_paths=task_gvcf_paths,
     )
   if emit_variants_as_tfrecords:
     stitch_phase_sets(
-        tfrecord_paths=[t.name for t in temp_tfrecord_files],
-        switches_output_path=_PHASED_READS_SWITCHES_OUTPUT_PATH.value,
-        output_tfrecord_paths=[t.name for t in temp_tfrecord_output_files],
+        tfrecord_paths=temp_tfrecord_paths,
+        switches_output_path=switches_output_path,
+        output_tfrecord_paths=temp_tfrecord_output_paths,
     )
     for task_id in range(num_partitions):
+      task_gvcf_paths = (
+          routed_gvcf_by_partition[task_id]
+          if routed_gvcf_by_partition is not None
+          else None
+      )
       emit_variants_to_vcf(
-          temp_vcf_files[task_id].name,
-          temp_gvcf_files[task_id].name,
+          temp_vcf_paths[task_id],
+          temp_gvcf_paths[task_id],
           header,
           partitions[task_id],
           iter([]),
-          temp_tfrecord_output_files[task_id].name,
+          temp_tfrecord_output_paths[task_id],
+          pre_routed_nonvariant_paths=task_gvcf_paths,
+          contigs=contigs,
       )
 
 
@@ -2041,8 +2531,9 @@ def run_postprocessing_over_multiple_partitions(
     header: variants_pb2.VcfHeader,
     is_empty: bool,
     sample_name: str,
+    switches_output_path: str,
 ) -> None:
-  """Runs postprocessing over multiple partitions.
+  """Runs postprocessing over multiple partitions with single-pass pre-routing.
 
   Args:
     contigs: all contigs from ref
@@ -2050,9 +2541,8 @@ def run_postprocessing_over_multiple_partitions(
     header: the VCF header
     is_empty: if the partition is empty.
     sample_name: the sample name to use for the output VCF and gVCF.
-
-  Returns:
-    None (the output is written to the output_vcf and output_gvcf files).
+    switches_output_path: path to phase switches file (written by
+      merge_phasing_blocks, read by stitch_phase_sets).
   """
   calling_regions = calling_regions_utils.build_calling_regions(
       contigs=contigs,
@@ -2062,66 +2552,128 @@ def run_postprocessing_over_multiple_partitions(
       regions_to_exclude=[],
       ref_n_regions=[],
   )
-  num_partitions = max(_NUM_PARTITIONS.value, _CPUS.value)
-  partitions = calling_regions_utils.partition_calling_regions(
-      calling_regions, num_partitions=num_partitions
+  target_partitions = max(
+      1,
+      _NUM_PARTITIONS.value,
+      _CPUS.value * 2 if _CPUS.value > 1 else _CPUS.value,
   )
-  temp_vcf_files = [
-      tempfile.NamedTemporaryFile(suffix='.gz') for _ in partitions
-  ]
-  temp_gvcf_files = [
-      tempfile.NamedTemporaryFile(suffix='.gz') for _ in partitions
-  ]
-  temp_tfrecord_files = [
-      tempfile.NamedTemporaryFile(suffix='.tfrecord') for _ in partitions
-  ]
-  temp_tfrecord_output_files = [
-      tempfile.NamedTemporaryFile(suffix='.tfrecord') for _ in partitions
-  ]
+  total_bps = sum(max(0, r.end - r.start) for r in calling_regions)
+  if total_bps > 0:
+    target_partitions = max(1, min(target_partitions, total_bps))
+  else:
+    target_partitions = 1
+  partitions = calling_regions_utils.partition_calling_regions(
+      calling_regions, num_partitions=target_partitions
+  )
+  num_partitions = len(partitions)
   emit_variants_as_tfrecords = bool(_PHASED_READS_INPUT_PATH.value)
 
-  if _CPUS.value > 1:
-    _process_partitions_in_parallel(
-        contigs=contigs,
-        all_cvo_paths=all_cvo_paths,
-        header=header,
-        is_empty=is_empty,
-        sample_name=sample_name,
-        emit_variants_as_tfrecords=emit_variants_as_tfrecords,
-        temp_vcf_files=temp_vcf_files,
-        temp_gvcf_files=temp_gvcf_files,
-        temp_tfrecord_files=temp_tfrecord_files,
-        temp_tfrecord_output_files=temp_tfrecord_output_files,
-        partitions=partitions,
-        num_partitions=num_partitions,
-    )
-  else:
-    _process_partitions_sequentially(
-        contigs=contigs,
-        all_cvo_paths=all_cvo_paths,
-        header=header,
-        is_empty=is_empty,
-        sample_name=sample_name,
-        emit_variants_as_tfrecords=emit_variants_as_tfrecords,
-        temp_vcf_files=temp_vcf_files,
-        temp_gvcf_files=temp_gvcf_files,
-        temp_tfrecord_files=temp_tfrecord_files,
-        temp_tfrecord_output_files=temp_tfrecord_output_files,
-        partitions=partitions,
-        num_partitions=num_partitions,
-    )
+  temp_root = _get_temp_dir()
+  with tempfile.TemporaryDirectory(
+      prefix='postprocess_parts_', dir=temp_root
+  ) as part_dir:
+    temp_vcf_paths = [
+        os.path.join(part_dir, f'part_{i:04d}.vcf.gz')
+        for i in range(num_partitions)
+    ]
+    temp_gvcf_paths = [
+        os.path.join(part_dir, f'part_{i:04d}.g.vcf.gz')
+        for i in range(num_partitions)
+    ]
+    temp_tfrecord_paths = [
+        os.path.join(part_dir, f'part_{i:04d}.tfrecord')
+        for i in range(num_partitions)
+    ]
+    temp_tfrecord_output_paths = [
+        os.path.join(part_dir, f'part_{i:04d}.stitched.tfrecord')
+        for i in range(num_partitions)
+    ]
 
-  _concat_vcf(_OUTFILE.value, temp_vcf_files)
-  if _NONVARIANT_SITE_TFRECORD_PATH.value:
-    _concat_vcf(_GVCF_OUTFILE.value, temp_gvcf_files)
-  for temp_vcf_file in temp_vcf_files:
-    temp_vcf_file.close()
-  for temp_gvcf_file in temp_gvcf_files:
-    temp_gvcf_file.close()
-  for temp_tfrecord_file in temp_tfrecord_files:
-    temp_tfrecord_file.close()
-  for temp_tfrecord_output_file in temp_tfrecord_output_files:
-    temp_tfrecord_output_file.close()
+    with tempfile.TemporaryDirectory(
+        prefix='postprocess_buckets_', dir=temp_root
+    ) as bucket_dir:
+      router_workers = max(1, _CPUS.value)
+      # With a single partition there is nothing to route: every record
+      # belongs to it, so pre-routing would only copy all inputs to temporary
+      # disk and force an external sort of the whole gVCF. Use the streaming
+      # fallback (`None`) instead.
+      use_prerouting = num_partitions > 1
+      if use_prerouting:
+        logging.info(
+            'Pre-routing records into uncompressed per-partition buckets under'
+            ' %s. This needs temporary disk space for the full uncompressed'
+            ' size of the CallVariantsOutput and gVCF records; set --temp_dir'
+            ' or TMPDIR to a disk-backed directory with enough space if'
+            ' needed.',
+            bucket_dir,
+        )
+      if not use_prerouting:
+        routed_cvo_by_partition = None
+      elif is_empty:
+        routed_cvo_by_partition = [[] for _ in range(num_partitions)]
+      else:
+        routed_cvo_by_partition = _preroute_tfrecords_to_partitions(
+            input_paths=all_cvo_paths,
+            partitions=partitions,
+            bucket_dir=bucket_dir,
+            prefix='cvo',
+            max_workers=router_workers,
+            route_fn=postprocess_variants_lib.route_single_site_tfrecords,
+        )
+      routed_gvcf_by_partition = None
+      if use_prerouting and _NONVARIANT_SITE_TFRECORD_PATH.value:
+        nonvariant_paths = tfrecord.expanded_paths_if_sharded(
+            _NONVARIANT_SITE_TFRECORD_PATH.value
+        )
+        routed_gvcf_by_partition = _preroute_tfrecords_to_partitions(
+            input_paths=nonvariant_paths,
+            partitions=partitions,
+            bucket_dir=bucket_dir,
+            prefix='gvcf',
+            max_workers=router_workers,
+            route_fn=postprocess_variants_lib.route_variant_tfrecords,
+        )
+
+      if _CPUS.value > 1:
+        _process_partitions_in_parallel(
+            contigs=contigs,
+            all_cvo_paths=all_cvo_paths,
+            header=header,
+            is_empty=is_empty,
+            sample_name=sample_name,
+            emit_variants_as_tfrecords=emit_variants_as_tfrecords,
+            temp_vcf_paths=temp_vcf_paths,
+            temp_gvcf_paths=temp_gvcf_paths,
+            temp_tfrecord_paths=temp_tfrecord_paths,
+            temp_tfrecord_output_paths=temp_tfrecord_output_paths,
+            partitions=partitions,
+            num_partitions=num_partitions,
+            switches_output_path=switches_output_path,
+            routed_cvo_by_partition=routed_cvo_by_partition,
+            routed_gvcf_by_partition=routed_gvcf_by_partition,
+        )
+      else:
+        _process_partitions_sequentially(
+            contigs=contigs,
+            all_cvo_paths=all_cvo_paths,
+            header=header,
+            is_empty=is_empty,
+            sample_name=sample_name,
+            emit_variants_as_tfrecords=emit_variants_as_tfrecords,
+            temp_vcf_paths=temp_vcf_paths,
+            temp_gvcf_paths=temp_gvcf_paths,
+            temp_tfrecord_paths=temp_tfrecord_paths,
+            temp_tfrecord_output_paths=temp_tfrecord_output_paths,
+            partitions=partitions,
+            num_partitions=num_partitions,
+            switches_output_path=switches_output_path,
+            routed_cvo_by_partition=routed_cvo_by_partition,
+            routed_gvcf_by_partition=routed_gvcf_by_partition,
+        )
+
+    _concat_vcf(_OUTFILE.value, temp_vcf_paths)  # pyrefly: ignore[bad-argument-type]
+    if _NONVARIANT_SITE_TFRECORD_PATH.value:
+      _concat_vcf(_GVCF_OUTFILE.value, temp_gvcf_paths)  # pyrefly: ignore[bad-argument-type]
 
 
 def run_postprocessing_without_partitioning(
@@ -2131,6 +2683,7 @@ def run_postprocessing_without_partitioning(
     header: variants_pb2.VcfHeader,
     is_empty: bool,
     sample_name: str,
+    switches_output_path: str,
 ) -> None:
   """Runs postprocessing without any partitioning.
 
@@ -2140,6 +2693,8 @@ def run_postprocessing_without_partitioning(
     header: the VCF header
     is_empty: if the partition is empty.
     sample_name: the sample name to use for the output VCF and gVCF.
+    switches_output_path: path to phase switches file (written by
+      merge_phasing_blocks, read by stitch_phase_sets).
 
   Returns:
     None (the output is written to the output_vcf and output_gvcf files).
@@ -2148,14 +2703,17 @@ def run_postprocessing_without_partitioning(
       'Running postprocess_variants without parallelism or partitions.'
   )
   emit_variants_as_tfrecords = bool(_PHASED_READS_INPUT_PATH.value)
+  temp_root = _get_temp_dir()
   tmp_tfrecord_file = None
   tmp_tfrecord_file_name = ''
   if emit_variants_as_tfrecords:
-    tmp_tfrecord_file = tempfile.NamedTemporaryFile(suffix='.tfrecord')
+    tmp_tfrecord_file = tempfile.NamedTemporaryFile(
+        suffix='.tfrecord', dir=temp_root
+    )
     tmp_tfrecord_file_name = tmp_tfrecord_file.name
   run_postprocess_variants_on_region(
-      _OUTFILE.value,
-      _GVCF_OUTFILE.value,
+      _OUTFILE.value,  # pyrefly: ignore[bad-argument-type]
+      _GVCF_OUTFILE.value,  # pyrefly: ignore[bad-argument-type]
       [],
       contigs,
       all_cvo_paths,
@@ -2166,15 +2724,17 @@ def run_postprocessing_without_partitioning(
       tmp_tfrecord_file_name,
   )
   if emit_variants_as_tfrecords:
-    output_tfrecord_file = tempfile.NamedTemporaryFile(suffix='.tfrecord')
+    output_tfrecord_file = tempfile.NamedTemporaryFile(
+        suffix='.tfrecord', dir=temp_root
+    )
     stitch_phase_sets(
         tfrecord_paths=[tmp_tfrecord_file_name],
-        switches_output_path=_PHASED_READS_SWITCHES_OUTPUT_PATH.value,
+        switches_output_path=switches_output_path,
         output_tfrecord_paths=[output_tfrecord_file.name],
     )
     emit_variants_to_vcf(
-        _OUTFILE.value,
-        _GVCF_OUTFILE.value,
+        _OUTFILE.value,  # pyrefly: ignore[bad-argument-type]
+        _GVCF_OUTFILE.value,  # pyrefly: ignore[bad-argument-type]
         header,
         [],
         iter([]),
@@ -2251,30 +2811,19 @@ def main(argv=()):
           errors.CommandLineError,
       )
 
-    if (
-        _USE_MULTIALLELIC_MODEL.value
-        and _DEBUG_OUTPUT_ALL_CANDIDATES.value == 'ALT'
-    ):
-      errors.log_and_raise(
-          (
-              'debug_output_all_candidates=ALT is incompatible with the '
-              'multiallelic model. Use INFO instead.'
-          ),
-          errors.CommandLineError,
-      )
-
-    if _NUM_PARTITIONS.value > 0 and _NUM_PARTITIONS.value < _CPUS.value:
+    if _CPUS.value > 1 and 0 < _NUM_PARTITIONS.value < 2 * _CPUS.value:
       logging.warning(
-          '--num_partitions is less than --cpus. Setting --num_partitions to'
-          ' --cpus=%s',
-          _CPUS.value,
+          '--num_partitions=%s is less than 2 * --cpus. Using 2 * --cpus=%s'
+          ' partitions instead.',
+          _NUM_PARTITIONS.value,
+          2 * _CPUS.value,
       )
 
     proto_utils.uses_fast_cpp_protos_or_die()
     logging_level.set_from_flag()
 
     fasta_reader = pysam.FastaFile(
-        filename=_pysam_resolve_file_path(_REF.value)
+        filename=_pysam_resolve_file_path(_REF.value)  # pyrefly: ignore[bad-argument-type]
     )
     contigs = []
     for reference_index in range(fasta_reader.nreferences):
@@ -2286,7 +2835,7 @@ def main(argv=()):
           )
       )
 
-    cvo_paths = get_cvo_paths(_INFILE.value)
+    cvo_paths = get_cvo_paths(_INFILE.value)  # pyrefly: ignore[bad-argument-type]
     small_model_cvo_paths = []
     if _SMALL_MODEL_CVO_RECORDS.value:
       small_model_cvo_paths = get_cvo_paths(_SMALL_MODEL_CVO_RECORDS.value)
@@ -2318,57 +2867,89 @@ def main(argv=()):
               description='Filtered by Panel of Normals (PON)',
           )
       )
+      with vcf.VcfReader(_PON_FILTERING.value) as pon_reader:
+        pon_contigs = get_vcf_contigs(pon_reader)
+      if pon_contigs.isdisjoint(c.name for c in contigs):
+        raise ValueError(
+            'None of the contigs in --pon_filtering are in --ref. Check that'
+            ' both use the same contig names (for example chr1 vs 1).'
+        )
 
-    if _PHASED_READS_INPUT_PATH.value:
-      logging.info(
-          'Attempting to merge phasing blocks from %s',
-          _PHASED_READS_INPUT_PATH.value,
-      )
-      logging.info(
-          'Writing switches to %s',
-          _PHASED_READS_SWITCHES_OUTPUT_PATH.value,
-      )
-      logging.info(
-          'Writing corrected reads to %s',
-          _PHASED_READS_CORRECTED_OUTPUT_PATH.value,
-      )
-      _merge_phasing_blocks(
-          _PHASED_READS_INPUT_PATH.value,
-          _PHASED_READS_SWITCHES_OUTPUT_PATH.value,
-          _PHASED_READS_CORRECTED_OUTPUT_PATH.value,
-      )
+    switches_output_path = ''
+    switches_is_temp = False
 
-    is_empty = get_first_cvo_record(all_cvo_paths) is None
-    # Run sequentially in the absence of multiple CPUs or partitions.
-    if _CPUS.value < 1 and _NUM_PARTITIONS.value < 1:
-      run_postprocessing_without_partitioning(
-          contigs=contigs,
-          all_cvo_paths=all_cvo_paths,
-          header=header,
-          is_empty=is_empty,
-          sample_name=sample_name,
-      )
-    else:
-      run_postprocessing_over_multiple_partitions(
-          contigs=contigs,
-          all_cvo_paths=all_cvo_paths,
-          header=header,
-          is_empty=is_empty,
-          sample_name=sample_name,
-      )
+    try:
+      if _PHASED_READS_INPUT_PATH.value:
+        # Resolve default paths for switches output.
+        # Use unique temp files to avoid collisions when multiple instances run
+        # concurrently (see https://github.com/google/deepvariant/issues/1094).
+        switches_output_path = _PHASED_READS_SWITCHES_OUTPUT_PATH.value
+        switches_is_temp = switches_output_path is None
+        if switches_is_temp:
+          fd, switches_output_path = tempfile.mkstemp(
+              prefix='phased_reads_switches_',
+              suffix='.tsv',
+              dir=_get_temp_dir(),
+          )
+          os.close(fd)
+        # Corrected reads path is optional diagnostics; only write if
+        # explicitly requested.
+        corrected_output_path = _PHASED_READS_CORRECTED_OUTPUT_PATH.value or ''
+        logging.info(
+            'Attempting to merge phasing blocks from %s',
+            _PHASED_READS_INPUT_PATH.value,
+        )
+        logging.info(
+            'Writing switches to %s',
+            switches_output_path,
+        )
+        if corrected_output_path:
+          logging.info(
+              'Writing corrected reads to %s',
+              corrected_output_path,
+          )
+        _merge_phasing_blocks(
+            _PHASED_READS_INPUT_PATH.value,
+            switches_output_path,
+            corrected_output_path,
+        )
 
-    start_time = time.time()
-    use_csi = _decide_to_use_csi(contigs)
-    if str(_OUTFILE.value).endswith('.gz'):
-      build_index(_OUTFILE.value, use_csi)
-    if _NONVARIANT_SITE_TFRECORD_PATH.value and str(
-        _GVCF_OUTFILE.value
-    ).endswith('.gz'):
-      build_index(_GVCF_OUTFILE.value, use_csi)
-    logging.info(
-        'Indexing VCF and gVCF took %s minutes.',
-        (time.time() - start_time) / 60,
-    )
+      is_empty = get_first_cvo_record(all_cvo_paths) is None
+      # Run sequentially in the absence of multiple CPUs or partitions.
+      if _CPUS.value < 1 and _NUM_PARTITIONS.value < 1:
+        run_postprocessing_without_partitioning(
+            contigs=contigs,
+            all_cvo_paths=all_cvo_paths,
+            header=header,
+            is_empty=is_empty,
+            sample_name=sample_name,
+            switches_output_path=switches_output_path,
+        )
+      else:
+        run_postprocessing_over_multiple_partitions(
+            contigs=contigs,
+            all_cvo_paths=all_cvo_paths,
+            header=header,
+            is_empty=is_empty,
+            sample_name=sample_name,
+            switches_output_path=switches_output_path,
+        )
+      start_time = time.time()
+      use_csi = _decide_to_use_csi(contigs)
+      if str(_OUTFILE.value).endswith('.gz'):
+        build_index(_OUTFILE.value, use_csi)  # pyrefly: ignore[bad-argument-type]
+      if _NONVARIANT_SITE_TFRECORD_PATH.value and str(
+          _GVCF_OUTFILE.value
+      ).endswith('.gz'):
+        build_index(_GVCF_OUTFILE.value, use_csi)  # pyrefly: ignore[bad-argument-type]
+      logging.info(
+          'Indexing VCF and gVCF took %s minutes.',
+          (time.time() - start_time) / 60,
+      )
+    finally:
+      # Clean up auto-generated temp files.
+      if switches_is_temp:
+        _safe_remove(switches_output_path)
 
 
 if __name__ == '__main__':

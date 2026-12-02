@@ -33,11 +33,11 @@
 #define LEARNING_GENOMICS_DEEPVARIANT_CHANNELS_HOMOPOLYMER_INDEL_QUALITY_CHANNEL_H_
 
 #include <cstdint>
-#include <string>
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 
 namespace learning {
@@ -45,7 +45,7 @@ namespace genomics {
 namespace deepvariant {
 
 using learning::genomics::deepvariant::DeepVariantCall;
-using nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 
 class HomopolymerInDelQualityChannel : public Channel {
  public:
@@ -60,10 +60,7 @@ class HomopolymerInDelQualityChannel : public Channel {
  protected:
   // Helper functions for reading and processing tags from reads
   std::vector<int8_t> GetTPValues(const Read& read);
-  std::vector<std::uint8_t> HomoPolymerWeighted(const Read& read);
-
   static const constexpr int kMaxQScore = 93;
-  static const constexpr int kMaxHomoPolymerWeighted = 30;
 };
 
 }  // namespace deepvariant

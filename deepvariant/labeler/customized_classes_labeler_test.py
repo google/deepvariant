@@ -109,12 +109,22 @@ class CustomizedClassesVariantLabelerTest(parameterized.TestCase):
 
   variants = [snp_class1, snp_class2, multiallelic, non_confident, filtered]
 
-  def _make_labeler(self, variants, confident_regions):
+  def _make_labeler(
+      self,
+      variants,
+      confident_regions,
+      max_insertion_size=None,
+      max_deletion_size=None,
+      filter_unmatched_indels_only=True,
+  ):
     return customized_classes_labeler.CustomizedClassesVariantLabeler(
         truth_vcf_reader=vcf.InMemoryVcfReader(variants),
         confident_regions=confident_regions,
         classes_list=CUSTOMIZED_CLASSES_LIST,
         info_field_name=CUSTOMIZED_INFO_FIELD_NAME,
+        max_insertion_size=max_insertion_size,
+        max_deletion_size=max_deletion_size,
+        filter_unmatched_indels_only=filter_unmatched_indels_only,
     )
 
   @parameterized.parameters(
@@ -262,21 +272,14 @@ class CustomizedClassesVariantLabelerTest(parameterized.TestCase):
     self.assertEqual(is_confident, expected_confident)
 
     # Now call label_variants to exercise the higher-level API.
-    classes_dict = (
-        customized_classes_labeler.CustomizedClassesVariantLabel.classes_dict
-    )
-    if expected_label is None and expected_truth is not None:
-      expected_class_str = (
-          expected_truth.info[
-              customized_classes_labeler.CustomizedClassesVariantLabel.info_field_name
-          ]
-          .values[0]
-          .string_value
-      )
-      expected_label = classes_dict[expected_class_str]
-
     labels = list(labeler.label_variants([candidate]))
     self.assertLen(labels, 1)
+    if expected_label is None and expected_truth is not None:
+      expected_class_str = (
+          expected_truth.info[CUSTOMIZED_INFO_FIELD_NAME].values[0].string_value
+      )
+      expected_label = labels[0].classes_dict[expected_class_str]
+
     self.assertEqual(candidate, labels[0].variant)
     self.assertEqual(expected_confident, labels[0].is_confident)
     self.assertEqual(
@@ -304,6 +307,287 @@ class CustomizedClassesVariantLabelerTest(parameterized.TestCase):
     is_confident, truth_variant = labeler._match(candidate)
     self.assertEqual(is_confident, True)
     self.assertEqual(truth_variant, overlapping[1])
+
+  def test_label_deletion_variant_with_different_vcf_padding(self):
+    # Candidate and truth represent the same biological deletion but with
+    # different VCF padding:
+    # Truth has alleles=['GAAA', 'GAA'] at start=10.
+    # Candidate has alleles=['GA', 'G'] at start=10.
+    # Both strip affixes to (10, 'GA', 'G').
+    # Without affix stripping, reference_bases mismatch ('GAAA' vs 'GA') would
+    # immediately return label 0 (ref).
+    truth_deletion = _add_class_to_variant(
+        test_utils.make_variant(start=10, alleles=['GAAA', 'GAA'], gt=[0, 1]),
+        class_status='class1',
+    )
+    candidate_deletion = test_utils.make_variant(start=10, alleles=['GA', 'G'])
+    labeler = self._make_labeler(
+        [truth_deletion],
+        ranges.RangeSet(
+            [ranges.make_range(truth_deletion.reference_name, 0, 100)]
+        ),
+    )
+    labels = list(labeler.label_variants([candidate_deletion]))
+    self.assertLen(labels, 1)
+    self.assertTrue(labels[0].is_confident)
+    self.assertEqual(labels[0].label_for_alt_alleles([0]), 1)
+
+  def test_label_insertion_variant_with_different_vcf_padding(self):
+    # Candidate and truth represent the same biological insertion but with
+    # different VCF padding:
+    # Truth has alleles=['GA', 'GAAA'] at start=20.
+    # Candidate has alleles=['G', 'GAA'] at start=20.
+    # Both strip affixes to (20, 'G', 'GAA').
+    # Without affix stripping, reference_bases mismatch ('GA' vs 'G') would
+    # immediately return label 0 (ref).
+    truth_insertion = _add_class_to_variant(
+        test_utils.make_variant(start=20, alleles=['GA', 'GAAA'], gt=[0, 1]),
+        class_status='class2',
+    )
+    candidate_insertion = test_utils.make_variant(
+        start=20, alleles=['G', 'GAA']
+    )
+    labeler = self._make_labeler(
+        [truth_insertion],
+        ranges.RangeSet(
+            [ranges.make_range(truth_insertion.reference_name, 0, 100)]
+        ),
+    )
+    labels = list(labeler.label_variants([candidate_insertion]))
+    self.assertLen(labels, 1)
+    self.assertTrue(labels[0].is_confident)
+    self.assertEqual(labels[0].label_for_alt_alleles([0]), 2)
+
+  def test_label_multiallelic_candidate_with_multiple_overlapping_truth_variants(
+      self,
+  ):
+    # Two distinct truth variants at the same position:
+    # one class2 (e.g. somatic A->C) and one class1 (e.g. germline A->G).
+    truth_somatic = _add_class_to_variant(
+        test_utils.make_variant(start=50, alleles=['A', 'C'], gt=[1, 1]),
+        class_status='class2',
+    )
+    truth_germline = _add_class_to_variant(
+        test_utils.make_variant(start=50, alleles=['A', 'G'], gt=[0, 1]),
+        class_status='class1',
+    )
+    # Multi-allelic candidate covering both alternate alleles ['A', 'C', 'G'].
+    candidate = test_utils.make_variant(start=50, alleles=['A', 'C', 'G'])
+    labeler = self._make_labeler(
+        [truth_somatic, truth_germline],
+        ranges.RangeSet(
+            [ranges.make_range(truth_somatic.reference_name, 0, 100)]
+        ),
+    )
+    labels = list(labeler.label_variants([candidate]))
+    self.assertLen(labels, 1)
+    label_obj = labels[0]
+    self.assertTrue(label_obj.is_confident)
+
+    # Alt 0 ('C') should match truth_somatic -> class2 (label 2).
+    self.assertEqual(label_obj.label_for_alt_alleles([0]), 2)
+    # Alt 1 ('G') should match truth_germline -> class1 (label 1).
+    # Under the old single-match logic, truth_germline would not be matched
+    # and alt 1 would be incorrectly assigned label 0.
+    self.assertEqual(label_obj.label_for_alt_alleles([1]), 1)
+    # Composite alt alleles [0, 1] should take the max label (class2 -> 2).
+    self.assertEqual(label_obj.label_for_alt_alleles([0, 1]), 2)
+
+  def test_filter_unmatched_insertion_exceeding_max_size(self):
+    # Insertion of 20 bp (within 24 bp limit).
+    cand_20bp = test_utils.make_variant(start=50, alleles=['A', 'A' + 'T' * 20])
+    # Insertion of 28 bp (exceeds 24 bp limit).
+    cand_28bp = test_utils.make_variant(start=60, alleles=['A', 'A' + 'T' * 28])
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_20bp.reference_name, 0, 200)]
+    )
+    labeler = self._make_labeler(
+        variants=[],
+        confident_regions=confident_regions,
+        max_insertion_size=24,
+    )
+    labels = list(labeler.label_variants([cand_20bp, cand_28bp]))
+    self.assertLen(labels, 2)
+    # 20 bp is within limit -> kept as confident negative (label=0).
+    self.assertTrue(labels[0].is_confident)
+    self.assertEqual(labels[0].label_for_alt_alleles([0]), 0)
+    # 28 bp exceeds limit with no truth match -> marked not confident.
+    self.assertFalse(labels[1].is_confident)
+
+  def test_filter_unmatched_deletion_exceeding_max_size(self):
+    # Deletion of 40 bp (within 50 bp limit).
+    cand_40bp = test_utils.make_variant(start=50, alleles=['A' + 'T' * 40, 'A'])
+    # Deletion of 60 bp (exceeds 50 bp limit).
+    cand_60bp = test_utils.make_variant(
+        start=100, alleles=['A' + 'T' * 60, 'A']
+    )
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_40bp.reference_name, 0, 200)]
+    )
+    labeler = self._make_labeler(
+        variants=[],
+        confident_regions=confident_regions,
+        max_deletion_size=50,
+    )
+    labels = list(labeler.label_variants([cand_40bp, cand_60bp]))
+    self.assertLen(labels, 2)
+    # 40 bp is within limit -> kept as confident negative (label=0).
+    self.assertTrue(labels[0].is_confident)
+    self.assertEqual(labels[0].label_for_alt_alleles([0]), 0)
+    # 60 bp exceeds limit with no truth match -> marked not confident.
+    self.assertFalse(labels[1].is_confident)
+
+  def test_matched_insertion_exceeding_max_size_retained_when_unmatched_only(
+      self,
+  ):
+    # 30 bp insertion matching a somatic truth variant.
+    truth_somatic = _add_class_to_variant(
+        test_utils.make_variant(
+            start=50, alleles=['A', 'A' + 'T' * 30], gt=[1, 1]
+        ),
+        class_status='class2',
+    )
+    cand_30bp = test_utils.make_variant(start=50, alleles=['A', 'A' + 'T' * 30])
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_30bp.reference_name, 0, 200)]
+    )
+    # With filter_unmatched_indels_only=True (default), matched truth
+    # is preserved.
+    labeler = self._make_labeler(
+        variants=[truth_somatic],
+        confident_regions=confident_regions,
+        max_insertion_size=24,
+        filter_unmatched_indels_only=True,
+    )
+    labels = list(labeler.label_variants([cand_30bp]))
+    self.assertLen(labels, 1)
+    self.assertTrue(labels[0].is_confident)
+    self.assertEqual(labels[0].label_for_alt_alleles([0]), 2)
+
+  def test_matched_insertion_exceeding_max_size_dropped_when_strict_filter(
+      self,
+  ):
+    # 30 bp insertion matching a somatic truth variant.
+    truth_somatic = _add_class_to_variant(
+        test_utils.make_variant(
+            start=50, alleles=['A', 'A' + 'T' * 30], gt=[1, 1]
+        ),
+        class_status='class2',
+    )
+    cand_30bp = test_utils.make_variant(start=50, alleles=['A', 'A' + 'T' * 30])
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_30bp.reference_name, 0, 200)]
+    )
+    # With filter_unmatched_indels_only=False, even matching indels are dropped.
+    labeler = self._make_labeler(
+        variants=[truth_somatic],
+        confident_regions=confident_regions,
+        max_insertion_size=24,
+        filter_unmatched_indels_only=False,
+    )
+    labels = list(labeler.label_variants([cand_30bp]))
+    self.assertLen(labels, 1)
+    self.assertFalse(labels[0].is_confident)
+
+  def test_default_no_filtering_keeps_large_indels(self):
+    cand_large_ins = test_utils.make_variant(
+        start=50, alleles=['A', 'A' + 'T' * 30]
+    )
+    cand_large_del = test_utils.make_variant(
+        start=100, alleles=['A' + 'T' * 60, 'A']
+    )
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_large_ins.reference_name, 0, 200)]
+    )
+    labeler = self._make_labeler(
+        variants=[],
+        confident_regions=confident_regions,
+        max_insertion_size=None,
+        max_deletion_size=None,
+    )
+    labels = list(labeler.label_variants([cand_large_ins, cand_large_del]))
+    self.assertLen(labels, 2)
+    self.assertTrue(labels[0].is_confident)
+    self.assertTrue(labels[1].is_confident)
+
+  def test_multiallelic_candidate_exceeding_matched_and_unmatched(self):
+    # Alt 1 is a 30 bp insertion matching truth (class2).
+    # Alt 2 is a 35 bp insertion that does not match truth.
+    # Both exceed max_insertion_size=24.
+    truth_somatic = _add_class_to_variant(
+        test_utils.make_variant(
+            start=50, alleles=['A', 'A' + 'T' * 30], gt=[1, 1]
+        ),
+        class_status='class2',
+    )
+    cand_multiallelic = test_utils.make_variant(
+        start=50, alleles=['A', 'A' + 'T' * 30, 'A' + 'G' * 35]
+    )
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_multiallelic.reference_name, 0, 200)]
+    )
+    labeler = self._make_labeler(
+        variants=[truth_somatic],
+        confident_regions=confident_regions,
+        max_insertion_size=24,
+        filter_unmatched_indels_only=True,
+    )
+    labels = list(labeler.label_variants([cand_multiallelic]))
+    self.assertLen(labels, 1)
+    # Because Alt 2 exceeds threshold and has no matching truth, candidate
+    # must be marked unconfident rather than labeling Alt 2 as REF (0).
+    self.assertFalse(labels[0].is_confident)
+
+  def test_multiallelic_candidate_unmatched_first_then_matched(self):
+    # Same as above but reversing allele order to test order independence.
+    truth_somatic = _add_class_to_variant(
+        test_utils.make_variant(
+            start=50, alleles=['A', 'A' + 'T' * 30], gt=[1, 1]
+        ),
+        class_status='class2',
+    )
+    cand_multiallelic = test_utils.make_variant(
+        start=50, alleles=['A', 'A' + 'G' * 35, 'A' + 'T' * 30]
+    )
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_multiallelic.reference_name, 0, 200)]
+    )
+    labeler = self._make_labeler(
+        variants=[truth_somatic],
+        confident_regions=confident_regions,
+        max_insertion_size=24,
+        filter_unmatched_indels_only=True,
+    )
+    labels = list(labeler.label_variants([cand_multiallelic]))
+    self.assertLen(labels, 1)
+    self.assertFalse(labels[0].is_confident)
+
+  def test_multiallelic_candidate_exceeding_matched_and_non_exceeding(self):
+    # Alt 1 is a 30 bp insertion matching truth (class2, exceeds threshold).
+    # Alt 2 is an SNV (does not exceed threshold).
+    truth_somatic = _add_class_to_variant(
+        test_utils.make_variant(
+            start=50, alleles=['A', 'A' + 'T' * 30], gt=[1, 1]
+        ),
+        class_status='class2',
+    )
+    cand_multiallelic = test_utils.make_variant(
+        start=50, alleles=['A', 'A' + 'T' * 30, 'C']
+    )
+    confident_regions = ranges.RangeSet(
+        [ranges.make_range(cand_multiallelic.reference_name, 0, 200)]
+    )
+    labeler = self._make_labeler(
+        variants=[truth_somatic],
+        confident_regions=confident_regions,
+        max_insertion_size=24,
+        filter_unmatched_indels_only=True,
+    )
+    labels = list(labeler.label_variants([cand_multiallelic]))
+    self.assertLen(labels, 1)
+    self.assertTrue(labels[0].is_confident)
+    self.assertEqual(labels[0].label_for_alt_alleles([0]), 2)
+    self.assertEqual(labels[0].label_for_alt_alleles([1]), 0)
 
 
 if __name__ == '__main__':

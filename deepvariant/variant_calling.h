@@ -40,10 +40,12 @@
 #include <vector>
 
 #include "deepvariant/allelecounter.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "deepvariant/variant_calling_utils.h"
 #include "absl/log/check.h"
 #include "absl/types/span.h"
-#include "third_party/nucleus/protos/range.pb.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/util/samplers.h"
 
@@ -57,37 +59,17 @@ namespace vcf_candidate_importer {
 
 using nucleus::genomics::v1::Variant;
 
-// The alternate allele string for the gVCF "any" alternate allele.
-extern const char* const kGVCFAltAllele;
-
-// In a DeepVariantCall, reads can support an allele that didn't pass our
-// calling thresholds, an so don't appear in the Variant's alternate_bases()
-// list. Such reads are added to the supporting read map keyed to this string
-// value to indicate that they don't support reference but don't support an
-// alternate allele either.
-extern const char* const kSupportingUncalledAllele;
-
-// Constants for the AD (depth by allele), DP (total depth), and VAF (variant
-// allele fraction) format fields.
-extern const char* const kDPFormatField;
-extern const char* const kADFormatField;
-extern const char* const kVAFFormatField;
-extern const char* const kMFFormatField;
-extern const char* const kMDFormatField;
-
-// Implements the less functionality needed to use an Allele as an key in a map.
-struct OrderAllele {
-  bool operator()(const Allele& allele1, const Allele& allele2) const {
-    // Note we ignore count (and other potential fields) because they aren't
-    // relevant in uses of this map.
-    if (allele1.type() != allele2.type()) {
-      return allele1.type() < allele2.type();
-    } else {
-      return allele1.bases() < allele2.bases();
-    }
-  }
-};
-using AlleleMap = std::map<Allele, std::string, OrderAllele>;
+// Re-exported from variant_calling_utils for backwards compatibility.
+using variant_calling_utils::kGVCFAltAllele;
+using variant_calling_utils::kSupportingUncalledAllele;
+using variant_calling_utils::kDPFormatField;
+using variant_calling_utils::kADFormatField;
+using variant_calling_utils::kVAFFormatField;
+using variant_calling_utils::kMFFormatField;
+using variant_calling_utils::kMDFormatField;
+using variant_calling_utils::kNoAltAllele;
+using variant_calling_utils::OrderAllele;
+using variant_calling_utils::AlleleMap;
 
 // A very simple but highly sensitive variant caller.
 //
@@ -149,12 +131,12 @@ class VariantCaller {
   // These functions invokes the CallVariant methods on each AlleleCount in
   // either the AlleleCounter object itself (via a call to Counts()) or on a
   // vector of AlleleCounts directly. This code processes each AlleleCount in
-  // order, collecting up the DeepVariantCall protos at each site that
-  // CallVariant says is a candidate variant. These DeepVariantCall protos are
-  // returned in order.
-  std::vector<DeepVariantCall> CallsFromAlleleCounter(
+  // order, collecting up the DeepVariantCallStruct objects at each site that
+  // CallVariant says is a candidate variant. These DeepVariantCallStruct
+  // objects are returned in order.
+  std::vector<DeepVariantCallStruct> CallsFromAlleleCounter(
       const AlleleCounter& allele_counter) const;
-  std::vector<DeepVariantCall> CallsFromAlleleCounts(
+  std::vector<DeepVariantCallStruct> CallsFromAlleleCounts(
       absl::Span<const AlleleCount> allele_counts) const;
 
   // High-level API for calling variants in a region given an input VCF.
@@ -164,13 +146,13 @@ class VariantCaller {
   // that is spanned by the AlleleCounter. For each variant in the
   // region, the corresponding AlleleCount object is found and used to calculate
   // the supporting alleles.
-  std::vector<DeepVariantCall> CallsFromVcf(
+  std::vector<DeepVariantCallStruct> CallsFromVcf(
       const AlleleCounter& allele_counter,
       nucleus::VcfReader* vcf_reader_ptr) const;
 
-  std::vector<DeepVariantCall> CallsFromVcf(
+  std::vector<DeepVariantCallStruct> CallsFromVcf(
       absl::Span<const AlleleCount> allele_counts,
-      const nucleus::genomics::v1::Range& range,
+      const nucleus::RangeStruct& range,
       nucleus::VcfReader* vcf_reader_ptr) const;
 
   std::vector<int> CallPositionsFromVcf(
@@ -179,19 +161,18 @@ class VariantCaller {
 
   std::vector<int> CallPositionsFromVcf(
       absl::Span<const AlleleCount> allele_counts,
-      const nucleus::genomics::v1::Range& range,
+      const nucleus::RangeStruct& range,
       nucleus::VcfReader* vcf_reader_ptr) const;
 
-  std::vector<DeepVariantCall> CallsFromVariantsInRegion(
+  std::vector<DeepVariantCallStruct> CallsFromVariantsInRegion(
       absl::Span<const AlleleCount> allele_counts,
       absl::Span<const nucleus::genomics::v1::Variant> variants_in_region)
       const;
 
   // Helper function to compute the methylation fraction for a given allele.
-  void ComputeMethylationStats(
-    const AlleleCount& allele_count,
-    const AlleleMap& allele_map,
-    Variant* variant) const;
+  void ComputeMethylationStats(const AlleleCount& allele_count,
+                               const AlleleMap& allele_map,
+                               nucleus::VariantStruct* variant) const;
 
   // Primary interface function for calling variants.
   //
@@ -203,23 +184,23 @@ class VariantCaller {
   // alternate_bases set based on the alleles in allele_count, along with an
   // appropriate end. The genotypes of the VariantCall will be set to -1 and -1
   // (diploid no-call).
-  std::optional<DeepVariantCall> CallVariant(
+  std::optional<DeepVariantCallStruct> CallVariant(
       const AlleleCount& allele_count) const;
 
-  // This function computes the full DeepVariantCall by finding the
+  // This function computes the full DeepVariantCallStruct by finding the
   // AlleleCount for a given variant.
   //
   // The logic is exact same as CallVariant except in this case the variant
-  // of DeepVariantCall is already known from the vcf.
-  std::optional<DeepVariantCall> ComputeVariant(
+  // of DeepVariantCallStruct is already known from the vcf.
+  std::optional<DeepVariantCallStruct> ComputeVariant(
       const nucleus::genomics::v1::Variant& variant,
       absl::Span<const AlleleCount> allele_counts) const;
 
-  // Adds supporting reads to the DeepVariantCall.
+  // Adds supporting reads to the DeepVariantCallStruct.
   void AddSupportingReads(
       const ::google::protobuf::Map<std::string, Allele>& read_alleles,
       const AlleleMap& allele_map, const string& refbases,
-      DeepVariantCall* call) const;
+      DeepVariantCallStruct* call) const;
 
  private:
   int min_count(const Allele& allele) const {

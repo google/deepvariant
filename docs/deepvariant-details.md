@@ -58,8 +58,8 @@ specification. For example, if the output is specified as `--examples
 examples.tfrecord@10.gz` and `--task 0`, the input to the program will be 10% of
 the regions and the output will be written to
 `examples.tfrecord-00000-of-00010.gz`. Memory usage per instance is detailed
-below. These values do not consider the small model, or the fast-pipeline modes
-of make examples, and should be considered as upper limits of memory usage.
+below. These values do not consider the small model mode of make examples, and
+should be considered as upper limits of memory usage.
 
 **Memory Usage**
 
@@ -132,11 +132,9 @@ is less than 8x faster than running on a 8 core machine.
 
 When using a GPU, `call_variants` is both faster, more efficient, and needs
 fewer CPUs. Based on a small number of experiments, currently the most efficient
-configuration for `call_variants` on a GPU instance is 4-8 CPUs and 1 GPU.
-Compared to our setting in the [whole genome case study], we noticed a 2.5x
-speedup on the call_variants step using a single P100 GPU and 8 CPUs. Note that
-currently `call_variants` can only use one GPU at most. So it doesn't improve
-the speed if you get a multiple-GPU machine.
+configuration for `call_variants` on a GPU instance is 4-8 CPUs and 1 GPU. On a
+machine with multiple GPUs, `call_variants` uses all of them (through
+TensorFlow's `MirroredStrategy`).
 
 ### postprocess_variants
 
@@ -302,13 +300,13 @@ gcloud compute instances create "${USER}-cpu"  \
 
 ### Command for a GPU machine on Google Cloud Platform
 
-We tested with P100 GPU, which is currently only available on N1 machines:
+We tested with a T4 GPU on an N1 machine:
 
 ```shell
 gcloud compute instances create "${USER}-gpu" \
   --scopes "compute-rw,storage-full,cloud-platform" \
   --maintenance-policy "TERMINATE" \
-  --accelerator=type=nvidia-tesla-p100,count=1 \
+  --accelerator=type=nvidia-tesla-t4,count=1 \
   --image-family="ubuntu-2204-lts" \
   --image-project="ubuntu-os-cloud" \
   --machine-type="n1-standard-16" \

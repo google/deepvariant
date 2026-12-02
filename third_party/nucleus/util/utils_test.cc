@@ -31,6 +31,9 @@
  */
 #include "third_party/nucleus/util/utils.h"
 
+#include <cstddef>
+#include <map>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -38,6 +41,8 @@
 #include <gmock/gmock-more-matchers.h>
 
 #include "tensorflow/core/platform/test.h"
+#include "absl/log/log.h"
+#include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/struct.pb.h"
@@ -49,7 +54,6 @@ namespace nucleus {
 using nucleus::genomics::v1::CigarUnit;
 using nucleus::genomics::v1::LinearAlignment;
 using nucleus::genomics::v1::Read;
-using nucleus::genomics::v1::ReadRequirements;
 using nucleus::genomics::v1::Variant;
 using nucleus::genomics::v1::VariantCall;
 using ::testing::ElementsAre;
@@ -92,13 +96,34 @@ TEST(UtilsTest, TestAreCanonicalBases) {
 }
 
 TEST(UtilsTest, TestAreCanonicalBasesPosition) {
-  for (size_t bad_pos = 0; bad_pos < 10; ++bad_pos) {
+  for (size_t bad_pos = 0; bad_pos < 12; ++bad_pos) {
     string bad_bases = "ACGTACGTACGT";
     bad_bases[bad_pos] = 'R';
-    size_t actual;
+    size_t actual = 999;
     EXPECT_FALSE(AreCanonicalBases(bad_bases, CanonicalBases::ACGT, &actual));
     EXPECT_THAT(actual, Eq(bad_pos));
+
+    // Also verify ACGTN reports the exact bad position on non-ACGTN characters,
+    // while accepting 'N' at the same position without modifying `actual`.
+    actual = 999;
+    EXPECT_FALSE(AreCanonicalBases(bad_bases, CanonicalBases::ACGTN, &actual));
+    EXPECT_THAT(actual, Eq(bad_pos));
+
+    bad_bases[bad_pos] = 'N';
+    actual = 999;
+    EXPECT_FALSE(AreCanonicalBases(bad_bases, CanonicalBases::ACGT, &actual));
+    EXPECT_THAT(actual, Eq(bad_pos));
+
+    actual = 999;
+    EXPECT_TRUE(AreCanonicalBases(bad_bases, CanonicalBases::ACGTN, &actual));
+    EXPECT_THAT(actual, Eq(999));
   }
+
+  // Embedded NUL bytes inside a string_view are caught at their exact index.
+  const string with_nul("AC\0GT", 5);
+  size_t nul_pos = 999;
+  EXPECT_FALSE(AreCanonicalBases(with_nul, CanonicalBases::ACGTN, &nul_pos));
+  EXPECT_THAT(nul_pos, Eq(2));
 }
 
 TEST(UtilsDeathTest, TestAreCanonicalBasesEmpty) {
@@ -106,6 +131,13 @@ TEST(UtilsDeathTest, TestAreCanonicalBasesEmpty) {
 }
 
 TEST(UtilsTest, TestIsCanonicalBase) {
+  // Default mode is CanonicalBases::ACGT.
+  EXPECT_TRUE(IsCanonicalBase('A'));
+  EXPECT_TRUE(IsCanonicalBase('C'));
+  EXPECT_TRUE(IsCanonicalBase('G'));
+  EXPECT_TRUE(IsCanonicalBase('T'));
+  EXPECT_FALSE(IsCanonicalBase('N'));
+
   for (const auto& canon : {CanonicalBases::ACGT, CanonicalBases::ACGTN}) {
     EXPECT_TRUE(IsCanonicalBase('A', canon));
     EXPECT_TRUE(IsCanonicalBase('C', canon));
@@ -124,9 +156,31 @@ TEST(UtilsTest, TestIsCanonicalBase) {
   EXPECT_FALSE(IsCanonicalBase('N', CanonicalBases::ACGT));
   EXPECT_TRUE(IsCanonicalBase('N', CanonicalBases::ACGTN));
 
-  // R is always non-canonical.
-  EXPECT_FALSE(IsCanonicalBase('R', CanonicalBases::ACGT));
-  EXPECT_FALSE(IsCanonicalBase('R', CanonicalBases::ACGTN));
+  // Exhaustively verify exact membership across all 256 byte values (including
+  // NUL, ASCII control chars, lowercase, DEL, and negative/high-bit chars).
+  for (int byte_val = 0; byte_val < 256; ++byte_val) {
+    const char ch = static_cast<char>(static_cast<unsigned char>(byte_val));
+    const bool expect_acgt =
+        (byte_val == 'A' || byte_val == 'C' || byte_val == 'G' ||
+         byte_val == 'T');
+    const bool expect_acgtn = expect_acgt || (byte_val == 'N');
+    EXPECT_EQ(IsCanonicalBase(ch), expect_acgt) << "byte_val=" << byte_val;
+    EXPECT_EQ(IsCanonicalBase(ch, CanonicalBases::ACGT), expect_acgt)
+        << "byte_val=" << byte_val;
+    EXPECT_EQ(IsCanonicalBase(ch, CanonicalBases::ACGTN), expect_acgtn)
+        << "byte_val=" << byte_val;
+  }
+
+  // Out-of-range CanonicalBases enum values fall through safely to false.
+  for (const auto invalid_canon :
+       {static_cast<CanonicalBases>(-1), static_cast<CanonicalBases>(2)}) {
+    for (char ch : {'A', 'C', 'G', 'T', 'N', 'R', '\0'}) {
+      EXPECT_FALSE(IsCanonicalBase(ch, invalid_canon));
+    }
+    size_t bad_pos = 999;
+    EXPECT_FALSE(AreCanonicalBases("ACGTN", invalid_canon, &bad_pos));
+    EXPECT_THAT(bad_pos, Eq(0));
+  }
 }
 
 TEST(UtilsTest, TestMakePosition) {
@@ -258,6 +312,31 @@ TEST(UtilsTest, TestComparePositions) {
             0);
   EXPECT_GT(ComparePositions(MakePosition("chr2", 1), MakePosition("chr1", 2)),
             0);
+}
+
+TEST(UtilsTest, TestCompareRanges) {
+  EXPECT_LT(CompareRanges(MakeRange("chr1", 1, 10), MakeRange("chr1", 2, 5)),
+            0);
+  EXPECT_EQ(CompareRanges(MakeRange("chr1", 1, 10), MakeRange("chr1", 1, 10)),
+            0);
+  EXPECT_LT(CompareRanges(MakeRange("chr1", 1, 5), MakeRange("chr1", 1, 10)),
+            0);
+  EXPECT_GT(CompareRanges(MakeRange("chr1", 1, 10), MakeRange("chr1", 1, 5)),
+            0);
+  EXPECT_GT(CompareRanges(MakeRange("chr1", 2, 5), MakeRange("chr1", 1, 10)),
+            0);
+  EXPECT_LT(CompareRanges(MakeRange("chr1", 2, 5), MakeRange("chr2", 1, 10)),
+            0);
+  EXPECT_GT(CompareRanges(MakeRange("chr2", 1, 10), MakeRange("chr1", 2, 5)),
+            0);
+
+  EXPECT_TRUE(RangeLessThan(MakeRange("chr1", 1, 10), MakeRange("chr1", 2, 5)));
+  EXPECT_FALSE(
+      RangeLessThan(MakeRange("chr1", 1, 10), MakeRange("chr1", 1, 10)));
+  EXPECT_TRUE(RangeLessThan(MakeRange("chr1", 1, 5), MakeRange("chr1", 1, 10)));
+  EXPECT_FALSE(
+      RangeLessThan(MakeRange("chr1", 1, 10), MakeRange("chr1", 1, 5)));
+  EXPECT_TRUE(RangeLessThan(MakeRange("chr1", 2, 5), MakeRange("chr2", 1, 10)));
 }
 
 TEST(UtilsTest, TestVariantPosition) {
@@ -417,6 +496,21 @@ TEST(UtilsTest, TestUnquote) {
   EXPECT_EQ("'", Unquote("'"));
   EXPECT_EQ("", Unquote("''"));
   EXPECT_EQ("'", Unquote("'''"));
+}
+
+TEST(UtilsTest, TestStartsWith) {
+  EXPECT_TRUE(StartsWith("hello world", "hello"));
+  EXPECT_TRUE(StartsWith("hello", "hello"));
+  EXPECT_TRUE(StartsWith("hello", "h"));
+  EXPECT_TRUE(StartsWith("hello", ""));
+  EXPECT_TRUE(StartsWith("", ""));
+
+  EXPECT_FALSE(StartsWith("hello world", "world"));
+  EXPECT_FALSE(StartsWith("hello", "world"));
+  EXPECT_FALSE(StartsWith("Hello", "hello"));
+  EXPECT_FALSE(StartsWith("hello", "help"));
+  EXPECT_FALSE(StartsWith("hi", "hello"));
+  EXPECT_FALSE(StartsWith("", "a"));
 }
 
 TEST(MapContigNameToPosInFasta, BasicCase) {

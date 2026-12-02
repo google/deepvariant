@@ -40,28 +40,17 @@ resolving sharded file specs.
 # Important: Please keep this module free of TensorFlow c++ extensions.
 # This makes it easy to build pure python packages for training that work with
 # CMLE.
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import math
 import os
 import re
 from typing import List, Tuple
 
 from etils import epath
-
-
-import six
-
 SHARD_SPEC_PATTERN = re.compile(R'((.*)\@(\d*[1-9]\d*)(?:\.(.+))?)')
 SHARD_FILE_PATTERN = re.compile(R'(.*)-(\d+)-of-(\d*[1-9]\d*)([^/]+)?$')
 
-
 class ShardError(Exception):
   """An I/O error."""
-
 
 def parse_sharded_file_spec(spec):
   """Parse a sharded file specification.
@@ -90,11 +79,9 @@ def parse_sharded_file_spec(spec):
 
   return m.group(2), int(m.group(3)), suffix
 
-
 def _shard_width(num_shards):
   """Return the width of the shard matcher based on the number of shards."""
   return max(5, int(math.floor(math.log10(num_shards)) + 1))
-
 
 def generate_sharded_filenames(spec: str) -> List[str]:
   """Generate the list of filenames corresponding to the sharding path.
@@ -117,7 +104,6 @@ def generate_sharded_filenames(spec: str) -> List[str]:
     files.append(format_str.format(basename, i, num_shards, suffix))
 
   return files
-
 
 def glob_list_sharded_file_patterns(
     comma_separated_patterns: str, sep: str = ','
@@ -142,7 +128,6 @@ def glob_list_sharded_file_patterns(
               os.path.basename(normalize_to_sharded_file_pattern(pattern)))
   ]))
 
-
 def generate_sharded_file_pattern(basename, num_shards, suffix):
   """Generate a sharded file pattern.
 
@@ -157,7 +142,6 @@ def generate_sharded_file_pattern(basename, num_shards, suffix):
   specifier = '?' * width
   format_str = '{{0}}-{{1}}-of-{{2:0{0}}}{{3}}'.format(width)
   return format_str.format(basename, specifier, num_shards, suffix)
-
 
 def normalize_to_sharded_file_pattern(spec_or_pattern):
   """Take a sharding spec or sharding file pattern and return a sharded pattern.
@@ -177,24 +161,20 @@ def normalize_to_sharded_file_pattern(spec_or_pattern):
     return spec_or_pattern
   return generate_sharded_file_pattern(basename, num_shards, suffix)
 
-
 def is_sharded_filename(filename: str) -> bool:
   """Returns True if filename is a sharded filename."""
   m = SHARD_FILE_PATTERN.match(filename)
   return m is not None
-
 
 def is_sharded_file_spec(spec: str) -> bool:
   """Returns True if spec is a sharded file specification."""
   m = SHARD_SPEC_PATTERN.match(spec)
   return m is not None
 
-
 # TODO: retire when GenerateShardedFilename is added to library.
 def sharded_filename(spec: str, i: int) -> str:
   """Gets a path appropriate for writing the ith file of a sharded spec."""
   return generate_sharded_filenames(spec)[i]
-
 
 # TODO: Improve the return value (instead of using tuple). It hurts
 # readability when there are multiple input filespecs.
@@ -207,14 +187,15 @@ def resolve_filespecs(
   filespecs, and returns a list where the filespecs have been resolved into
   concrete file paths for a single shard.
 
-  This function has a concept of a master filespec, which is used to constrain
-  and check the validity of other filespecs. The first filespec is considered
-  the master, and it cannot be None. For example, if master is not sharded, none
-  of the other specs can be sharded, and vice versa. They must all also have a
-  consistent sharding (e.g., master is @10, then all others must be @10).
+  The first non-empty filespec is considered the primary filespec, used to
+  constrain and check the validity of other filespecs. For example, if primary
+  is not sharded, none of the other specs can be sharded, and vice versa. They
+  must all also have a consistent sharding (e.g., primary is @10, then all
+  others must be @10). If all filespecs are empty or None, 0 shards is
+  returned.
 
-  Note that filespecs (except the master) may be None or any other False value,
-  which are returned as-is in the output list.
+  Note that filespecs may be None or any other False value, which are
+  returned as-is in the output list.
 
   Args:
     shard: int >= 0. Our shard number.
@@ -232,15 +213,25 @@ def resolve_filespecs(
   if not filespecs:
     raise ValueError('filespecs must have at least one element.')
 
-  master = filespecs[0]
-  master_is_sharded = is_sharded_file_spec(master)
+  # Find the first non-empty filespec to use as the primary spec for sharding.
+  primary = next((f for f in filespecs if f), None)
 
-  master_num_shards = 0
-  if master_is_sharded:
-    _, master_num_shards, _ = parse_sharded_file_spec(master)
-    if shard >= master_num_shards or shard < 0:
-      raise ValueError('Invalid shard={} value with master={} sharding'.format(
-          shard, master))
+  if primary is None:
+    if shard > 0:
+      raise ValueError('Output is not sharded but shard > 0: {}'.format(shard))
+    return [0] + list(filespecs)
+
+  primary_is_sharded = is_sharded_file_spec(primary)
+
+  primary_num_shards = 0
+  if primary_is_sharded:
+    _, primary_num_shards, _ = parse_sharded_file_spec(primary)
+    if shard >= primary_num_shards or shard < 0:
+      raise ValueError(
+          'Invalid shard={} value with primary={} sharding'.format(
+              shard, primary
+          )
+      )
   elif shard > 0:
     raise ValueError('Output is not sharded but shard > 0: {}'.format(shard))
 
@@ -250,21 +241,26 @@ def resolve_filespecs(
       return filespec
 
     is_sharded = is_sharded_file_spec(filespec)
-    if master_is_sharded != is_sharded:
-      raise ValueError('Master={} and {} have inconsistent sharding'.format(
-          master, filespec))
+    if primary_is_sharded != is_sharded:
+      raise ValueError(
+          'Primary={} and {} have inconsistent sharding'.format(
+              primary, filespec
+          )
+      )
 
     if not is_sharded:  # Not sharded => filespec is the actual filename.
       return filespec
 
     _, filespec_num_shards, _ = parse_sharded_file_spec(filespec)
-    if filespec_num_shards != master_num_shards:
-      raise ValueError('Master={} and {} have inconsistent sharding'.format(
-          master, filespec))
+    if filespec_num_shards != primary_num_shards:
+      raise ValueError(
+          'Primary={} and {} have inconsistent sharding'.format(
+              primary, filespec
+          )
+      )
     return sharded_filename(filespec, shard)
 
-  return [master_num_shards] + [resolve_one(spec) for spec in filespecs]
-
+  return [primary_num_shards] + [resolve_one(spec) for spec in filespecs]
 
 def maybe_generate_sharded_filenames(filespec):
   """Potentially expands sharded filespec into a list of paths.
@@ -284,13 +280,12 @@ def maybe_generate_sharded_filenames(filespec):
   Raises:
     TypeError: if filespec is not in valid string_types.
   """
-  if not isinstance(filespec, six.string_types):
+  if not isinstance(filespec, str):
     raise TypeError('Invalid filespec: %s' % filespec)
   if is_sharded_file_spec(filespec):
     return generate_sharded_filenames(filespec)
   else:
     return [filespec]
-
 
 def parse_sharded_filename(filename):
   """Parse a sharded name specification.

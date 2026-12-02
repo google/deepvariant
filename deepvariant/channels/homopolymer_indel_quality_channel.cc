@@ -31,17 +31,14 @@
 
 #include "deepvariant/channels/homopolymer_indel_quality_channel.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <string>
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
 #include "deepvariant/channels/channel_utils.h"
 #include "deepvariant/protos/deepvariant.pb.h"
-#include "absl/strings/string_view.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 
 namespace learning {
@@ -52,7 +49,7 @@ HomopolymerInDelQualityChannel::HomopolymerInDelQualityChannel(
     int width, const PileupImageOptions& options)
     : Channel(width, options) {}
 
-// Explanation of what TP means in Ultima Genomics data:
+// Explanation of what TP means in flow-based sequencing data:
 // Given read R of size N,
 // Cram will have a QUAL vector of size N, and a TP vector of size N.
 //
@@ -71,57 +68,21 @@ HomopolymerInDelQualityChannel::HomopolymerInDelQualityChannel(
 // homopolymer to be 5 + 2 = 7.
 std::vector<int8_t> HomopolymerInDelQualityChannel::GetTPValues(
     const Read& read) {
-  std::vector<int8_t> int_tps(read.aligned_sequence().size());
-  if (!read.info().contains("tp")) {
+  std::vector<int8_t> int_tps(read.aligned_sequence.size());
+  if (read.info.count("tp") == 0) {
     // Return a vector of zeros if tp tag is not present.
     return int_tps;
   }
-  const auto& tps = read.info().at("tp").values();
+  const auto& tps = read.info.at("tp");
 
   if (tps.empty()) {
     return int_tps;
   }
 
   for (int i = 0; i < tps.size() && i < int_tps.size(); i++) {
-    int_tps[i] = tps[i].int_value();
+    int_tps[i] = tps[i].int_value;
   }
   return int_tps;
-}
-
-std::vector<std::uint8_t> HomopolymerInDelQualityChannel::HomoPolymerWeighted(
-    const Read& read) {
-  // Generates a vector reflecting the number of repeats observed
-  std::vector<std::uint8_t> homopolymer_weighted(read.aligned_sequence().size(),
-                                                 1);
-  const absl::string_view seq = read.aligned_sequence();
-
-  if (seq.empty()) {
-    return homopolymer_weighted;
-  }
-
-  int i = 0;
-  while (i < seq.size()) {
-    int hmer_length = 1;
-    char current_base = seq[i];
-    int j = i + 1;
-
-    // Count consecutive identical bases
-    while (j < seq.size() && seq[j] == current_base) {
-      hmer_length++;
-      j++;
-    }
-
-    // Fill all positions in this homopolymer with its length
-    for (int k = i; k < j; k++) {
-      // Maximum value of uint8_t is 255.
-      homopolymer_weighted[k] = std::min(
-          hmer_length, static_cast<int>(std::numeric_limits<uint8_t>::max()));
-    }
-
-    i = j;
-  }
-
-  return homopolymer_weighted;
 }
 
 std::vector<std::uint8_t>
@@ -132,12 +93,12 @@ HomopolymerInDelQualityChannel::HomoPolymerInDelQuality(const Read& read,
   // in the read. The probabilities are encoded in phred-scores.
   // The parameter is_deletion determines the direction of the computed error
   // rate per homopolymer.
+  const int quality_cap = options_.base_quality_cap();
   std::vector<std::uint8_t> hmer_directed_qualities(
-      read.aligned_sequence().size(),
-      channels::internal::BaseQualityColor(kMaxQScore));
+      read.aligned_sequence.size(),
+      channels::internal::MaxQualityColor(quality_cap));
 
-  std::string seq(read.aligned_sequence());
-  auto hmer_lengths = HomoPolymerWeighted(read);
+  std::string seq(read.aligned_sequence);
   auto tps = GetTPValues(read);
 
   // If tp tag is not present, return default quality values
@@ -146,8 +107,14 @@ HomopolymerInDelQualityChannel::HomoPolymerInDelQuality(const Read& read,
   }
 
   int i = 0;
-  while (i < hmer_lengths.size()) {
-    int hmer_length = hmer_lengths[i];
+  while (i < seq.size()) {
+    int hmer_length = 1;
+    char current_base = seq[i];
+    int hmer_end = i + 1;
+    while (hmer_end < seq.size() && seq[hmer_end] == current_base) {
+      hmer_length++;
+      hmer_end++;
+    }
     float hmer_directed_error_prob = 0;
 
     // Iterate quality encodings for hmer [i], and sum them up to upward
@@ -158,7 +125,7 @@ HomopolymerInDelQualityChannel::HomoPolymerInDelQuality(const Read& read,
       }
       bool is_deletion_err = tps[i + j] < 0;
       if (is_deletion_err == is_deletion) {
-        std::uint8_t encoded_hmer_qual = read.aligned_quality()[i + j];
+        std::uint8_t encoded_hmer_qual = read.aligned_quality[i + j];
         float error_prob = std::pow(10, (encoded_hmer_qual / -10.0));
         hmer_directed_error_prob += error_prob;
       }
@@ -174,8 +141,8 @@ HomopolymerInDelQualityChannel::HomoPolymerInDelQuality(const Read& read,
     }
 
     for (int j = 0; j < hmer_length; j++) {
-      hmer_directed_qualities[i + j] =
-          channels::internal::BaseQualityColor(hmer_directed_quality);
+      hmer_directed_qualities[i + j] = channels::internal::BaseQualityColor(
+          hmer_directed_quality, quality_cap);
     }
     i += hmer_length;
   }

@@ -26,14 +26,10 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for vcf_reader CLIF python wrappers."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+"""Tests for python vcf_reader."""
 from absl.testing import absltest
 
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.io.python import vcf_reader
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.protos import variants_pb2
@@ -132,7 +128,6 @@ expected_samples_filters = [
 
 # pylint: enable=line-too-long
 
-
 class WrapVcfReaderTests(absltest.TestCase):
 
   def setUp(self):
@@ -185,6 +180,11 @@ class WrapVcfReaderTests(absltest.TestCase):
   def test_vcf_query(self):
     range1 = ranges.parse_literal('chr3:100,000-500,000')
     iterable = self.samples_reader.query(range1)
+    self.assertEqual(test_utils.iterable_len(iterable), 4)
+
+  def test_vcf_query_range_struct(self):
+    r = range_struct.RangeStruct('chr3', 100000, 500000)
+    iterable = self.samples_reader.query(r)
     self.assertEqual(test_utils.iterable_len(iterable), 4)
 
   def test_vcf_from_string(self):
@@ -251,7 +251,6 @@ class WrapVcfReaderTests(absltest.TestCase):
   #   self.assertIsNotNone(next(iterable))
   #   with self.assertRaises(ValueError):
   #     print(list(iterable))
-
 
 if __name__ == '__main__':
   absltest.main()

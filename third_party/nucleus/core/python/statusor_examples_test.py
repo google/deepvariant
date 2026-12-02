@@ -26,18 +26,12 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 from absl.testing import absltest
 from third_party.nucleus.core.python import statusor_examples
 
 USING_PYBIND = hasattr(statusor_examples, 'USING_PYBIND')
 
-
-class StatusorClifWrapTest(absltest.TestCase):
+class StatusorWrapTest(absltest.TestCase):
 
   def test_make_int_ok(self):
     self.assertEqual(statusor_examples.MakeIntOK(), 42)
@@ -50,7 +44,7 @@ class StatusorClifWrapTest(absltest.TestCase):
   def test_make_str_ok(self):
     self.assertEqual(statusor_examples.MakeStrOK(), 'hello')
 
-  # See CLIF wrapper for a discussion of why this is commented out.
+  # See wrapper for a discussion of why this is commented out.
   # def test_make_str_ok_stripped_type(self):
   #   self.assertEqual(statusor_examples.MakeStrOKStrippedType(), 'hello')
 
@@ -90,7 +84,6 @@ class StatusorClifWrapTest(absltest.TestCase):
   def test_string_owner(self):
     obj = statusor_examples.StringOwner.Factory()
     self.assertEqual(obj.GetText(), 'Factory')
-
 
 if __name__ == '__main__':
   absltest.main()

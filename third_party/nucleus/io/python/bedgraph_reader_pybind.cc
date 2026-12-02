@@ -30,6 +30,7 @@
  *
  */
 
+#include "third_party/nucleus/core/statusor.h"
 #include "pybind11/cast.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
@@ -52,18 +53,37 @@ PYBIND11_MODULE(bedgraph_reader, m) {
       .def_static("from_file", &BedGraphReader::FromFile,
                   py::arg("bedgraph_path"))
       .def("iterate",
-           [](const BedGraphReader& self) {
-             auto cpp_result = self.Iterate();
-             auto ret0 = py::cast(std::move(cpp_result));
-             auto postproc = py::module_::import(
-                 "third_party.nucleus.io.clif_postproc");
-             return postproc.attr("WrappedBedGraphIterable")(ret0);
+           [](BedGraphReader& self) {
+             auto it = self.Iterate();
+             if (!it.ok()) {
+               throw py::value_error(it.status().ToString());
+             }
+             if (it.ValueOrDie() == nullptr) {
+               throw py::value_error(
+                   "Cannot create concurrent iterator on BedGraphReader. "
+                   "Another iterator is still active. Try wrapping your call "
+                   "to the iterator in a `with` block or materializing the "
+                   "entire iterable explicitly.");
+             }
+             return it.ConsumeValueOrDie();
            })
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__",
            [](BedGraphReader& self, py::args) { return self.Close(); });
   py::classh<BedGraphIterable>(m, "BedGraphIterable")
-      .def("PythonNext", &BedGraphIterable::PythonNext, py::arg("bedgraph"))
+      .def("__iter__", [](py::object self) { return self; })
+      .def("__next__",
+           [](BedGraphIterable& self) {
+             nucleus::genomics::v1::BedGraphRecord record;
+             StatusOr<bool> status = self.Next(&record);
+             if (!status.ok()) {
+               throw py::value_error(status.status().ToString());
+             }
+             if (!status.ValueOrDie()) {
+               throw py::stop_iteration();
+             }
+             return record;
+           })
       .def("Release", &BedGraphIterable::Release)
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", &BedGraphIterable::PythonExit);

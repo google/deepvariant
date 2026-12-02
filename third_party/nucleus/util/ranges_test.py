@@ -27,17 +27,16 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 """Tests for ranges.py."""
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import itertools
+import random
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-import mock
 
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.protos import position_pb2
+from third_party.nucleus.protos import range_pb2
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.testing import test_utils
@@ -55,7 +54,6 @@ _TEST_CONTIGS = [
     reference_pb2.ContigInfo(name='chr2', n_bases=100, pos_in_fasta=1),
     reference_pb2.ContigInfo(name='chr3', n_bases=500, pos_in_fasta=2),
 ]
-
 
 class RangesTests(parameterized.TestCase):
 
@@ -232,9 +230,45 @@ class RangesTests(parameterized.TestCase):
     self.assertEqual(interval.start, 1)
     self.assertEqual(interval.end, 10)
 
+  def test_make_range_struct(self):
+    rs = ranges.make_range_struct('chr1', 1, 10)
+    self.assertIsInstance(rs, range_struct.RangeStruct)
+    self.assertEqual(rs.reference_name, 'chr1')
+    self.assertEqual(rs.start, 1)
+    self.assertEqual(rs.end, 10)
+
+  def test_range_to_struct(self):
+    interval = ranges.make_range('chr1', 1, 10)
+    rs = ranges.range_to_struct(interval)
+    self.assertIsInstance(rs, range_struct.RangeStruct)
+    self.assertEqual(rs.reference_name, 'chr1')
+    self.assertEqual(rs.start, 1)
+    self.assertEqual(rs.end, 10)
+    self.assertIs(ranges.range_to_struct(rs), rs)
+
+  def test_range_to_proto(self):
+    rs = ranges.make_range_struct('chr1', 1, 10)
+    interval = ranges.range_to_proto(rs)
+    self.assertEqual(interval.reference_name, 'chr1')
+    self.assertEqual(interval.start, 1)
+    self.assertEqual(interval.end, 10)
+    self.assertIs(ranges.range_to_proto(interval), interval)
+
+  def test_mixed_ranges_overlap(self):
+    proto_r = ranges.make_range('chr1', 0, 10)
+    struct_r = ranges.make_range_struct('chr1', 5, 15)
+    non_overlap_struct = ranges.make_range_struct('chr1', 15, 20)
+    self.assertTrue(ranges.ranges_overlap(proto_r, struct_r))
+    self.assertTrue(ranges.ranges_overlap(struct_r, proto_r))
+    self.assertFalse(ranges.ranges_overlap(proto_r, non_overlap_struct))
+    self.assertFalse(ranges.ranges_overlap(non_overlap_struct, proto_r))
+
   def test_to_literal(self):
     self.assertEqual(
         ranges.to_literal(ranges.make_range('chr1', 0, 20)), 'chr1:1-20')
+    self.assertEqual(
+        ranges.to_literal(ranges.make_range_struct('chr1', 0, 20)), 'chr1:1-20'
+    )
 
   @parameterized.parameters(['chr1', '1', 'MT', 'chrM', 'chrX', 'X', 'Y'])
   def test_parse_literal_chromosomes(self, chrom):
@@ -258,6 +292,24 @@ class RangesTests(parameterized.TestCase):
     self.assertEqual(
         ranges.parse_literal('1:1,000'), ranges.make_range('1', 999, 1000))
 
+  def test_parse_literal_as_struct(self):
+    rs = ranges.parse_literal('chr1:1-20', as_struct=True)
+    self.assertIsInstance(rs, range_struct.RangeStruct)
+    self.assertEqual(rs.reference_name, 'chr1')
+    self.assertEqual(rs.start, 0)
+    self.assertEqual(rs.end, 20)
+
+    rs_single = ranges.parse_literal('chr1:10', as_struct=True)
+    self.assertIsInstance(rs_single, range_struct.RangeStruct)
+    self.assertEqual(rs_single.reference_name, 'chr1')
+    self.assertEqual(rs_single.start, 9)
+    self.assertEqual(rs_single.end, 10)
+
+    rs_list = ranges.parse_literals(['chr1:1-20', 'chr2:10-30'], as_struct=True)
+    self.assertEqual(len(rs_list), 2)
+    self.assertIsInstance(rs_list[0], range_struct.RangeStruct)
+    self.assertIsInstance(rs_list[1], range_struct.RangeStruct)
+
   @parameterized.parameters(['x', 'chr1', 'chr1:', 'chr1:10-', 'chr1:-1-10'])
   def test_parse_literal_bad(self, bad_literal):
     with self.assertRaisesRegex(ValueError, bad_literal):
@@ -266,12 +318,57 @@ class RangesTests(parameterized.TestCase):
   @parameterized.parameters('test.bed', 'test.bed.gz')
   def test_from_bed(self, bed_filename):
     source = test_utils.genomics_core_testdata(bed_filename)
-    self.assertCountEqual([
-        ranges.make_range('chr1', 1, 10),
-        ranges.make_range('chr2', 20, 30),
-        ranges.make_range('chr2', 40, 60),
-        ranges.make_range('chr3', 80, 90),
-    ], ranges.RangeSet.from_bed(source))
+    for range_set_cls in (ranges.RangeSet, ranges.CompactRangeSet):
+      self.assertCountEqual(_TEST_BED_REGIONS, range_set_cls.from_bed(source))
+
+  def test_compact_range_set_matches_range_set(self):
+    # Unsorted, overlapping and adjacent intervals on two contigs.
+    rng = random.Random(0)
+    regions = []
+    for _ in range(200):
+      start = rng.randint(0, 500)
+      regions.append(
+          ranges.make_range(
+              rng.choice(['chr1', 'chr2']), start, start + rng.randint(1, 20)
+          )
+      )
+    expected = ranges.RangeSet(regions)
+    compact = ranges.CompactRangeSet(regions)
+    self.assertEqual(list(expected), list(compact))
+    self.assertLen(compact, len(expected))
+    self.assertFalse(compact.overlaps_range('chr1', 10, 10))
+    for chrom in ['chr1', 'chr2', 'chr3']:
+      for pos in range(-1, 530):
+        variant = variants_pb2.Variant(reference_name=chrom, start=pos)
+        self.assertEqual(
+            expected.variant_overlaps(variant),
+            compact.variant_overlaps(variant),
+        )
+        query = ranges.make_range(chrom, pos, pos + 5)
+        self.assertEqual(
+            any(ranges.ranges_overlap(r, query) for r in expected),
+            compact.overlaps_range(chrom, query.start, query.end),
+        )
+
+  def test_compact_range_set_empty(self):
+    empty_set = ranges.CompactRangeSet()
+    self.assertFalse(empty_set)
+    self.assertEmpty(list(empty_set))
+    self.assertFalse(empty_set.overlaps('chr1', 1))
+    variant = variants_pb2.Variant(reference_name='chr1', start=1, end=2)
+    self.assertEqual(
+        empty_set.variant_overlaps(variant, empty_set_return_value='foo'), 'foo'
+    )
+
+  @parameterized.parameters((5, 5), (6, 5))
+  def test_interval_with_end_not_after_start_raises(self, start, end):
+    regions = [
+        ranges.make_range('chr1', 1, 3),
+        ranges.make_range('chr1', start, end),
+    ]
+    for range_set_cls in (ranges.RangeSet, ranges.CompactRangeSet):
+      with self.assertRaises(ValueError):
+        range_set_cls(regions)
 
   @parameterized.parameters(
       dict(regions=[], expected=[]),
@@ -299,6 +396,19 @@ class RangesTests(parameterized.TestCase):
         regions[i] = test_utils.genomics_core_testdata('test.bed')
 
     self.assertEqual(list(ranges.from_regions(regions)), expected)
+
+  def test_from_regions_invalid_file_path(self):
+    with self.assertRaisesRegex(ValueError, 'was not recognized as a BED file'):
+      list(ranges.from_regions(['/some/path/to/file.txt']))
+
+  def test_from_regions_path_like_string_with_slash(self):
+    with self.assertRaisesRegex(ValueError, 'was not recognized as a BED file'):
+      list(ranges.from_regions(['some/path/to/file.txt']))
+
+  def test_from_regions_existing_file_without_bed_extension(self):
+    temp_file = test_utils.test_tmpfile('not_a_bed_extension.txt', 'test')
+    with self.assertRaisesRegex(ValueError, 'was not recognized as a BED file'):
+      list(ranges.from_regions([temp_file]))
 
   @parameterized.parameters(
       # Intersection with 1, 2, 3 identical RangeSets produces the original set.
@@ -448,6 +558,60 @@ class RangesTests(parameterized.TestCase):
     ])
     self.assertCountEqual([ranges.make_range(*args) for args in expected],
                           rangeset.partition(interval_size))
+
+  def test_partition_as_struct(self):
+    rangeset = ranges.RangeSet([
+        ranges.make_range('chr1', 0, 100),
+    ])
+    # Default returns RangeStruct
+    struct_partitions = list(rangeset.partition(50))
+    self.assertTrue(
+        all(isinstance(r, range_struct.RangeStruct) for r in struct_partitions)
+    )
+    self.assertEqual(
+        [
+            ranges.make_range_struct('chr1', 0, 50),
+            ranges.make_range_struct('chr1', 50, 100),
+        ],
+        struct_partitions,
+    )
+
+    # as_struct=False returns Range proto
+    proto_partitions = list(rangeset.partition(50, as_struct=False))
+    self.assertTrue(
+        all(isinstance(r, range_pb2.Range) for r in proto_partitions)
+    )
+    self.assertEqual(
+        [
+            ranges.make_range_proto('chr1', 0, 50),
+            ranges.make_range_proto('chr1', 50, 100),
+        ],
+        proto_partitions,
+    )
+
+  def test_parse_literal_as_struct(self):
+    # Default returns RangeStruct
+    r_struct = ranges.parse_literal('chr1:10-20')
+    self.assertIsInstance(r_struct, range_struct.RangeStruct)
+    self.assertEqual(r_struct, ranges.make_range_struct('chr1', 9, 20))
+
+    # as_struct=False returns Range proto
+    r_proto = ranges.parse_literal('chr1:10-20', as_struct=False)
+    self.assertIsInstance(r_proto, range_pb2.Range)
+    self.assertEqual(r_proto, ranges.make_range_proto('chr1', 9, 20))
+
+  def test_parse_literals_as_struct(self):
+    # Default returns list of RangeStruct
+    r_structs = ranges.parse_literals(['chr1:10-20', 'chr2:30-40'])
+    self.assertTrue(
+        all(isinstance(r, range_struct.RangeStruct) for r in r_structs)
+    )
+
+    # as_struct=False returns list of Range proto
+    r_protos = ranges.parse_literals(
+        ['chr1:10-20', 'chr2:30-40'], as_struct=False
+    )
+    self.assertTrue(all(isinstance(r, range_pb2.Range) for r in r_protos))
 
   def test_bed_parser(self):
     test_bed_path = test_utils.test_tmpfile(
@@ -790,7 +954,6 @@ class RangesTests(parameterized.TestCase):
   )
   def test_length_is_correct(self, region, expected_length):
     self.assertEqual(expected_length, ranges.length(region))
-
 
 if __name__ == '__main__':
   absltest.main()

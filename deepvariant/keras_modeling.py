@@ -28,8 +28,9 @@
 # POSSIBILITY OF SUCH DAMAGE.
 """Provides an abstraction around deep learning Keras models in DeepVariant."""
 
+import math
 import os
-from typing import Callable, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple, Type, Union
 
 from absl import logging
 import ml_collections
@@ -37,7 +38,6 @@ import numpy as np
 import tensorflow as tf
 
 from deepvariant import dv_constants
-from deepvariant import metrics
 
 _DEFAULT_WEIGHT_DECAY = 0.00004
 _DEFAULT_BACKBONE_DROPOUT_RATE = 0.2
@@ -216,8 +216,8 @@ def inceptionv3_with_imagenet(
   Returns:
     An InceptionV3-based model with 3 channels and init with `weights=imagenet`.
   """
-  input_shape = list(input_shape)
-  input_shape = [input_shape[0], input_shape[1], 3]
+  input_shape = list(input_shape)  # pyrefly: ignore[bad-assignment]
+  input_shape = [input_shape[0], input_shape[1], 3]  # pyrefly: ignore[bad-assignment]
 
   backbone = tf.keras.applications.InceptionV3(
       include_top=False,
@@ -273,21 +273,28 @@ def inceptionv3(
       pooling='avg',
   )
 
+  if not weights and init_backbone_with_imagenet:
+    logging.info('inceptionv3: Initiate backbone with imagenet (3 channels).')
+    backbone = load_weights_to_model_with_different_channels(
+        backbone, inceptionv3_with_imagenet(input_shape)
+    )
+
   if config:
-    weight_decay = config.weight_decay
-    backbone_dropout_rate = config.backbone_dropout_rate
+    weight_decay = getattr(config, 'weight_decay', _DEFAULT_WEIGHT_DECAY)
+    backbone_dropout_rate = getattr(
+        config, 'backbone_dropout_rate', _DEFAULT_BACKBONE_DROPOUT_RATE
+    )
   else:
     weight_decay = _DEFAULT_WEIGHT_DECAY
     backbone_dropout_rate = _DEFAULT_BACKBONE_DROPOUT_RATE
 
   hid = tf.keras.layers.Dropout(backbone_dropout_rate)(backbone.output)
 
-  outputs = []
-  outputs.append(build_classification_head(hid, l2=weight_decay))
+  inputs = backbone.input
 
-  model = tf.keras.Model(
-      inputs=backbone.input, outputs=outputs, name='inceptionv3'
-  )
+  outputs = [build_classification_head(hid, l2=weight_decay)]
+
+  model = tf.keras.Model(inputs=inputs, outputs=outputs, name='inceptionv3')
 
   # Reinitializing the model removes model.losses added using model.add_loss,
   # so it is important that they be added *after* calling tf.keras.Model
@@ -296,17 +303,9 @@ def inceptionv3(
   model.summary()
   logging.info('Number of l2 regularizers: %s.', len(model.losses))
 
-  # If no weights file is specified, initialize with `imagenet`.
-  # The `init_backbone_with_imagenet` flag should be set to False for unit
-  # tests to avoid loading the `imagenet` model from online.
-  if not weights and init_backbone_with_imagenet:
-    logging.info('inceptionv3: Initiate the model with imagenet (3 channels).')
-    model = load_weights_to_model_with_different_channels(
-        model, inceptionv3_with_imagenet(input_shape)
-    )
-    return model
-  elif not weights and not init_backbone_with_imagenet:
-    logging.info('inceptionv3: No initial checkpoint specified.')
+  if not weights:
+    if not init_backbone_with_imagenet:
+      logging.info('inceptionv3: No initial checkpoint specified.')
     return model
 
   weights_num_channels = num_channels_from_checkpoint(weights)
@@ -321,7 +320,10 @@ def inceptionv3(
     weights_input_shape = list(input_shape)
     weights_input_shape[2] = weights_num_channels
     input_model = inceptionv3(
-        tuple(weights_input_shape), weights, init_backbone_with_imagenet=False
+        tuple(weights_input_shape),  # pyrefly: ignore[bad-argument-type]
+        weights,
+        init_backbone_with_imagenet=False,
+        config=config,
     )
     logging.info(
         'inceptionv3: Assigning weights from %s channels to %s channels',
@@ -364,10 +366,11 @@ def create_state(
 
   Returns:
     The state as `tf.train.Checkpoint`. This includes the `model` (network),
-    the `optimizer`, metrics (train and tune), and the `global_step` variable.
+    the `optimizer`, the `global_step`, and early stopping / best checkpoint
+    tracking variables. Train and tune metrics are deliberately not included,
+    so their accumulated counts never carry over a resume.
   """
   with strategy.scope():
-    # TODO: Load model and optimizer within this function.
     global_step = tf.Variable(
         0,
         trainable=False,
@@ -395,14 +398,9 @@ def create_state(
         optimizer=optimizer,
         global_step=global_step,
         early_stopping=early_stopping,
-        train_metrics=metrics.create_metrics(
-            config,
-        ),
-        tune_metrics=metrics.create_metrics(
-            config,
-        ),
         best_checkpoint_value=best_checkpoint_value,
     )
+
     ckpt_manager = tf.train.CheckpointManager(
         checkpoint=state,
         directory=model_dir,
@@ -471,25 +469,305 @@ def copy_checkpoint(
     Nothing.
   """
   assert os.path.dirname(src_checkpoint_name) != dest_checkpoint_name
-  checkpoint_details = os.path.join(
-      os.path.dirname(src_checkpoint_name), 'checkpoint'
-  )
   example_info_json = os.path.join(
       os.path.dirname(src_checkpoint_name), 'example_info.json'
   )
   checkpoint_files = tf.io.gfile.glob(src_checkpoint_name + '*') + [
       example_info_json,
-      checkpoint_details,
   ]
 
-  tf.io.gfile.makedirs(os.path.dirname(dest_checkpoint_name))
+  dest_dir = os.path.dirname(dest_checkpoint_name)
+  tf.io.gfile.makedirs(dest_dir)
+  ckpt_basename = os.path.basename(src_checkpoint_name)
+  checkpoint_pointer_content = (
+      f'model_checkpoint_path: "{ckpt_basename}"\n'
+      f'all_model_checkpoint_paths: "{ckpt_basename}"\n'
+  )
 
   for path in checkpoint_files:
-    output_fname = os.path.join(
-        os.path.dirname(dest_checkpoint_name), os.path.basename(path)
-    )
+    output_fname = os.path.join(dest_dir, os.path.basename(path))
     tf.io.gfile.copy(
         path,
         output_fname,
         overwrite=True,
     )
+  with tf.io.gfile.GFile(os.path.join(dest_dir, 'checkpoint'), 'w') as f:
+    f.write(checkpoint_pointer_content)
+
+
+_ACTIVE_ROW_SKIP_STANDARD_HEIGHT = 100
+_ACTIVE_ROW_BUCKET_MAX_R = (38, 46, 58, 70, 100)
+_ACTIVE_ROW_BUCKET_H1 = (49, 57, 69, 81, 100)
+_REQUIRED_SKIP_LAYERS = (
+    'mixed0',
+    'classification',
+)
+
+
+def _get_stem_max_pooling_layers(
+    model: tf.keras.Model,
+) -> Optional[Tuple[tf.keras.layers.Layer, tf.keras.layers.Layer]]:
+  """Returns the two stem MaxPooling2D layers preceding mixed0, or None."""
+  stem_pools = []
+  for layer in model.layers:
+    if layer.name == 'mixed0':
+      break
+    if isinstance(layer, tf.keras.layers.MaxPooling2D):
+      stem_pools.append(layer)
+  if len(stem_pools) != 2:
+    return None
+  return stem_pools[0], stem_pools[1]
+
+
+def can_use_active_row_skipping(
+    model: Any, example_shape: Sequence[int]
+) -> bool:
+  """Returns True if model and input shape support 3-stage active-row skipping."""
+  if not isinstance(model, tf.keras.Model):
+    return False
+  if (
+      len(example_shape) != 3
+      or example_shape[0] != _ACTIVE_ROW_SKIP_STANDARD_HEIGHT
+  ):
+    return False
+  if hasattr(model.input, 'shape') and not isinstance(
+      model.input, (list, tuple, dict)
+  ):
+    image_input = model.input
+  else:
+    return False
+  if tuple(image_input.shape[1:]) != tuple(example_shape):
+    return False
+  for layer_name in _REQUIRED_SKIP_LAYERS:
+    try:
+      model.get_layer(layer_name)
+    except ValueError:
+      return False
+  stem_pools = _get_stem_max_pooling_layers(model)
+  if stem_pools is None:
+    return False
+  mp1_shape = stem_pools[0].output_shape
+  mp2_shape = stem_pools[1].output_shape
+  m0_shape = model.get_layer('mixed0').output_shape
+  return mp1_shape[1] == 23 and mp2_shape[1] == 10 and m0_shape[1] == 10
+
+
+def get_active_row_bucket_and_height(
+    image: tf.Tensor,
+) -> Tuple[tf.Tensor, tf.Tensor]:
+  """Computes the active-row bucket index and required Stage-1 input height H1.
+
+  Args:
+    image: A 3D image tensor of shape [100, W, C], either raw uint8 (empty=0) or
+      preprocessed float32 (empty=-1.0).
+
+  Returns:
+    A tuple (bucket_id, h1) where bucket_id is an int64 scalar in
+    [0, len(_ACTIVE_ROW_BUCKET_H1) - 1] and h1 is an int32 scalar in
+    _ACTIVE_ROW_BUCKET_H1.
+  """
+  if image.dtype == tf.uint8:
+    empty_val = tf.constant(0, dtype=tf.uint8)
+  else:
+    empty_val = tf.constant(-1.0, dtype=image.dtype)
+  row_active = tf.reduce_any(tf.not_equal(image, empty_val), axis=[1, 2])
+  row_indices = tf.range(
+      1, _ACTIVE_ROW_SKIP_STANDARD_HEIGHT + 1, dtype=tf.int32
+  )
+  active_r = tf.reduce_max(tf.where(row_active, row_indices, 0))
+  thresholds = tf.constant(_ACTIVE_ROW_BUCKET_MAX_R[:-1], dtype=tf.int32)
+  bucket_id = tf.reduce_sum(tf.cast(active_r > thresholds, tf.int64))
+  h1_table = tf.constant(_ACTIVE_ROW_BUCKET_H1, dtype=tf.int32)
+  h1 = h1_table[tf.cast(bucket_id, tf.int32)]
+  return bucket_id, h1
+
+
+def _apply_layers_between(
+    model: tf.keras.Model,
+    start_layer_name: str,
+    end_layer_name: str,
+    x_in: tf.Tensor,
+    extra_tensors: Optional[Dict[str, tf.Tensor]] = None,
+) -> tf.Tensor:
+  """Applies model layers topologically from start_layer_name to end_layer_name."""
+  tensors = {start_layer_name: x_in}
+  if extra_tensors:
+    tensors.update(extra_tensors)
+  started = False
+  for layer in model.layers:
+    if layer.name == start_layer_name:
+      started = True
+      continue
+    if not started:
+      continue
+    if layer.name in tensors:
+      continue
+    # pylint: disable=protected-access
+    in_node = layer._inbound_nodes[0]
+    if isinstance(in_node.input_tensors, list):
+      layer_inputs = [
+          tensors[t._keras_history.layer.name] for t in in_node.input_tensors
+      ]
+      out = layer(layer_inputs, training=False)
+    else:
+      t = in_node.input_tensors
+      out = layer(tensors[t._keras_history.layer.name], training=False)
+    # pylint: enable=protected-access
+    tensors[layer.name] = out
+    if layer.name == end_layer_name:
+      return out
+  raise ValueError(f'End layer {end_layer_name} not found in model.')
+
+
+def build_active_row_skip_fns(
+    model: tf.keras.Model,
+    input_shape: Sequence[int],
+) -> Dict[int, Callable[[Union[tf.Tensor, Dict[str, tf.Tensor]]], tf.Tensor]]:
+  """Builds 3-stage active-row skipping forward callables keyed by input height H1.
+
+  Given an example with at most R occupied rows (so rows R..99 are all -1.0):
+  1. Stage 1 (`input -> max_pooling2d`, H=23): Only the top M1 = ceil((R+2)/4)
+     rows depend on active rows. Feeding H1 = min(100, 4*M1 + 9) input rows
+     produces M1 exact output rows (because 2*M1 + 2 at conv2d_2 is even, so
+     3x3 stride-2 'valid' max_pooling2d ignores the single bottom row of
+     conv2d_2 affected by 'same' padding).
+  2. Stage 2 (`max_pooling2d -> max_pooling2d_1`, H=10): Only the top
+     K = ceil((R+2)/8) rows depend on active rows, requiring min(23, 2*K + 3)
+     rows from max_pooling2d (M1 computed rows + empty-image template rows).
+  3. Stage 3 (`max_pooling2d_1 -> mixed0`, H=10): Only the top Km0 = min(10,
+  K+2)
+     rows depend on active rows, requiring min(10, Km0 + 2) rows from
+     max_pooling2d_1 (K computed rows + empty-image template rows), after which
+     empty-image template rows Km0..9 are concatenated at mixed0.
+
+  Args:
+    model: A DeepVariant InceptionV3 Keras model.
+    input_shape: 3-tuple/list [H, W, C] with H == 100.
+
+  Returns:
+    A dict mapping each bucket height H1 in _ACTIVE_ROW_BUCKET_H1 to a callable
+    that takes a batch of inputs (with image height H1) and returns the
+    classification probabilities tensor [B, NUM_CLASSES].
+  """
+  h, w, c = input_shape[0], input_shape[1], input_shape[2]
+  image_input = model.input
+  image_input_layer_name = image_input._keras_history.layer.name  # pylint: disable=protected-access
+  stem_pools = _get_stem_max_pooling_layers(model)
+  if stem_pools is None:
+    raise ValueError('Model does not have two stem MaxPooling2D layers.')
+  mp1_layer_name = stem_pools[0].name
+  mp2_layer_name = stem_pools[1].name
+
+  empty_image = tf.fill([1, h, w, c], -1.0)
+  raw_mp1 = _apply_layers_between(
+      model, image_input_layer_name, mp1_layer_name, empty_image
+  )
+  raw_mp2 = _apply_layers_between(
+      model, mp1_layer_name, mp2_layer_name, raw_mp1
+  )
+  raw_m0 = _apply_layers_between(model, mp2_layer_name, 'mixed0', raw_mp2)
+  t_mp1 = tf.constant(raw_mp1.numpy(), dtype=tf.float32)
+  t_mp2 = tf.constant(raw_mp2.numpy(), dtype=tf.float32)
+  t_m0 = tf.constant(raw_m0.numpy(), dtype=tf.float32)
+
+  m0_shape = model.get_layer('mixed0').output_shape
+  m0_spec = tf.TensorSpec(
+      shape=[None, m0_shape[1], m0_shape[2], m0_shape[3]], dtype=tf.float32
+  )
+
+  @tf.function(input_signature=[m0_spec], autograph=False)
+  def _compiled_tail_tensor(m0):
+    return _apply_layers_between(model, 'mixed0', 'classification', m0)
+
+  def _run_tail(m0, unused_inputs):
+    return _compiled_tail_tensor(m0)
+
+  fns_by_h1 = {}
+  for max_r, h1 in zip(_ACTIVE_ROW_BUCKET_MAX_R, _ACTIVE_ROW_BUCKET_H1):
+    if max_r >= 100:
+
+      @tf.function(
+          input_signature=[
+              tf.TensorSpec(shape=[None, h1, w, c], dtype=tf.float32)
+          ],
+          autograph=False,
+      )
+      def _compiled_full_stem(x_img):
+        return _apply_layers_between(
+            model, image_input_layer_name, 'mixed0', x_img
+        )
+
+      @tf.function(autograph=False)
+      def _full_fn(inputs, stem_fn=_compiled_full_stem):
+        x_img = inputs['image'] if isinstance(inputs, dict) else inputs
+        return tf.cond(
+            tf.equal(tf.shape(x_img)[0], 0),
+            lambda: tf.zeros([0, dv_constants.NUM_CLASSES], dtype=tf.float32),
+            lambda: _run_tail(stem_fn(x_img), inputs),
+        )
+
+      fns_by_h1[h1] = _full_fn
+      continue
+
+    m1 = min(23, math.ceil((max_r + 2) / 4))
+    k = min(10, math.ceil((max_r + 2) / 8))
+    km0 = min(10, k + 2)
+    h_mp1_needed = min(23, 2 * k + 3)
+    h_mp2_needed = min(10, km0 + 2)
+
+    t_mp1_pad = t_mp1[:, m1:h_mp1_needed, :, :]
+    t_mp2_pad = t_mp2[:, k:h_mp2_needed, :, :]
+    t_m0_pad = t_m0[:, km0:10, :, :]
+
+    def _make_bucket_fn(
+        h1=h1,
+        m1=m1,
+        k=k,
+        km0=km0,
+        h_mp1_needed=h_mp1_needed,
+        h_mp2_needed=h_mp2_needed,
+        t_mp1_pad=t_mp1_pad,
+        t_mp2_pad=t_mp2_pad,
+        t_m0_pad=t_m0_pad,
+    ):
+      @tf.function(
+          input_signature=[
+              tf.TensorSpec(shape=[None, h1, w, c], dtype=tf.float32)
+          ],
+          autograph=False,
+      )
+      def _compiled_stem_fn(x_slice):
+        b = tf.shape(x_slice)[0]
+        mp1 = _apply_layers_between(
+            model, image_input_layer_name, mp1_layer_name, x_slice
+        )[:, :m1, :, :]
+        if m1 < h_mp1_needed:
+          mp1 = tf.concat([mp1, tf.repeat(t_mp1_pad, b, axis=0)], axis=1)
+
+        mp2 = _apply_layers_between(model, mp1_layer_name, mp2_layer_name, mp1)[
+            :, :k, :, :
+        ]
+        if k < h_mp2_needed:
+          mp2 = tf.concat([mp2, tf.repeat(t_mp2_pad, b, axis=0)], axis=1)
+
+        m0 = _apply_layers_between(model, mp2_layer_name, 'mixed0', mp2)
+        if km0 < 10:
+          m0 = tf.concat(
+              [m0[:, :km0, :, :], tf.repeat(t_m0_pad, b, axis=0)], axis=1
+          )
+        return m0
+
+      @tf.function(autograph=False)
+      def _bucket_fn(inputs):
+        x_img = inputs['image'] if isinstance(inputs, dict) else inputs
+        return tf.cond(
+            tf.equal(tf.shape(x_img)[0], 0),
+            lambda: tf.zeros([0, dv_constants.NUM_CLASSES], dtype=tf.float32),
+            lambda: _run_tail(_compiled_stem_fn(x_img), inputs),
+        )
+
+      return _bucket_fn
+
+    fns_by_h1[h1] = _make_bucket_fn()
+
+  return fns_by_h1

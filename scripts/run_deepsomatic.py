@@ -34,19 +34,24 @@ If you want to access more flags that are available in `make_examples_somatic`,
 using the binaries in the Docker image.
 """
 
+from collections.abc import Mapping
 import enum
-import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from absl import app
 from absl import flags
 from absl import logging
 import tensorflow as tf
+
+try:
+  import runner_utils
+except ModuleNotFoundError:
+  from scripts import runner_utils
 
 FLAGS = flags.FLAGS
 
@@ -298,6 +303,63 @@ _USE_DEFAULT_PON_FILTERING = flags.DEFINE_boolean(
     ' models.',
 )
 
+_PON_MIN_AF = flags.DEFINE_float(
+    'pon_min_af',
+    None,
+    (
+        'Optional. Only used if --process_somatic is true and PON filtering is'
+        ' enabled. Minimum allele frequency (INFO/AF) in the PON VCF required'
+        ' to mark a matching variant with the PON filter (postprocess_variants'
+        ' defaults to 1e-4). PON records without INFO/AF are always filtered.'
+        ' Lower to 1e-5 for stricter germline filtering or set to 0.0 to filter'
+        ' all variants in the PON.'
+    ),
+    lower_bound=0.0,
+    upper_bound=1.0,
+)
+
+_SOMATIC_MIN_PROB_RATIO = flags.DEFINE_float(
+    'somatic_min_prob_ratio',
+    None,
+    (
+        'Optional. Only used if --process_somatic is true. When set, a'
+        ' biallelic call whose most likely class is germline (0/1) is called'
+        ' somatic (1/1) instead if P(somatic) / (P(germline) + P(somatic)) >='
+        ' this value. Values below 0.5 favor somatic calls over the GERMLINE'
+        ' filter, trading germline false positives for somatic recall.'
+        ' Intended for tumor-only calling of samples known to be high purity'
+        ' (e.g. >= ~80%), where clonal somatic variants have germline-like'
+        ' VAFs; ~0.3 is a reasonable starting point. It reduces accuracy on'
+        ' lower-purity samples, so leave it unset unless purity is known to'
+        ' be high. Multi-allelic sites are unaffected. Unset (default) keeps'
+        ' the argmax genotype.'
+    ),
+    lower_bound=0.0,
+    upper_bound=1.0,
+)
+
+_STEPS = flags.DEFINE_list(
+    'steps',
+    ['make_examples', 'call_variants', 'postprocess_variants'],
+    'Optional. A comma-separated list of steps to execute. If omitted, all'
+    ' steps will run.',
+)
+
+_MAKE_EXAMPLES_SHARDS_OFFSET = flags.DEFINE_integer(
+    'make_examples_shards_offset',
+    0,
+    'Optional. The offset of the make_examples shards to process. This is'
+    ' used to run make_examples in parallel with different task offsets and'
+    ' calculate the runtime for each shard.',
+)
+
+_MAKE_EXAMPLES_SHARDS_COUNT = flags.DEFINE_integer(
+    'make_examples_shards_count',
+    0,
+    'Optional. The number of make_examples shards to process. If set to 0,'
+    ' all shards will be processed.',
+)
+
 
 MODEL_TYPE_MAP = {
     'WGS': '/opt/models/deepsomatic/wgs',
@@ -316,7 +378,7 @@ MODEL_TYPE_MAP = {
 
 # Current release version of DeepVariant.
 # Should be the same in dv_vcf_constants.py.
-DEEP_VARIANT_VERSION = '1.10.0'
+DEEP_VARIANT_VERSION = '1.11.0'
 
 
 @enum.unique
@@ -417,32 +479,6 @@ def _update_kwargs_with_warning(kwargs, extra_args):
   return kwargs
 
 
-def _use_small_model(model_ckpt_json: Optional[str] = None) -> bool:
-  """Determines if the small model is enabled based on flags and model type."""
-  if _DISABLE_SMALL_MODEL.value:
-    return False
-  if _CUSTOMIZED_SMALL_MODEL.value:
-    return True
-  if model_ckpt_json and tf.io.gfile.exists(model_ckpt_json):
-    with tf.io.gfile.GFile(model_ckpt_json) as f:
-      info = json.load(f)
-      if info.get('flags_for_calling', {}).get('trained_small_model_path'):
-        return True
-  return False
-
-
-def _set_small_model_config(
-    special_args: Dict[str, Any],
-    customized_small_model: str | None,
-    model_ckpt_json: str | None,
-) -> None:
-  """Sets small model config parameters."""
-  if not _use_small_model(model_ckpt_json):
-    return
-  special_args['call_small_model_examples'] = True
-  special_args['trained_small_model_path'] = customized_small_model
-
-
 def make_examples_somatic_command(
     ref,
     reads_tumor,
@@ -454,6 +490,7 @@ def make_examples_somatic_command(
     candidate_positions_path,
     candidate_partition_mode=None,
     runtime_by_region_path=None,
+    calling_flags: Mapping[str, Any] | None = None,
     **kwargs,
 ) -> tuple[str, Optional[str]]:
   """Returns a make_examples_somatic (command, logfile) for subprocess.
@@ -470,16 +507,24 @@ def make_examples_somatic_command(
     candidate_partition_mode: If set adds extra parameters to allow candidate
       partition.
     runtime_by_region_path: Output path for runtime by region metrics.
+    calling_flags: Optional pre-parsed `flags_for_calling` mapping from
+      `model_ckpt_json`.
     **kwargs: Additional arguments to pass in for make_examples_somatic.
 
   Returns:
     (string, string) A command to run, and a log file to output to.
   """
+  shards_start = _MAKE_EXAMPLES_SHARDS_OFFSET.value
+
+  shards_end = _NUM_SHARDS.value - 1
+  if _MAKE_EXAMPLES_SHARDS_COUNT.value != 0:
+    shards_end = shards_start + _MAKE_EXAMPLES_SHARDS_COUNT.value - 1
+
   command = [
       'time',
-      'seq 0 {} |'.format(_NUM_SHARDS.value - 1),
+      'seq {} {} |'.format(shards_start, shards_end),
       'parallel -q --halt 2 --line-buffer',
-      '/opt/deepvariant/bin/make_examples_somatic',
+      runner_utils.bin_path('make_examples_somatic'),
   ]
   if candidate_partition_mode == CandidatePartitionCommand.SWEEP:
     command.extend(['--mode', 'candidate_sweep'])
@@ -516,9 +561,28 @@ def make_examples_somatic_command(
     special_args['max_reads_per_partition'] = 0
     special_args['max_reads_for_dynamic_bases_per_region'] = 1500
 
-  _set_small_model_config(
-      special_args, _CUSTOMIZED_SMALL_MODEL.value, model_ckpt_json
+  if calling_flags is None:
+    calling_flags = runner_utils.get_calling_flags_from_json(
+        model_ckpt_json, tf.io.gfile
+    )
+  runner_utils.set_small_model_config(
+      special_args,
+      _DISABLE_SMALL_MODEL.value,
+      _CUSTOMIZED_SMALL_MODEL.value,
+      calling_flags,
   )
+  if os.environ.get('DV_MODELS_PATH'):
+    pop_vcfs = calling_flags.get('population_vcfs')
+    if pop_vcfs:
+      rebased_pop_vcfs = re.sub(
+          r'[^, ]+',
+          lambda m: runner_utils.rebase_path(
+              m.group(0), runner_utils.DEFAULT_MODELS_PATH, 'DV_MODELS_PATH'
+          ),
+          pop_vcfs,
+      )
+      if rebased_pop_vcfs != pop_vcfs:
+        special_args['population_vcfs'] = rebased_pop_vcfs
 
   if special_args:
     kwargs = _update_kwargs_with_warning(kwargs, special_args)
@@ -546,7 +610,7 @@ def call_variants_command(
 ) -> tuple[str, Optional[str]]:
   """Returns a call_variants (command, logfile) for subprocess."""
   binary_name = 'call_variants'
-  command = ['time', f'/opt/deepvariant/bin/{binary_name}']
+  command = ['time', runner_utils.bin_path(binary_name)]
   command.extend(['--outfile', '"{}"'.format(outfile)])
   command.extend(['--examples', '"{}"'.format(examples)])
   command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
@@ -574,10 +638,11 @@ def postprocess_variants_command(
     pon_filtering: str,
     extra_args: str,
     model_ckpt_json: Optional[str] = None,
+    calling_flags: Mapping[str, Any] | None = None,
     **kwargs,
 ) -> tuple[str, Optional[str]]:
   """Returns a postprocess_variants (command, logfile) for subprocess."""
-  command = ['time', '/opt/deepvariant/bin/postprocess_variants']
+  command = ['time', runner_utils.bin_path('postprocess_variants')]
   command.extend(['--ref', '"{}"'.format(ref)])
   command.extend(['--infile', '"{}"'.format(infile)])
   command.extend(['--outfile', '"{}"'.format(outfile)])
@@ -586,7 +651,16 @@ def postprocess_variants_command(
   else:
     command.extend(['--noprocess_somatic'])
 
-  if _use_small_model(model_ckpt_json):
+  if model_ckpt_json and tf.io.gfile.exists(model_ckpt_json):
+    command.extend(['--checkpoint_json', '"{}"'.format(model_ckpt_json)])
+
+  if calling_flags is None:
+    calling_flags = runner_utils.get_calling_flags_from_json(
+        model_ckpt_json, tf.io.gfile
+    )
+  if runner_utils.use_small_model(
+      _DISABLE_SMALL_MODEL.value, _CUSTOMIZED_SMALL_MODEL.value, calling_flags
+  ):
     command.extend(
         ['--small_model_cvo_records', '"{}"'.format(small_model_cvo_records)]
     )
@@ -594,25 +668,20 @@ def postprocess_variants_command(
   # Use this if-else block only for PON filtering.
   if pon_filtering:
     command.extend(['--pon_filtering', '"{}"'.format(pon_filtering)])
-  elif (
-      _MODEL_TYPE.value == 'WGS_TUMOR_ONLY'
-      or _MODEL_TYPE.value == 'WES_TUMOR_ONLY'
-      or _MODEL_TYPE.value == 'FFPE_WGS_TUMOR_ONLY'
-      or _MODEL_TYPE.value == 'FFPE_WES_TUMOR_ONLY'
+  elif _MODEL_TYPE.value in (
+      'WGS_TUMOR_ONLY',
+      'WES_TUMOR_ONLY',
+      'FFPE_WGS_TUMOR_ONLY',
+      'FFPE_WES_TUMOR_ONLY',
+      'PACBIO_TUMOR_ONLY',
+      'ONT_TUMOR_ONLY',
   ):
     if not _PON_FILTERING.value and _USE_DEFAULT_PON_FILTERING.value:
-      pon_filtering = '/opt/models/deepsomatic/pons/PON_dbsnp138_gnomad_ILMN1000g_pon.vcf.gz'
-      command.extend(['--pon_filtering', '"{}"'.format(pon_filtering)])
-  elif _MODEL_TYPE.value == 'PACBIO_TUMOR_ONLY':
-    if not _PON_FILTERING.value and _USE_DEFAULT_PON_FILTERING.value:
-      pon_filtering = (
-          '/opt/models/deepsomatic/pons/PON_dbsnp138_gnomad_PB1000g_pon.vcf.gz'
-      )
-      command.extend(['--pon_filtering', '"{}"'.format(pon_filtering)])
-  elif _MODEL_TYPE.value == 'ONT_TUMOR_ONLY':
-    if not _PON_FILTERING.value and _USE_DEFAULT_PON_FILTERING.value:
-      pon_filtering = (
-          '/opt/models/deepsomatic/pons/PON_dbsnp138_gnomad_PB1000g_pon.vcf.gz'
+      pon_filtering = runner_utils.rebase_path(
+          '/opt/models/deepsomatic/pons/'
+          'PON_gnomad_1000g_CoLoRSdb.GRCh38.vcf.gz',
+          runner_utils.DEFAULT_MODELS_PATH,
+          'DV_MODELS_PATH',
       )
       command.extend(['--pon_filtering', '"{}"'.format(pon_filtering)])
 
@@ -638,7 +707,7 @@ def vcf_stats_report_command(
   Returns:
     [command string for subprocess, optional log directory path]
   """
-  command = ['time', '/opt/deepvariant/bin/vcf_stats_report']
+  command = ['time', runner_utils.bin_path('vcf_stats_report')]
   command.extend(['--input_vcf', '"{}"'.format(vcf_path)])
   outfile_base = trim_suffix(trim_suffix(vcf_path, '.gz'), '.vcf')
   command.extend(['--outfile_base', '"{}"'.format(outfile_base)])
@@ -655,11 +724,11 @@ def runtime_by_region_vis_command(
     runtime_by_region_path: str, title: str = 'DeepVariant'
 ) -> tuple[str, None]:
   """Returns a runtime_by_region_vis (command, logfile=None) for subprocess."""
-  runtime_report = os.path.join(
+  runtime_report = os.path.join(  # pyrefly: ignore[no-matching-overload]
       _LOGGING_DIR.value, 'make_examples_runtime_by_region_report.html'
   )
 
-  command = ['time', '/opt/deepvariant/bin/runtime_by_region_vis']
+  command = ['time', runner_utils.bin_path('runtime_by_region_vis')]
   command.extend(['--input', '"{}"'.format(runtime_by_region_path)])
   command.extend(['--title', '"{}"'.format(title)])
   command.extend(['--output', '"{}"'.format(runtime_report)])
@@ -696,13 +765,13 @@ def check_flags():
 
     if use_saved_model:
       logging.info('Using saved model: %s', str(use_saved_model))
-    elif not tf.io.gfile.exists(
-        _CUSTOMIZED_MODEL.value + '.data-00000-of-00001'
+    elif not tf.io.gfile.glob(
+        _CUSTOMIZED_MODEL.value + '.data-*'
     ) or not tf.io.gfile.exists(_CUSTOMIZED_MODEL.value + '.index'):
       raise RuntimeError(
           'The model files {}* do not exist. Potentially '
           'relevant issue: '
-          'https://github.com/google/deepvariant/blob/r1.10/docs/'
+          'https://github.com/google/deepvariant/blob/r1.11/docs/'
           'FAQ.md#why-cant-it-find-one-of-the-input-files-eg-'
           'could-not-open'.format(_CUSTOMIZED_MODEL.value)
       )
@@ -739,12 +808,16 @@ def check_flags():
       )
 
 
-def get_model_ckpt(model_type, customized_model):  # pylint: disable=unused-argument
+def get_model_ckpt(model_type: str, customized_model: str | None) -> str:
   """Return the path to the model checkpoint based on the input args."""
   if customized_model is not None:
     return customized_model
   else:
-    return MODEL_TYPE_MAP[model_type]
+    return runner_utils.rebase_path(
+        MODEL_TYPE_MAP[model_type],
+        runner_utils.DEFAULT_MODELS_PATH,
+        'DV_MODELS_PATH',
+    )
 
 
 def create_all_commands_and_logfiles(
@@ -812,80 +885,90 @@ def create_all_commands_and_logfiles(
     potential_json = f'{model_dir}/model.example_info.json'
     if tf.io.gfile.exists(potential_json):
       model_ckpt_json = potential_json
+  calling_flags = runner_utils.get_calling_flags_from_json(
+      model_ckpt_json, tf.io.gfile
+  )
 
-  for candidate_partition_mode in candidate_partition_modes:
-    commands.append(
-        make_examples_somatic_command(
-            ref=_REF.value,
-            reads_tumor=_READS_TUMOR.value,
-            reads_normal=_READS_NORMAL.value,
-            examples=examples,
-            model_ckpt=model_ckpt,
-            model_ckpt_json=model_ckpt_json,
-            runtime_by_region_path=runtime_by_region_path,
-            extra_args=_MAKE_EXAMPLES_EXTRA_ARGS.value,
-            candidate_positions_path=_candidate_positions_common_name(
-                intermediate_results_dir, _NUM_SHARDS.value
-            ),
-            candidate_partition_mode=candidate_partition_mode
-            if use_candidate_partition
-            else None,
-            # kwargs:
-            gvcf=nonvariant_site_tfrecord_path,
-            regions=_REGIONS.value,
-            sample_name_tumor=_SAMPLE_NAME_TUMOR.value,
-            sample_name_normal=_SAMPLE_NAME_NORMAL.value,
-        )
-    )
+  if 'make_examples' in _STEPS.value:
+    for candidate_partition_mode in candidate_partition_modes:
+      commands.append(
+          make_examples_somatic_command(
+              ref=_REF.value,
+              reads_tumor=_READS_TUMOR.value,
+              reads_normal=_READS_NORMAL.value,
+              examples=examples,
+              model_ckpt=model_ckpt,
+              model_ckpt_json=model_ckpt_json,
+              runtime_by_region_path=runtime_by_region_path,
+              extra_args=_MAKE_EXAMPLES_EXTRA_ARGS.value,
+              candidate_positions_path=_candidate_positions_common_name(
+                  intermediate_results_dir, _NUM_SHARDS.value
+              ),
+              candidate_partition_mode=candidate_partition_mode
+              if use_candidate_partition
+              else None,
+              calling_flags=calling_flags,
+              # kwargs:
+              gvcf=nonvariant_site_tfrecord_path,
+              regions=_REGIONS.value,
+              sample_name_tumor=_SAMPLE_NAME_TUMOR.value,
+              sample_name_normal=_SAMPLE_NAME_NORMAL.value,
+          )
+      )
 
   # call_variants
   call_variants_output = os.path.join(
       intermediate_results_dir, 'call_variants_output.tfrecord.gz'
   )
-  commands.append(
-      call_variants_command(
-          outfile=call_variants_output,
-          examples=examples,
-          model_ckpt=model_ckpt,
-          extra_args=_CALL_VARIANTS_EXTRA_ARGS.value,
-      )
-  )
-
-  # postprocess_variants
-  small_model_cvo_records = os.path.join(
-      intermediate_results_dir,
-      'make_examples_somatic_call_variant_outputs.tfrecord@{}.gz'.format(
-          _NUM_SHARDS.value
-      ),
-  )
-  commands.append(
-      postprocess_variants_command(
-          ref=_REF.value,
-          infile=call_variants_output,
-          outfile=_OUTPUT_VCF.value,
-          small_model_cvo_records=small_model_cvo_records,
-          process_somatic=_PROCESS_SOMATIC.value,
-          pon_filtering=_PON_FILTERING.value,
-          extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,
-          model_ckpt_json=model_ckpt_json,
-          nonvariant_site_tfrecord_path=nonvariant_site_tfrecord_path,
-          gvcf_outfile=_OUTPUT_GVCF.value,
-      )
-  )
-
-  # vcf_stats_report
-  if _VCF_STATS_REPORT.value:
+  if 'call_variants' in _STEPS.value:
     commands.append(
-        vcf_stats_report_command(
-            vcf_path=_OUTPUT_VCF.value, title=_REPORT_TITLE.value
+        call_variants_command(
+            outfile=call_variants_output,
+            examples=examples,
+            model_ckpt=model_ckpt,
+            extra_args=_CALL_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
         )
     )
+
+  # postprocess_variants
+  if 'postprocess_variants' in _STEPS.value:
+    small_model_cvo_records = os.path.join(
+        intermediate_results_dir,
+        'make_examples_somatic_call_variant_outputs.tfrecord@{}.gz'.format(
+            _NUM_SHARDS.value
+        ),
+    )
+    commands.append(
+        postprocess_variants_command(
+            ref=_REF.value,  # pyrefly: ignore[bad-argument-type]
+            infile=call_variants_output,
+            outfile=_OUTPUT_VCF.value,  # pyrefly: ignore[bad-argument-type]
+            small_model_cvo_records=small_model_cvo_records,
+            process_somatic=_PROCESS_SOMATIC.value,
+            pon_filtering=_PON_FILTERING.value,  # pyrefly: ignore[bad-argument-type]
+            extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
+            model_ckpt_json=model_ckpt_json,
+            calling_flags=calling_flags,
+            nonvariant_site_tfrecord_path=nonvariant_site_tfrecord_path,
+            gvcf_outfile=_OUTPUT_GVCF.value,
+            pon_min_af=_PON_MIN_AF.value,
+            somatic_min_prob_ratio=_SOMATIC_MIN_PROB_RATIO.value,
+        )
+    )
+
+    # vcf_stats_report
+    if _VCF_STATS_REPORT.value:
+      commands.append(
+          vcf_stats_report_command(
+              vcf_path=_OUTPUT_VCF.value, title=_REPORT_TITLE.value  # pyrefly: ignore[bad-argument-type]
+          )
+      )
 
   # runtime-by-region
   if _LOGGING_DIR.value and _RUNTIME_REPORT.value:
     commands.append(
         runtime_by_region_vis_command(
-            runtime_by_region_path, title=_REPORT_TITLE.value
+            runtime_by_region_path, title=_REPORT_TITLE.value  # pyrefly: ignore[bad-argument-type]
         )
     )
 
@@ -950,7 +1033,7 @@ def main(_):
           universal_newlines=True,
           env=env,
       ) as proc:
-        for line in proc.stdout:
+        for line in proc.stdout:  # pyrefly: ignore[not-iterable]
           print(line, end='')
           if fp is not None:
             print(line, end='', file=fp)

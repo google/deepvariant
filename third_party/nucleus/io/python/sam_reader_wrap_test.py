@@ -26,22 +26,15 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for sam_reader CLIF python wrappers."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+"""Tests for sam_reader python wrappers."""
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from third_party.nucleus.io import clif_postproc
 from third_party.nucleus.io.python import sam_reader
 from third_party.nucleus.protos import reads_pb2
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.testing import test_utils
 from third_party.nucleus.util import ranges
-
 
 class SamReaderTest(parameterized.TestCase):
 
@@ -54,7 +47,7 @@ class SamReaderTest(parameterized.TestCase):
         reads_path=self.bam, ref_path='', options=self.options)
     with reader:
       iterable = reader.iterate()
-      self.assertIsInstance(iterable, clif_postproc.WrappedSamIterable)
+      self.assertIsInstance(iterable, sam_reader.SamIterable)
       self.assertEqual(test_utils.iterable_len(iterable), 106)
 
   def test_bam_query(self):
@@ -65,7 +58,7 @@ class SamReaderTest(parameterized.TestCase):
     with reader:
       for interval, n_expected in expected:
         with reader.query(interval) as iterable:
-          self.assertIsInstance(iterable, clif_postproc.WrappedSamIterable)
+          self.assertIsInstance(iterable, sam_reader.SamIterable)
           self.assertEqual(test_utils.iterable_len(iterable), n_expected)
 
   def test_bam_samples(self):
@@ -74,6 +67,24 @@ class SamReaderTest(parameterized.TestCase):
     with reader:
       self.assertLen(reader.header.read_groups, 1)
       self.assertEqual(reader.header.read_groups[0].sample_id, 'NA12878')
+
+  def test_parse_sam_header(self):
+    reader = sam_reader.SamReader.from_file(
+        reads_path=self.bam, ref_path='', options=self.options
+    )
+    header = sam_reader.parse_sam_header(reads_path=self.bam)
+    self.assertEqual(header, reader.header)
+
+  def test_parse_sam_header_raises_on_missing_file(self):
+    with self.assertRaisesRegex(ValueError, 'Could not open missing.bam'):
+      sam_reader.parse_sam_header('missing.bam')
+
+  def test_parse_sam_header_raises_on_headerless_file(self):
+    headerless = test_utils.genomics_core_testdata('headerless.sam')
+    with self.assertRaisesRegex(
+        ValueError, 'Could not parse file with bad SAM header'
+    ):
+      sam_reader.parse_sam_header(headerless)
 
   def test_sam_contigs(self):
     reader = sam_reader.SamReader.from_file(
@@ -139,10 +150,10 @@ class SamReaderTest(parameterized.TestCase):
     with reader:
       with reader.query(region) as query_iterable1:
         self.assertIsNotNone(query_iterable1)
-        self.assertIsInstance(query_iterable1, clif_postproc.WrappedSamIterable)
+        self.assertIsInstance(query_iterable1, sam_reader.SamIterable)
       with reader.query(region) as query_iterable2:
         self.assertIsNotNone(query_iterable2)
-        self.assertIsInstance(query_iterable2, clif_postproc.WrappedSamIterable)
+        self.assertIsInstance(query_iterable2, sam_reader.SamIterable)
 
   def test_from_file_raises_with_missing_bam(self):
     # TODO: OpError exception not propagated.
@@ -193,7 +204,6 @@ class SamReaderTest(parameterized.TestCase):
                                 'Could not parse file with bad SAM header'):
       sam_reader.SamReader.from_file(
           reads_path=headerless, ref_path='', options=self.options)
-
 
 if __name__ == '__main__':
   absltest.main()

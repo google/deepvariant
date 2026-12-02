@@ -4,6 +4,11 @@ In this case study, we describe applying DeepVariant to Oxford Nanopore R10.4.1
 simplex reads. Then we assess the quality of the DeepVariant variant calls with
 `hap.py`.
 
+There are two ways to run this case study: a step-by-step process using Docker
+(detailed below), and a
+[streamlined Nextflow pipeline](#running-with-the-deepvariant_nf-nextflow-pipeline)
+(`deepvariant_nf`) that automates data staging, variant calling, and evaluation.
+
 To make it faster to go over this case study, we run only on chromosome 20.
 
 The dataset used in this case-study has following attributes:
@@ -94,10 +99,9 @@ sudo docker run \
 By specifying `--model_type ONT_R104`, you'll be using a model that is best
 suited for Oxford Nanopore R10.4.1 chemistry Simplex and Duplex reads.
 
-NOTE: If you want to run each of the steps separately, add `--dry_run=true`
-to the command above to figure out what flags you need in each step. Based on
-the different model types, different flags are needed in the `make_examples`
-step.
+NOTE: If you want to run each of the steps separately, add `--dry_run=true` to
+the command above to figure out what flags you need in each step. Based on the
+different model types, different flags are needed in the `make_examples` step.
 
 `--intermediate_results_dir` flag is optional. By specifying it, the
 intermediate outputs of `make_examples` and `call_variants` stages can be found
@@ -148,16 +152,53 @@ sudo docker run \
   -l "${REGION}"
 ```
 
-Output:
+You can view the benchmarking summary with:
 
+```bash
+cat "${OUTPUT_DIR}/hg003.ul.r104.ont.chr20.happy.output.summary.csv"
 ```
-Benchmarking Summary:
-Type Filter  TRUTH.TOTAL  TRUTH.TP  TRUTH.FN  QUERY.TOTAL  QUERY.FP  QUERY.UNK  FP.gt  FP.al  METRIC.Recall  METRIC.Precision  METRIC.Frac_NA  METRIC.F1_Score  TRUTH.TOTAL.TiTv_ratio  QUERY.TOTAL.TiTv_ratio  TRUTH.TOTAL.het_hom_ratio  QUERY.TOTAL.het_hom_ratio
-INDEL    ALL        10628      9385      1243        18491       923       7882    401    278       0.883045          0.912998        0.426261         0.897772                     NaN                     NaN                   1.748961                   2.094405
-INDEL   PASS        10628      9385      1243        18491       923       7882    401    278       0.883045          0.912998        0.426261         0.897772                     NaN                     NaN                   1.748961                   2.094405
-  SNP    ALL        70166     70069        97        97413        39      27287     12     22       0.998618          0.999444        0.280117         0.999031                2.296566                1.809049                   1.883951                   1.409583
-  SNP   PASS        70166     70069        97        97413        39      27287     12     22       0.998618          0.999444        0.280117         0.999031                2.296566                1.809049                   1.883951                   1.409583
+
+## Running with the `deepvariant_nf` nextflow pipeline
+
+You can also run this case study end-to-end using our
+[deepvariant-nf Nextflow pipeline](https://github.com/google/deepvariant/blob/r1.10/pipelines/deepvariant_nf/README.md).
+The pipeline automates data staging, `make_examples`, `call_variants`,
+`postprocess_variants`, and `hap.py` benchmarking in a single workflow.
+
+Running this pipeline requires
+[Nextflow](https://docs.seqera.io/nextflow/install). If executing locally,
+ensure [Docker](https://docs.docker.com/get-started/get-docker/) is also
+installed and running.
+
+Run the pipeline locally with Docker (or use `-profile gcs` to run on Google
+Cloud Batch):
+
+```bash
+NXF_VER=25.04.2 nextflow run pipelines/deepvariant_nf/deepvariant.nf \
+  -config pipelines/nextflow.config \
+  -profile local \
+  --sample_sheet pipelines/deepvariant_nf/case_studies_public/quickstart/quickstart_deepvariant.yaml \
+  --uid_filter ont-r104-chr20 \
+  --output_dir ./output_ont_r104_chr20
 ```
+
+## Results
+
+After the pipeline completes, you can inspect the accuracy summary table in the
+output directory.
+
+```bash
+cat output_ont_r104_chr20/happy.summary.md
+```
+
+<!-- mdformat: keep-sorted start -->
+
+uid            | sample | Type  | TRUTH.TOTAL | TRUTH.TP | TRUTH.FN | QUERY.TOTAL | QUERY.FP | Recall   | Precision | F1_Score
+:------------- | :----- | :---- | ----------: | -------: | -------: | ----------: | -------: | -------: | --------: | -------:
+ont-r104-chr20 | HG003  | INDEL | 10628       | 9445     | 1183     | 20403       | 1603     | 0.88869  | 0.858667  | 0.873421
+ont-r104-chr20 | HG003  | SNP   | 70166       | 70054    | 112      | 102987      | 82       | 0.998404 | 0.998831  | 0.998618
+
+<!-- mdformat: keep-sorted end -->
 
 ## Acknowledgement
 

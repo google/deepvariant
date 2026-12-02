@@ -47,7 +47,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "boost/math/distributions/normal.hpp"
-#include "third_party/nucleus/protos/reads.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 
 namespace learning {
@@ -201,7 +201,7 @@ int HaplotypeVoteWithMethylation(
     }
   }
 
-  if (hap1_votes >=3 && hap1_votes > hap2_votes) return 1;
+  if (hap1_votes >= 3 && hap1_votes > hap2_votes) return 1;
   if (hap2_votes >= 3 && hap2_votes > hap1_votes) return 2;
   return 0;
 }
@@ -247,8 +247,8 @@ double GetMethylationLevelAtSite(const DeepVariantCall_ReadSupport& read) {
 //   for distinguishing haplotypes based on methylation signal. The p-values
 //   for these sites are updated in the DeepVariantCall objects.
 std::vector<DeepVariantCall> IdentifyInformativeSitesAndUpdatePValues(
-  const std::vector<const DeepVariantCall_ReadSupport*>& hap1_reads,
-  const std::vector<const DeepVariantCall_ReadSupport*>& hap2_reads,
+    const std::vector<const DeepVariantCall_ReadSupport*>& hap1_reads,
+    const std::vector<const DeepVariantCall_ReadSupport*>& hap2_reads,
     std::vector<DeepVariantCall>& methylated_calls) {
   std::vector<DeepVariantCall> informative_sites;
   absl::flat_hash_set<std::string> hap1_names, hap2_names;
@@ -326,13 +326,12 @@ std::vector<DeepVariantCall> IdentifyInformativeSitesAndUpdatePValues(
 // of phasing information.
 //
 // Args:
-//   read: A nucleus::genomics::v1::Read object.
+//   read: A nucleus::ReadStruct object.
 //
 // Returns:
 //   A string in the format "<fragment_name>/<read_number>".
-std::string ReadKeyForMethylationAwarePhasing(
-    const nucleus::genomics::v1::Read& read) {
-  return absl::StrCat(read.fragment_name(), "/", read.read_number());
+std::string ReadKeyForMethylationAwarePhasing(const nucleus::ReadStruct& read) {
+  return absl::StrCat(read.fragment_name, "/", read.read_number);
 }
 
 // Extracts reads assigned to a specific haplotype phase.
@@ -394,7 +393,7 @@ std::vector<const DeepVariantCall_ReadSupport*> ExtractReadsByPhase(
 //   a vector of p-values for each methylated reference site.
 std::tuple<std::vector<int>, std::vector<double>>
 PerformMethylationAwarePhasing(
-    absl::Span<const nucleus::genomics::v1::Read> reads_to_phase,
+    absl::Span<const nucleus::ReadStruct> reads_to_phase,
     const std::vector<int>& initial_read_phases,
     std::vector<DeepVariantCall>& methylated_ref_sites, int max_iter) {
   // Build a map of read support for each read.

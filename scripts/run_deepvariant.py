@@ -34,11 +34,11 @@ If you want to access more flags that are available in `make_examples`,
 using the binaries in the Docker image.
 
 For more details, see:
-https://github.com/google/deepvariant/blob/r1.10/docs/deepvariant-quick-start.md
+https://github.com/google/deepvariant/blob/r1.11/docs/deepvariant-quick-start.md
 """
 
+from collections.abc import Mapping
 import enum
-import json
 import os
 import re
 import subprocess
@@ -50,6 +50,11 @@ from absl import app
 from absl import flags
 from absl import logging
 import tensorflow as tf
+
+try:
+  import runner_utils
+except ModuleNotFoundError:
+  from scripts import runner_utils
 
 FLAGS = flags.FLAGS
 
@@ -261,8 +266,8 @@ _PHASE_VCF = flags.DEFINE_boolean(
     'phase_vcf',
     None,
     'Optional. If true, emit phasing information in the VCF output. Available'
-    ' for long-read models (PacBio, ONT) only. Default is True for PacBio and'
-    ' ONT models and False for others.',
+    ' for long-read models (PacBio, ONT, MASSEQ) only. Default is True for'
+    ' PacBio and ONT models and False for others.',
 )
 
 # Optional flags for postprocess_variants.
@@ -298,6 +303,33 @@ _EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES = flags.DEFINE_list(
     ' thresholds for all samples.',
 )
 
+_STEPS = flags.DEFINE_list(
+    'steps',
+    ['make_examples', 'call_variants', 'postprocess_variants'],
+    'Optional. A comma-separated list of steps to execute. If omitted, all'
+    ' steps will run.',
+)
+_NUM_CALL_VARIANTS_SHARDS = flags.DEFINE_integer(
+    'num_call_variants_shards',
+    1,
+    'Optional. Number of shards for call_variants step.',
+)
+
+_MAKE_EXAMPLES_SHARDS_OFFSET = flags.DEFINE_integer(
+    'make_examples_shards_offset',
+    0,
+    'Optional. The offset of the make_examples shards to process. This is'
+    ' used to run make_examples in parallel with different task offsets and'
+    ' calculate the runtime for each shard.',
+)
+
+_MAKE_EXAMPLES_SHARDS_COUNT = flags.DEFINE_integer(
+    'make_examples_shards_count',
+    0,
+    'Optional. The number of make_examples shards to process. If set to 0,'
+    ' all shards will be processed.',
+)
+
 MODEL_TYPE_MAP = {
     ModelType.WGS: '/opt/models/wgs',
     ModelType.WES: '/opt/models/wes',
@@ -310,7 +342,7 @@ MODEL_TYPE_MAP = {
 
 # Current release version of DeepVariant.
 # Should be the same in dv_vcf_constants.py.
-DEEP_VARIANT_VERSION = '1.10.0'
+DEEP_VARIANT_VERSION = '1.11.0'
 
 
 def _is_quoted(value):
@@ -386,36 +418,6 @@ def _update_kwargs_with_warning(kwargs, extra_args):
   return kwargs
 
 
-def _use_small_model(model_ckpt_json: Optional[str] = None) -> bool:
-  """Determines if the small model is enabled based on flags and model type."""
-  if _DISABLE_SMALL_MODEL.value:
-    return False
-  if _CUSTOMIZED_SMALL_MODEL.value:
-    return True
-  if model_ckpt_json and tf.io.gfile.exists(model_ckpt_json):
-    with tf.io.gfile.GFile(model_ckpt_json) as f:
-      info = json.load(f)
-      if info.get('flags_for_calling', {}).get('trained_small_model_path'):
-        return True
-  return False
-
-
-def _set_small_model_config(
-    special_args: dict[str, Any],
-    customized_small_model: str | None,
-    model_ckpt_json: str | None,
-) -> None:
-  """Sets small model config parameters."""
-  if not _use_small_model(model_ckpt_json):
-    special_args['call_small_model_examples'] = False
-    return
-  special_args['call_small_model_examples'] = True
-  if customized_small_model:
-    special_args['trained_small_model_path'] = customized_small_model
-  if _EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES.value:
-    special_args['small_model_emit_all_candidates'] = True
-
-
 def _rename_vcf_file_by_gq(
     vcf_file: str,
     gq_threshold: str | int,
@@ -436,6 +438,7 @@ def make_examples_command(
     extra_args,
     runtime_by_region_path=None,
     output_local_read_phasing=None,
+    calling_flags: Mapping[str, Any] | None = None,
     **kwargs,
 ):
   """Returns a make_examples (command, logfile) for subprocess.
@@ -449,16 +452,24 @@ def make_examples_command(
     extra_args: Comma-separated list of flag_name=flag_value.
     runtime_by_region_path: Output path for runtime by region metrics.
     output_local_read_phasing: Output path for local read phasing TSV files.
+    calling_flags: Optional pre-parsed `flags_for_calling` mapping from
+      `model_ckpt_json`.
     **kwargs: Additional arguments to pass in for make_examples.
 
   Returns:
     (string, string) A command to run, and a log file to output to.
   """
+  shards_start = _MAKE_EXAMPLES_SHARDS_OFFSET.value
+
+  shards_end = _NUM_SHARDS.value - 1
+  if _MAKE_EXAMPLES_SHARDS_COUNT.value != 0:
+    shards_end = shards_start + _MAKE_EXAMPLES_SHARDS_COUNT.value - 1
+
   command = [
       'time',
-      'seq 0 {} |'.format(_NUM_SHARDS.value - 1),
+      'seq {} {} |'.format(shards_start, shards_end),
       'parallel -q --halt 2 --line-buffer',
-      '/opt/deepvariant/bin/make_examples',
+      runner_utils.bin_path('make_examples'),
   ]
   command.extend(['--mode', 'calling'])
   command.extend(['--ref', '"{}"'.format(ref)])
@@ -486,8 +497,16 @@ def make_examples_command(
   # Small model args should be in the model.example_info.json file
   # as well. However, if the user specifies customized small model, we will
   # override the default small model args here.
-  _set_small_model_config(
-      special_args, _CUSTOMIZED_SMALL_MODEL.value, model_ckpt_json
+  if calling_flags is None:
+    calling_flags = runner_utils.get_calling_flags_from_json(
+        model_ckpt_json, tf.io.gfile
+    )
+  runner_utils.set_small_model_config(
+      special_args,
+      _DISABLE_SMALL_MODEL.value,
+      _CUSTOMIZED_SMALL_MODEL.value,
+      calling_flags,
+      emit_all_candidates=bool(_EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES.value),
   )
   kwargs = _update_kwargs_with_warning(kwargs, special_args)
   # Extend the command with all items in kwargs and extra_args.
@@ -506,13 +525,27 @@ def call_variants_command(
     examples: str,
     model_ckpt: str,
     extra_args: str,
+    num_shards: int = 1,
 ) -> tuple[str, Optional[str]]:
   """Returns a call_variants (command, logfile) for subprocess."""
   binary_name = 'call_variants'
-  command = ['time', f'/opt/deepvariant/bin/{binary_name}']
-  command.extend(['--outfile', '"{}"'.format(outfile)])
-  command.extend(['--examples', '"{}"'.format(examples)])
-  command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
+  if num_shards > 1:
+    command = [
+        'time',
+        f'seq 0 {num_shards - 1} |',
+        'parallel -q --halt 2 --line-buffer',
+        runner_utils.bin_path(binary_name),
+    ]
+    command.extend(['--outfile', '"{}"'.format(outfile)])
+    command.extend(['--examples', '"{}"'.format(examples)])
+    command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
+    command.extend(['--num_tasks', f'"{num_shards}"'])
+    command.extend(['--task_id {}'])
+  else:
+    command = ['time', runner_utils.bin_path(binary_name)]
+    command.extend(['--outfile', '"{}"'.format(outfile)])
+    command.extend(['--examples', '"{}"'.format(examples)])
+    command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
   if extra_args and 'use_openvino' in extra_args:
     raise RuntimeError(
         'OpenVINO is not installed by default in DeepVariant '
@@ -535,6 +568,7 @@ def postprocess_variants_command(
     small_model_cvo_records: str,
     extra_args: str,
     model_ckpt_json: Optional[str] = None,
+    calling_flags: Mapping[str, Any] | None = None,
     **kwargs,
 ) -> tuple[str, Optional[str]]:
   """Returns a postprocess_variants (command, logfile) for subprocess."""
@@ -544,14 +578,20 @@ def postprocess_variants_command(
     # WES does not benefit from multiprocessing.
     if ModelType(_MODEL_TYPE.value) == ModelType.WES:
       cpus = 0
-  command = ['time', '/opt/deepvariant/bin/postprocess_variants']
+  command = ['time', runner_utils.bin_path('postprocess_variants')]
   command.extend(['--ref', '"{}"'.format(ref)])
   command.extend(['--infile', '"{}"'.format(infile)])
   command.extend(['--outfile', '"{}"'.format(outfile)])
   command.extend(['--cpus', '"{}"'.format(cpus)])
   if model_ckpt_json and tf.io.gfile.exists(model_ckpt_json):
     command.extend(['--checkpoint_json', '"{}"'.format(model_ckpt_json)])
-  if _use_small_model(model_ckpt_json):
+  if calling_flags is None:
+    calling_flags = runner_utils.get_calling_flags_from_json(
+        model_ckpt_json, tf.io.gfile
+    )
+  if runner_utils.use_small_model(
+      _DISABLE_SMALL_MODEL.value, _CUSTOMIZED_SMALL_MODEL.value, calling_flags
+  ):
     command.extend(
         ['--small_model_cvo_records', '"{}"'.format(small_model_cvo_records)]
     )
@@ -578,7 +618,7 @@ def vcf_stats_report_command(
   Returns:
     [command string for subprocess, optional log directory path]
   """
-  command = ['time', '/opt/deepvariant/bin/vcf_stats_report']
+  command = ['time', runner_utils.bin_path('vcf_stats_report')]
   command.extend(['--input_vcf', '"{}"'.format(vcf_path)])
   outfile_base = trim_suffix(trim_suffix(vcf_path, '.gz'), '.vcf')
   command.extend(['--outfile_base', '"{}"'.format(outfile_base)])
@@ -595,11 +635,11 @@ def runtime_by_region_vis_command(
     runtime_by_region_path: str, title: str = 'DeepVariant'
 ) -> tuple[str, None]:
   """Returns a runtime_by_region_vis (command, logfile=None) for subprocess."""
-  runtime_report = os.path.join(
+  runtime_report = os.path.join(  # pyrefly: ignore[no-matching-overload]
       _LOGGING_DIR.value, 'make_examples_runtime_by_region_report.html'
   )
 
-  command = ['time', '/opt/deepvariant/bin/runtime_by_region_vis']
+  command = ['time', runner_utils.bin_path('runtime_by_region_vis')]
   command.extend(['--input', '"{}"'.format(runtime_by_region_path)])
   command.extend(['--title', '"{}"'.format(title)])
   command.extend(['--output', '"{}"'.format(runtime_report)])
@@ -643,13 +683,13 @@ def check_flags():
 
     if use_saved_model:
       logging.info('Using saved model: %s', str(use_saved_model))
-    elif not tf.io.gfile.exists(
-        _CUSTOMIZED_MODEL.value + '.data-00000-of-00001'
+    elif not tf.io.gfile.glob(
+        _CUSTOMIZED_MODEL.value + '.data-*'
     ) or not tf.io.gfile.exists(_CUSTOMIZED_MODEL.value + '.index'):
       raise RuntimeError(
           'The model files {}* do not exist. Potentially '
           'relevant issue: '
-          'https://github.com/google/deepvariant/blob/r1.10/docs/'
+          'https://github.com/google/deepvariant/blob/r1.11/docs/'
           'FAQ.md#why-cant-it-find-one-of-the-input-files-eg-'
           'could-not-open'.format(_CUSTOMIZED_MODEL.value)
       )
@@ -698,19 +738,24 @@ def check_flags():
     if ModelType(_MODEL_TYPE.value) not in [
         ModelType.PACBIO,
         ModelType.ONT_R104,
+        ModelType.MASSEQ,
     ]:
       raise RuntimeError(
-          'Emiting phasing information is only supported for PacBio and ONT'
-          ' models.'
+          'Emitting phasing information is only supported for PacBio, ONT, and'
+          ' MASSEQ models.'
       )
 
 
-def get_model_ckpt(model_type: str, customized_model: str) -> str:
+def get_model_ckpt(model_type: str, customized_model: str | None) -> str:
   """Return the path to the model checkpoint based on the input args."""
   if customized_model is not None:
     return customized_model
   else:
-    return MODEL_TYPE_MAP[ModelType(model_type)]
+    return runner_utils.rebase_path(
+        MODEL_TYPE_MAP[ModelType(model_type)],
+        runner_utils.DEFAULT_MODELS_PATH,
+        'DV_MODELS_PATH',
+    )
 
 
 def create_all_commands_and_logfiles(intermediate_results_dir):
@@ -759,7 +804,7 @@ def create_all_commands_and_logfiles(intermediate_results_dir):
   else:
     runtime_by_region_path = None
 
-  model_ckpt = get_model_ckpt(_MODEL_TYPE.value, _CUSTOMIZED_MODEL.value)
+  model_ckpt = get_model_ckpt(_MODEL_TYPE.value, _CUSTOMIZED_MODEL.value)  # pyrefly: ignore[bad-argument-type]
 
   model_ckpt_json = _CUSTOMIZED_MODEL_JSON.value
   if not model_ckpt_json:
@@ -770,82 +815,107 @@ def create_all_commands_and_logfiles(intermediate_results_dir):
     potential_json = f'{model_dir}/model.example_info.json'
     if tf.io.gfile.exists(potential_json):
       model_ckpt_json = potential_json
-
-  commands.append(
-      make_examples_command(
-          ref=_REF.value,
-          reads=_READS.value,
-          examples=examples,
-          model_ckpt=model_ckpt,
-          model_ckpt_json=model_ckpt_json,
-          runtime_by_region_path=runtime_by_region_path,
-          extra_args=_MAKE_EXAMPLES_EXTRA_ARGS.value,
-          # kwargs:
-          gvcf=nonvariant_site_tfrecord_path,
-          regions=_REGIONS.value,
-          sample_name=_SAMPLE_NAME.value,
-          haploid_contigs=_HAPLOID_CONTIGS.value,
-          par_regions_bed=_PAR_REGIONS.value,
-          output_local_read_phasing=local_read_phasing_tsv_files,
-      )
+  calling_flags = runner_utils.get_calling_flags_from_json(
+      model_ckpt_json, tf.io.gfile
   )
+
+  if 'make_examples' in _STEPS.value:
+    commands.append(
+        make_examples_command(
+            ref=_REF.value,
+            reads=_READS.value,
+            examples=examples,
+            model_ckpt=model_ckpt,
+            model_ckpt_json=model_ckpt_json,
+            runtime_by_region_path=runtime_by_region_path,
+            extra_args=_MAKE_EXAMPLES_EXTRA_ARGS.value,
+            calling_flags=calling_flags,
+            # kwargs:
+            gvcf=nonvariant_site_tfrecord_path,
+            regions=_REGIONS.value,
+            sample_name=_SAMPLE_NAME.value,
+            haploid_contigs=_HAPLOID_CONTIGS.value,
+            par_regions_bed=_PAR_REGIONS.value,
+            output_local_read_phasing=local_read_phasing_tsv_files,
+        )
+    )
 
   # call_variants
-  call_variants_output = os.path.join(
-      intermediate_results_dir, 'call_variants_output.tfrecord.gz'
-  )
-  commands.append(
-      call_variants_command(
-          outfile=call_variants_output,
-          examples=examples,
-          model_ckpt=model_ckpt,
-          extra_args=_CALL_VARIANTS_EXTRA_ARGS.value,
-      )
-  )
+  num_call_variants_shards = _NUM_CALL_VARIANTS_SHARDS.value
+  is_gpu_available = bool(tf.config.list_physical_devices('GPU'))
+  if is_gpu_available and num_call_variants_shards > 1:
+    logging.warning(
+        'GPU is available. Disabling call_variants sharding (setting to 1'
+        ' shard) to prevent GPU memory contention.'
+    )
+    num_call_variants_shards = 1
+
+  if num_call_variants_shards > 1:
+    call_variants_output = os.path.join(
+        intermediate_results_dir,
+        f'call_variants_output@{num_call_variants_shards}.tfrecord.gz',
+    )
+  else:
+    call_variants_output = os.path.join(
+        intermediate_results_dir, 'call_variants_output.tfrecord.gz'
+    )
+  if 'call_variants' in _STEPS.value:
+    commands.append(
+        call_variants_command(
+            outfile=call_variants_output,
+            examples=examples,
+            model_ckpt=model_ckpt,
+            extra_args=_CALL_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
+            num_shards=num_call_variants_shards,
+        )
+    )
 
   # postprocess_variants
-  if _EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES.value:
-    for gq in _EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES.value:
+  if 'postprocess_variants' in _STEPS.value:
+    if _EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES.value:
+      for gq in _EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES.value:
+        commands.append(
+            postprocess_variants_command(
+                ref=_REF.value,  # pyrefly: ignore[bad-argument-type]
+                infile=call_variants_output,
+                outfile=_rename_vcf_file_by_gq(_OUTPUT_VCF.value, gq),  # pyrefly: ignore[bad-argument-type]
+                small_model_cvo_records=small_model_cvo_records,
+                extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
+                sample_name=_SAMPLE_NAME.value,
+                haploid_contigs=_HAPLOID_CONTIGS.value,
+                par_regions_bed=_PAR_REGIONS.value,
+                regions=_REGIONS.value,
+                resolve_call_variants_outputs_by_model=True,
+                small_model_gq_threshold=gq,
+                phased_reads_input_path=local_read_phasing_tsv_files,
+                model_ckpt_json=model_ckpt_json,
+                calling_flags=calling_flags,
+            )
+        )
+    else:
       commands.append(
           postprocess_variants_command(
-              ref=_REF.value,
+              ref=_REF.value,  # pyrefly: ignore[bad-argument-type]
               infile=call_variants_output,
-              outfile=_rename_vcf_file_by_gq(_OUTPUT_VCF.value, gq),
+              outfile=_OUTPUT_VCF.value,  # pyrefly: ignore[bad-argument-type]
               small_model_cvo_records=small_model_cvo_records,
-              extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,
+              extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
+              nonvariant_site_tfrecord_path=nonvariant_site_tfrecord_path,
+              gvcf_outfile=_OUTPUT_GVCF.value,
               sample_name=_SAMPLE_NAME.value,
               haploid_contigs=_HAPLOID_CONTIGS.value,
               par_regions_bed=_PAR_REGIONS.value,
               regions=_REGIONS.value,
-              resolve_call_variants_outputs_by_model=True,
-              small_model_gq_threshold=gq,
               phased_reads_input_path=local_read_phasing_tsv_files,
               model_ckpt_json=model_ckpt_json,
+              calling_flags=calling_flags,
           )
       )
-  else:
-    commands.append(
-        postprocess_variants_command(
-            ref=_REF.value,
-            infile=call_variants_output,
-            outfile=_OUTPUT_VCF.value,
-            small_model_cvo_records=small_model_cvo_records,
-            extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,
-            nonvariant_site_tfrecord_path=nonvariant_site_tfrecord_path,
-            gvcf_outfile=_OUTPUT_GVCF.value,
-            sample_name=_SAMPLE_NAME.value,
-            haploid_contigs=_HAPLOID_CONTIGS.value,
-            par_regions_bed=_PAR_REGIONS.value,
-            regions=_REGIONS.value,
-            phased_reads_input_path=local_read_phasing_tsv_files,
-            model_ckpt_json=model_ckpt_json,
-        )
-    )
     # vcf_stats_report
     if _VCF_STATS_REPORT.value:
       commands.append(
           vcf_stats_report_command(
-              vcf_path=_OUTPUT_VCF.value, title=_REPORT_TITLE.value
+              vcf_path=_OUTPUT_VCF.value, title=_REPORT_TITLE.value  # pyrefly: ignore[bad-argument-type]
           )
       )
 
@@ -853,7 +923,7 @@ def create_all_commands_and_logfiles(intermediate_results_dir):
   if _LOGGING_DIR.value and _RUNTIME_REPORT.value:
     commands.append(
         runtime_by_region_vis_command(
-            runtime_by_region_path, title=_REPORT_TITLE.value
+            runtime_by_region_path, title=_REPORT_TITLE.value  # pyrefly: ignore[bad-argument-type]
         )
     )
 
@@ -906,7 +976,7 @@ def main(_):
           universal_newlines=True,
           env=env,
       ) as proc:
-        for line in proc.stdout:
+        for line in proc.stdout:  # pyrefly: ignore[not-iterable]
           print(line, end='')
           if fp is not None:
             print(line, end='', file=fp)

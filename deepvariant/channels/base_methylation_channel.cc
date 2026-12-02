@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "third_party/nucleus/io/sam_reader.h"
 
@@ -54,7 +55,7 @@ BaseMethylationChannel::BaseMethylationChannel(
 void BaseMethylationChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!base_methylation_color_vector_.has_value()) {
     std::vector<std::uint8_t> base_modification = GetBaseModification(read);
@@ -74,8 +75,8 @@ void BaseMethylationChannel::FillRefBase(std::vector<unsigned char>& ref_data,
 
 std::vector<std::uint8_t> BaseMethylationChannel::GetBaseModification(
     const Read& read) {
-  auto it = read.base_modifications().find(nucleus::k5mC);
-  if (it == read.base_modifications().end()) {
+  auto it = read.base_modifications.find(nucleus::k5mC);
+  if (it == read.base_modifications.end()) {
     return {};
   }
 

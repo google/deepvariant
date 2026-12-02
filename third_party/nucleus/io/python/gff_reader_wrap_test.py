@@ -26,20 +26,13 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for gff_reader CLIF python wrappers."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+"""Tests for gff_reader python wrappers."""
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from third_party.nucleus.io import clif_postproc
 from third_party.nucleus.io.python import gff_reader
 from third_party.nucleus.protos import gff_pb2
 from third_party.nucleus.testing import test_utils
-
 
 class GffReaderTest(parameterized.TestCase):
 
@@ -69,7 +62,7 @@ class GffReaderTest(parameterized.TestCase):
     file_path = test_utils.genomics_core_testdata(test_features_gff_filename)
     with gff_reader.GffReader.from_file(file_path, self.options) as reader:
       iterable = reader.iterate()
-      self.assertIsInstance(iterable, clif_postproc.WrappedGffIterable)
+      self.assertIsInstance(iterable, gff_reader.GffIterable)
       actual = list(iterable)
       self.assertLen(actual, 2)
       self.assertEqual(actual[0], self.first)
@@ -88,7 +81,6 @@ class GffReaderTest(parameterized.TestCase):
     # At this point the reader is closed.
     with self.assertRaisesRegex(ValueError, 'Cannot Iterate a closed'):
       reader.iterate()
-
 
 if __name__ == '__main__':
   absltest.main()

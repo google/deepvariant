@@ -30,7 +30,7 @@
 
 from typing import Optional, Sequence, Union
 
-from third_party.nucleus.protos import range_pb2
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.util import ranges
 
@@ -48,7 +48,7 @@ def build_calling_regions(
     contigs: Sequence[reference_pb2.ContigInfo],
     regions_to_include: Sequence[str],
     regions_to_exclude: Sequence[str],
-    ref_n_regions: Optional[Sequence[range_pb2.Range]],
+    ref_n_regions: Optional[Sequence[range_struct.RangeStruct]],
 ) -> ranges.RangeSet:
   """Builds a RangeSet containing the regions we should call variants in.
 
@@ -96,7 +96,7 @@ def build_calling_regions(
 
 def partition_calling_regions(
     calling_regions: ranges.RangeSet, num_partitions: int
-) -> Sequence[Sequence[range_pb2.Range]]:
+) -> Sequence[Sequence[range_struct.RangeStruct]]:
   """Splits the calling regions into N contiguous partitions.
 
   This is a simpler version of https://en.wikipedia.org/wiki/Partition_problem,
@@ -113,7 +113,7 @@ def partition_calling_regions(
     num_partitions: number of partitions to produce.
 
   Returns:
-    partition_groups: list of groups of nucleus.genomics.v1.Range.
+    partition_groups: list of groups of nucleus.RangeStruct.
   """
   # Split into target partition size.
   total_bps = sum(r.end - r.start for r in calling_regions)
@@ -151,7 +151,7 @@ def build_and_partition_calling_regions(
     contigs: Sequence[reference_pb2.ContigInfo],
     num_partitions: int,
     calling_regions: str,
-) -> Sequence[Sequence[range_pb2.Range]]:
+) -> Sequence[Sequence[range_struct.RangeStruct]]:
   """Builds and partitions the calling regions."""
   regions = build_calling_regions(
       contigs=contigs,

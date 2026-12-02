@@ -44,8 +44,8 @@ namespace deepvariant {
 using std::string;
 
 // This wrapper library exists solely to provide "string" interface methods,
-// since CLIF cannot wrap char*.  Note that we include this wrapper class here
-// rather than in SSW, so as to keep things clean for OSS.
+// since Python bindings cannot wrap char*.  Note that we include this wrapper
+// class here rather than in SSW, so as to keep things clean for OSS.
 
 class Alignment : public StripedSmithWaterman::Alignment {};
 

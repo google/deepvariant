@@ -41,13 +41,14 @@
 #include "deepvariant/direct_phasing.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
-#include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
 #include "pybind11_protobuf/native_proto_caster.h"
 
 namespace py = pybind11;
 
 PYBIND11_MODULE(direct_phasing, m) {
   pybind11_protobuf::ImportNativeProtoCasters();
+  py::module_::import(
+      "deepvariant.python.deep_variant_call_struct");
   using namespace ::learning::genomics::deepvariant;  // NOLINT
 
   py::class_<PhasedVariant>(m, "PhasedVariant")
@@ -60,6 +61,9 @@ PYBIND11_MODULE(direct_phasing, m) {
       .def(py::init<const DirectPhasingOptions&>(), py::arg("options"))
       .def("graphviz", &DirectPhasing::GraphViz)
       .def("get_phased_variants", &DirectPhasing::GetPhasedVariants)
+      .def("phase_from_candidates", &DirectPhasing::PhaseFromCandidatesPython,
+          py::arg("candidates"), py::arg("candidates_of_interest"),
+          py::arg("reads"), py::arg("reads_of_interest"))
       .def("phase", &DirectPhasing::PhaseReadsPython, py::arg("candidates"),
-           py::arg("reads"));
+          py::arg("reads"));
 }

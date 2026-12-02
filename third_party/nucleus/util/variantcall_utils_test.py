@@ -28,22 +28,16 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 """Tests for variantcall_utils."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import functools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-import mock
 
 from third_party.nucleus.protos import struct_pb2
 from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.util import struct_utils
 from third_party.nucleus.util import variantcall_utils
-
 
 class VariantcallUtilsTests(parameterized.TestCase):
 
@@ -160,6 +154,18 @@ class VariantcallUtilsTests(parameterized.TestCase):
           setter=variantcall_utils.set_mt,
           getter=variantcall_utils.get_mt,
           values=['0/0', '0/1'],
+      ),
+      dict(
+          field_name='AD_HP1',
+          setter=variantcall_utils.set_ad_hp1,
+          getter=variantcall_utils.get_ad_hp1,
+          values=[[1, 5], [30, 29]],
+      ),
+      dict(
+          field_name='AD_HP2',
+          setter=variantcall_utils.set_ad_hp2,
+          getter=variantcall_utils.get_ad_hp2,
+          values=[[2, 6], [31, 32]],
       ),
       dict(
           field_name='NAF',
@@ -389,7 +395,6 @@ class VariantcallUtilsTests(parameterized.TestCase):
   def test_get_mf(self, variant_call, expected):
     got = variantcall_utils.get_mf(variant_call=variant_call)
     self.assertEqual(expected, got)
-
 
 if __name__ == '__main__':
   absltest.main()

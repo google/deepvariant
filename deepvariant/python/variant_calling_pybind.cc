@@ -49,6 +49,8 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(variant_calling, m) {
   pybind11_protobuf::ImportNativeProtoCasters();
+  py::module_::import(
+      "deepvariant.python.deep_variant_call_struct");
   using namespace ::learning::genomics::deepvariant;  // NOLINT
 
   py::classh<vcf_candidate_importer::VariantCaller>(m, "VariantCaller")

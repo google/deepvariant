@@ -39,8 +39,8 @@
 #include "deepvariant/postprocess_variants.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
-#include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
+#include "pybind11_abseil/absl_casters.h"
 #include "pybind11_protobuf/native_proto_caster.h"
 
 namespace py = pybind11;
@@ -51,8 +51,27 @@ PYBIND11_MODULE(postprocess_variants, m) {
 
   m.def("process_single_sites_tfrecords", &ProcessSingleSiteCallTfRecords,
         py::arg("contigs"), py::arg("tfrecord_paths"),
-        py::arg("output_tfrecord_path"), py::arg("partitions"));
+        py::arg("output_tfrecord_path"), py::arg("partitions"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("route_single_site_tfrecords", &RouteSingleSiteCallTfRecords,
+        py::arg("tfrecord_paths"), py::arg("partitions"),
+        py::arg("output_tfrecord_paths"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("route_variant_tfrecords", &RouteVariantTfRecords,
+        py::arg("tfrecord_paths"), py::arg("partitions"),
+        py::arg("output_tfrecord_paths"),
+        py::call_guard<py::gil_scoped_release>());
+
+  m.def("sort_variant_tfrecords", &SortVariantTfRecords, py::arg("contigs"),
+        py::arg("tfrecord_paths"), py::arg("output_tfrecord_path"),
+        py::arg("scratch_dir") = "",
+        py::arg("max_variants_in_memory") = kDefaultMaxSortVariantsInMemory,
+        py::arg("max_merge_fan_in") = kDefaultSortMergeFanIn,
+        py::call_guard<py::gil_scoped_release>());
 
   m.def("stitch_phase_sets", &StitchPhaseSets, py::arg("tfrecord_paths"),
-        py::arg("switches_output_path"), py::arg("output_tfrecord_paths"));
+        py::arg("switches_output_path"), py::arg("output_tfrecord_paths"),
+        py::call_guard<py::gil_scoped_release>());
 }

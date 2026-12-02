@@ -3454,6 +3454,7 @@ options {
     channels: "read_supports_variant"
     channels: "base_differs_from_ref"
     channels: "insert_size"
+    base_differs_from_ref_max_insertion_length: 10
   }
   read_requirements {
     min_mapping_quality: 5
@@ -3622,12 +3623,9 @@ options {
     name: "parent2"
   }
   sample_role_to_train: "child"
-  min_length_for_sv: 25
   phase_reads_region_padding_pct: 20
   phase_max_candidates: 5000
   deterministic_serialization: true
-  trim_reads_for_pileup: true
-  shm_buffer_size: 10485760
   exclude_variants_af_threshold: 0.05
   small_model_inference_batch_size: 128
   small_model_vaf_context_window_size: 51
@@ -3649,7 +3647,7 @@ labeling_metrics {
   n_truth_variant_alleles: 48
   n_candidate_variant_sites: 50
   n_candidate_variant_alleles: 50
-  n_non_confident_candidate_variant_sites: 29
+  n_non_confident_candidate_variant_sites: 31
   n_true_positive_sites: 48
   n_true_positive_alleles: 84
   n_false_positive_sites: 2
@@ -3660,16 +3658,16 @@ labeling_metrics {
 }
 resource_metrics {
   host_name: "host"
-  physical_core_count: 12
-  cpu_frequency_mhz: 3870.1993333333344
-  total_memory_mb: 128665
-  wall_time_seconds: 2.9072890281677246
-  cpu_user_time_seconds: 6.36805
-  cpu_system_time_seconds: 3.296549
-  memory_peak_rss_mb: 899
-  write_bytes: 548864
+  physical_core_count: 32
+  cpu_frequency_mhz: 2449.9940000000033
+  total_memory_mb: 120730
+  wall_time_seconds: 4.005149841308594
+  cpu_user_time_seconds: 7.924512
+  cpu_system_time_seconds: 5.312421
+  memory_peak_rss_mb: 920
+  write_bytes: 544768
 }
-stats {
+cnn_stats {
   num_examples: 50
   num_indels: 5
   num_snps: 45
@@ -3677,4 +3675,10 @@ stats {
   num_class_1: 12
   num_class_2: 36
   num_nondenovo: 50
+}
+small_model_stats {
+}
+candidate_metrics {
+  n_regions: 11
+  n_candidates: 81
 }

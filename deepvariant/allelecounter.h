@@ -51,11 +51,11 @@ friend class test_case_name##_##test_name##_Test
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/io/reference.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/position.pb.h"
-#include "third_party/nucleus/protos/range.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/util/proto_ptr.h"
 
 namespace learning {
@@ -95,13 +95,12 @@ int TotalAlleleCounts(absl::Span<const AlleleCount> allele_counts,
 int AlleleIndex(absl::Span<const AlleleCount> allele_counts, int64_t pos);
 
 // Check if the read is methylated at the given offset.
-bool IsMethylated(const nucleus::genomics::v1::Read& read, int offset,
+bool IsMethylated(const nucleus::ReadStruct& read, int offset,
                   bool enable_methylation_calling,
                   double methylation_calling_threshold);
 
 // Extract the methylation level of a site at the given offset of the read.
-int32_t GetMethylationLevel(const nucleus::genomics::v1::Read& read,
-                                int offset);
+int32_t GetMethylationLevel(const nucleus::ReadStruct& read, int offset);
 
 // Represents an Allele observed in a read at a specific position in our
 // interval. Supports the concept that the site should be skipped but still
@@ -276,7 +275,7 @@ class AlleleCounter {
   // The GenomeReference must be available throughout the lifetime of this
   // AlleleCounter object.
   AlleleCounter(const nucleus::GenomeReference* ref,
-                const nucleus::genomics::v1::Range& range,
+                const nucleus::RangeStruct& range,
                 const std::vector<int>& candidate_positions,
                 const AlleleCounterOptions& options);
 
@@ -284,8 +283,8 @@ class AlleleCounter {
   // allele counter. This is needed for read normalization for those reads that
   // only partially overlap allele counter region.
   AlleleCounter(const nucleus::GenomeReference* ref,
-                const nucleus::genomics::v1::Range& range,
-                const nucleus::genomics::v1::Range& full_range,
+                const nucleus::RangeStruct& range,
+                const nucleus::RangeStruct& full_range,
                 const std::vector<int>& candidate_positions,
                 const AlleleCounterOptions& options);
 
@@ -297,58 +296,50 @@ class AlleleCounter {
   // by NormalizeAndAdd. In that case allele counts are created using a
   // normalized cigar and update read alignment position passed as an optional
   // parameter.
-  void Add(const nucleus::genomics::v1::Read& read, absl::string_view sample,
-           const std::vector<nucleus::genomics::v1::CigarUnit>* cigar_to_use =
-               nullptr,
+  void Add(const nucleus::ReadStruct& read, absl::string_view sample,
+           const std::vector<nucleus::CigarOp>* cigar_to_use = nullptr,
            int read_shift = 0);
 
   // Wrapper around Add() that normalize the input read first and then calls
   // Add().
   void NormalizeAndAdd(
-      const nucleus::genomics::v1::Read& read, absl::string_view sample,
-      std::unique_ptr<std::vector<nucleus::genomics::v1::CigarUnit>>&
-          norm_cigar,
+      const nucleus::ReadStruct& read, absl::string_view sample,
+      std::unique_ptr<std::vector<nucleus::CigarOp>>& norm_cigar,
       int& read_shift);
 
   // Python wrapper around NormalizeAndAdd. It allows to avoid serialization of
   // protos when calling from Python.
-  std::unique_ptr<std::vector<nucleus::genomics::v1::CigarUnit>>
-  NormalizeAndAddPython(
-      const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>& wrapped,
-      absl::string_view sample, int* read_shift) {
-    auto norm_cigar =
-        std::make_unique<std::vector<nucleus::genomics::v1::CigarUnit>>(
-            std::vector<nucleus::genomics::v1::CigarUnit>());
-    NormalizeAndAdd(*(wrapped.p_), sample, norm_cigar, *read_shift);
+  std::unique_ptr<std::vector<nucleus::CigarOp>> NormalizeAndAddPython(
+      const nucleus::ReadStruct& wrapped, absl::string_view sample,
+      int* read_shift) {
+    auto norm_cigar = std::make_unique<std::vector<nucleus::CigarOp>>(
+        std::vector<nucleus::CigarOp>());
+    NormalizeAndAdd(wrapped, sample, norm_cigar, *read_shift);
     return norm_cigar;
   }
 
   // Simple wrapper around Add() that allows us to efficiently pass large
   // protobufs in from Python. Simply unwraps the ConstProtoPtr objects and
   // calls Add(read).
-  void AddPython(
-      const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>& wrapped,
-      absl::string_view sample) {
-    Add(*(wrapped.p_), sample, nullptr);
+  void AddPython(const nucleus::ReadStruct& wrapped, absl::string_view sample) {
+    Add(wrapped, sample, nullptr);
   }
 
   // Gets the options in use by this AlleleCounter
   const AlleleCounterOptions& Options() const { return options_; }
 
   // Gets the interval we are counting alleles over.
-  const nucleus::genomics::v1::Range& Interval() const { return interval_; }
+  const nucleus::RangeStruct& Interval() const { return interval_; }
 
   // Gets the interval overlapping all the reads.
-  const nucleus::genomics::v1::Range& ReadsInterval() const {
-    return reads_interval_;
-  }
+  const nucleus::RangeStruct& ReadsInterval() const { return reads_interval_; }
 
   // Returns the number of basepairs in our interval.
-  int64_t IntervalLength() const { return interval_.end() - interval_.start(); }
+  int64_t IntervalLength() const { return interval_.end - interval_.start; }
 
   // Return the number of basepairs of the interval overlapping all the reads.
   int64_t ReadsIntervalLength() const {
-    return reads_interval_.end() - reads_interval_.start();
+    return reads_interval_.end - reads_interval_.start;
   }
 
   // Gets the completed AlleleCounts over this counter's interval.
@@ -366,14 +357,10 @@ class AlleleCounter {
   // This function returns a mutable vector of AlleleCount objects, one for each
   // basepair in our interval, filled in according to the reads that have been
   // added via calls to Add() routines.
-  std::vector<AlleleCount>& MutableCounts() {
-    return counts_;
-  }
+  std::vector<AlleleCount>& MutableCounts() { return counts_; }
 
   // This method is used by unit tests only.
-  void SetCounts(const std::vector<AlleleCount>& counts) {
-    counts_ = counts;
-  }
+  void SetCounts(const std::vector<AlleleCount>& counts) { counts_ = counts; }
 
   // Similar to Counts() function but returns a lighter-weight summary proto.
   //
@@ -388,14 +375,14 @@ class AlleleCounter {
 
   // Constructs a unique string key for this read. The key is the concatenation
   // of fragment_name, "/", and read_number.
-  string ReadKey(const nucleus::genomics::v1::Read& read);
+  string ReadKey(const nucleus::ReadStruct& read);
 
  private:
   // This constructor is used for unit testing only.
   AlleleCounter();
 
-  // Initialize allele counter.
-  void Init();
+  // Initializes allele counts and candidate-position lookup for the interval.
+  void Init(absl::Span<const int> candidate_positions);
 
   // Helper function to get the reference bases between offsets rel_start
   // (inclusive) and rel_end (exclusive). The offsets are both relative to our
@@ -422,7 +409,7 @@ class AlleleCounter {
   // Gets the base before read_offset in read, or if that would be before the
   // start of the read (i.e., read_offset == 0) then return the previous base on
   // the reference genome (at interval_offset - 1).
-  string GetPrevBase(const nucleus::genomics::v1::Read& read, int read_offset,
+  string GetPrevBase(const nucleus::ReadStruct& read, int read_offset,
                      int interval_offset);
 
   // Creates a ReadAllele for an indel (type based on cigar) from read starting
@@ -432,14 +419,13 @@ class AlleleCounter {
   // the correct allele to add. May return a ReadAllele marked as skip() if the
   // implied allele isn't valid for some reason (e.g., bases are too low
   // quality).
-  ReadAllele MakeIndelReadAllele(
-      const nucleus::genomics::v1::Read& read, int interval_offset,
-      int ref_offset, int read_offset,
-      const nucleus::genomics::v1::CigarUnit& cigar);
+  ReadAllele MakeIndelReadAllele(const nucleus::ReadStruct& read,
+                                 int interval_offset, int ref_offset,
+                                 int read_offset,
+                                 const nucleus::CigarOp& cigar);
 
   // Adds the ReadAlleles in to_add to our AlleleCounts.
-  void AddReadAlleles(const nucleus::genomics::v1::Read& read,
-                      absl::string_view sample,
+  void AddReadAlleles(const nucleus::ReadStruct& read, absl::string_view sample,
                       absl::Span<const ReadAllele> to_add);
 
   // Normalize cigar by shifting INDELs in the middle of a repeat all the way
@@ -448,22 +434,20 @@ class AlleleCounter {
   // If INDEL is shifted all the way to the beginning of the read then this
   // INDEL is removed and read alignment position has to be shifted.
   bool NormalizeCigar(absl::string_view read_seq, int interval_offset,
-                      std::vector<nucleus::genomics::v1::CigarUnit>& cigar,
+                      std::vector<nucleus::CigarOp>& cigar,
                       int& read_shift) const;
 
   // Helper function used in NormalizeCigar function. Returns true if deletion
   // operation can be shifted left preserving the alignment.
-  bool CanDelBeShifted(
-      absl::string_view read_seq,
-      std::vector<nucleus::genomics::v1::CigarUnit>::const_iterator cigar_elt,
-      int read_offset, int interval_offset, int op_len) const;
+  bool CanDelBeShifted(absl::string_view read_seq,
+                       std::vector<nucleus::CigarOp>::const_iterator cigar_elt,
+                       int read_offset, int interval_offset, int op_len) const;
 
   // Helper function used in NormalizeCigar function. Returns true if insertion
   // operation can be shifted left preserving the alignment.
-  bool CanInsBeShifted(
-      absl::string_view read_seq,
-      std::vector<nucleus::genomics::v1::CigarUnit>::const_iterator cigar_elt,
-      int read_offset, int interval_offset, int op_len) const;
+  bool CanInsBeShifted(absl::string_view read_seq,
+                       std::vector<nucleus::CigarOp>::const_iterator cigar_elt,
+                       int read_offset, int interval_offset, int op_len) const;
 
   // Our GenomeReference, which we use to get information about the reference
   // bases in our interval.
@@ -472,19 +456,19 @@ class AlleleCounter {
   // The interval chr from start (0-based, inclusive) to end (0-based,
   // exclusive) describing where we are counting on the genome. We will produce
   // one AlleleCount for each base in interval, from start to end (exclusive).
-  const nucleus::genomics::v1::Range interval_;
+  const nucleus::RangeStruct interval_;
 
   // The interval chr from start (0-based, inclusive) to end (0-based,
   // exclusive) of the available ref bases. By default this interval is equal to
   // to the interval_. If read normalization is needed then reads_interval_ may
   // be an etentsion of interval_. reads_interval_ spans from the first position
   // of the very first read to the last position of the last read.
-  const nucleus::genomics::v1::Range reads_interval_;
+  const nucleus::RangeStruct reads_interval_;
 
-  // Vector of potential candidate positions. Ref alleles are stored only for
-  // positions found in this vector. This functionality is optional and
-  // governed by track_ref_reads flag.
-  std::vector<int> candidate_positions_;
+  // O(1) lookup table indexed by interval-relative position indicating whether
+  // a position is a potential candidate site (stores reference alleles when
+  // `track_ref_reads` is enabled).
+  std::vector<uint8_t> is_candidate_position_;
 
   // The options that are controlling how we count reads.
   const AlleleCounterOptions options_;
@@ -501,6 +485,7 @@ class AlleleCounter {
   // Following tests call protected method NormalizeCigar.
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarDel);
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarIns);
+  FRIEND_TEST(AlleleCounterTest, NormalizeCigarInsFollowingSnp);
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarInsDel);
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarInsertAtTheEnd);
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarTwoDelsMerged);
@@ -508,6 +493,7 @@ class AlleleCounter {
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarInsShiftedToEdge);
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarInsShiftedAllTheWayToSoftClip);
   FRIEND_TEST(AlleleCounterTest, NormalizeCigarDelInsMergedNoShift);
+  FRIEND_TEST(AlleleCounterTest, NormalizeCigarShiftedDelMergesIntoResumeOp);
   FRIEND_TEST(ComplexVariantTest, ComplexVariantTestCases);
 };
 

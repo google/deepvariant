@@ -53,27 +53,69 @@
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/io/reference.h"
 #include "third_party/nucleus/io/sam_reader.h"
-#include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/position.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/testing/protocol-buffer-matchers.h"
 #include "third_party/nucleus/testing/test_utils.h"
 #include "third_party/nucleus/util/utils.h"
 
+using nucleus::CigarOpType;
+
 namespace learning {
 namespace genomics {
 namespace deepvariant {
 
+MATCHER(EqualsCigar, "") {
+  return std::get<0>(arg).operation == std::get<1>(arg).operation &&
+         std::get<0>(arg).operation_length == std::get<1>(arg).operation_length;
+}
+
+std::vector<nucleus::CigarOp> deepvariant_MakeCigar(
+    const std::vector<std::string>& cigar_elements) {
+  std::vector<nucleus::CigarOp> ops;
+  for (const std::string& p : cigar_elements) {
+    char op_char = p.back();
+    std::string length_str = p.substr(0, p.size() - 1);
+    int length = std::stoi(length_str);
+    CigarOpType op_type = CigarOpType::ALIGNMENT_MATCH;
+    switch (op_char) {
+      case 'M':
+        op_type = CigarOpType::ALIGNMENT_MATCH;
+        break;
+      case 'I':
+        op_type = CigarOpType::INSERT;
+        break;
+      case 'D':
+        op_type = CigarOpType::DELETE;
+        break;
+      case 'S':
+        op_type = CigarOpType::CLIP_SOFT;
+        break;
+      case '=':
+        op_type = CigarOpType::SEQUENCE_MATCH;
+        break;
+      case 'X':
+        op_type = CigarOpType::SEQUENCE_MISMATCH;
+        break;
+    }
+    nucleus::CigarOp op;
+    op.operation = op_type;
+    op.operation_length = length;
+    ops.push_back(op);
+  }
+  return ops;
+}
+
+using nucleus::CigarOp;
 using nucleus::EqualsProto;
 using nucleus::GenomeReference;
 using nucleus::MakePosition;
-using nucleus::MakeRange;
-using nucleus::genomics::v1::CigarUnit;
 using nucleus::genomics::v1::ContigInfo;
-using nucleus::genomics::v1::Range;
-using nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 using nucleus::genomics::v1::ReferenceSequence;
 using ::testing::Contains;
 using ::testing::Eq;
@@ -113,9 +155,7 @@ class AlleleCounterTest : public ::testing::Test {
   std::unique_ptr<AlleleCounter> MakeCounter(absl::string_view chr,
                                              const int64_t start,
                                              const int64_t end) {
-    Range range = MakeRange(chr, start, end);
-    // TODO: Use MakeUnique here. There is already a copy in
-    // tensorflow/compiler/xla/ptr_util.h.
+    nucleus::RangeStruct range{std::string(chr), start, end};
     return std::make_unique<AlleleCounter>(ref_.get(), range,
                                            std::vector<int>(), options_);
   }
@@ -125,8 +165,7 @@ class AlleleCounterTest : public ::testing::Test {
   std::unique_ptr<AlleleCounter> MakeCounter(
       const nucleus::GenomeReference* ref, absl::string_view chr,
       const int64_t start, const int64_t end) {
-    Range range = MakeRange(chr, start, end);
-    // tensorflow/compiler/xla/ptr_util.h.
+    nucleus::RangeStruct range{std::string(chr), start, end};
     return std::make_unique<AlleleCounter>(ref, range, std::vector<int>(),
                                            options_);
   }
@@ -135,10 +174,8 @@ class AlleleCounterTest : public ::testing::Test {
     const std::vector<int>& candidate_positions,
     const AlleleCounterOptions& options) {
     return std::make_unique<AlleleCounter>(
-        ref_.get(),
-        MakeRange(chr_, start_, end_),
-        candidate_positions,
-        options);
+        ref_.get(), nucleus::RangeStruct{std::string(chr_), start_, end_},
+        candidate_positions, options);
   }
 
   // Add reads to allele_count and check that the resulting AlleleCounts are
@@ -224,9 +261,10 @@ class AlleleCounterTest : public ::testing::Test {
   // Creates a test Read with a unique read name.
   Read MakeRead(const string& chr, const int start, const string& bases,
                 const std::vector<std::string>& cigar_elements) {
-    Read read = nucleus::MakeRead(chr, start, bases, cigar_elements);
+    Read read = learning::genomics::deepvariant::MakeRead(
+        chr, start, bases, cigar_elements, "test_read");
     // Each read gets a unique name.
-    read.set_fragment_name(absl::StrCat("read_", ++read_name_counter_));
+    read.fragment_name = absl::StrCat("read_", ++read_name_counter_);
     return read;
   }
 
@@ -262,9 +300,9 @@ TEST_F(AlleleCounterTest, TestCreate) {
 
   // Test simple properties of the counter itself. EXPECT_THAT chr_
   // (const char[]) vs. reference_name (string) doesn't compile.
-  EXPECT_EQ(chr_, allele_counter->Interval().reference_name());
-  EXPECT_THAT(start_, allele_counter->Interval().start());
-  EXPECT_THAT(end_, allele_counter->Interval().end());
+  EXPECT_EQ(chr_, allele_counter->Interval().reference_name);
+  EXPECT_THAT(start_, allele_counter->Interval().start);
+  EXPECT_THAT(end_, allele_counter->Interval().end);
   EXPECT_THAT(end_ - start_, allele_counter->IntervalLength());
   EXPECT_THAT(0, allele_counter->NCountedReads());
 
@@ -277,7 +315,7 @@ TEST_F(AlleleCounterTest, TestCreate) {
     // compile.
     EXPECT_EQ(chr_, count.position().reference_name());
     EXPECT_THAT(false, count.position().reverse_strand());
-    EXPECT_THAT(allele_counter->Interval().start() + i,
+    EXPECT_THAT(allele_counter->Interval().start + i,
                 count.position().position());
     EXPECT_THAT(string{seq_}.substr(i, 1), count.ref_base());
     EXPECT_THAT(true, Eq(count.read_alleles().empty()));
@@ -350,6 +388,35 @@ TEST_F(AlleleCounterTest, TestReadSpanningBeyondInterval) {
                    });
 }
 
+// Reads spanning beyond the interval keep the indels anchored on the first
+// and the last interval base, and drop the bases and indels outside the
+// interval. chr1 reads CCTCCGTGA from position 8; the interval is [10, 15).
+TEST_F(AlleleCounterTest, TestIndelsAnchoredOnIntervalEdges) {
+  // Insertion anchored on the first interval base (10) and deletion of base 15
+  // anchored on the last interval base (14).
+  AddAndCheckReads(
+      MakeRead(chr_, start_ - 2, "CCTAACCGTAA", {"3M", "2I", "4M", "1D", "2M"}),
+      {
+          {MakeAllele("TAA", AlleleType::INSERTION, 1)},
+          {MakeAllele("C", AlleleType::REFERENCE, 1)},
+          {MakeAllele("C", AlleleType::REFERENCE, 1)},
+          {MakeAllele("G", AlleleType::REFERENCE, 1)},
+          {MakeAllele("TG", AlleleType::DELETION, 1)},
+      });
+
+  // Insertion anchored on base 9 and deletion anchored on base 15 are both
+  // just outside the interval and are dropped with the flanking bases.
+  AddAndCheckReads(
+      MakeRead(chr_, start_ - 2, "CCGTCCGTGA", {"2M", "1I", "6M", "1D", "1M"}),
+      {
+          {MakeAllele("T", AlleleType::REFERENCE, 1)},
+          {MakeAllele("C", AlleleType::REFERENCE, 1)},
+          {MakeAllele("C", AlleleType::REFERENCE, 1)},
+          {MakeAllele("G", AlleleType::REFERENCE, 1)},
+          {MakeAllele("T", AlleleType::REFERENCE, 1)},
+      });
+}
+
 TEST_F(AlleleCounterTest, TestAddRead) {
   auto allele_counter = MakeCounter();
   const string seq = seq_;
@@ -377,19 +444,19 @@ TEST_F(AlleleCounterTest, TestAddRead) {
 TEST_F(AlleleCounterTest, IsMethylatedReturnsTrueAboveThreshold) {
   Read read;
   std::vector<uint8_t> mod_values = {0, 255};  // Index 1 is fully methylated
-  (*read.mutable_base_modifications())[nucleus::k5mC].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications[nucleus::k5mC].assign(mod_values.begin(),
+                                                mod_values.end());
 
   // Should return true since methylation prob = 255/255 = 1.0 > 0.5
   EXPECT_TRUE(IsMethylated(read, 1, /*enable_methylation_calling=*/true,
-                            /*methylation_calling_threshold=*/0.5));
+                           /*methylation_calling_threshold=*/0.5));
 }
 
 TEST_F(AlleleCounterTest, IsMethylatedReturnsFalseBelowThreshold) {
   Read read;
   std::vector<uint8_t> mod_values = {0, 100};  // prob = 100/255 ≈ 0.392
-  (*read.mutable_base_modifications())[nucleus::k5mC].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications[nucleus::k5mC].assign(mod_values.begin(),
+                                                mod_values.end());
 
   // Should return false since 100/255 < 0.5
   EXPECT_FALSE(IsMethylated(read, 1, /*enable_methylation_calling=*/true,
@@ -399,8 +466,8 @@ TEST_F(AlleleCounterTest, IsMethylatedReturnsFalseBelowThreshold) {
 TEST_F(AlleleCounterTest, IsMethylatedReturnsFalseWhenDisabled) {
   Read read;
   std::vector<uint8_t> mod_values = {0, 255};
-  (*read.mutable_base_modifications())[nucleus::k5mC].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications[nucleus::k5mC].assign(mod_values.begin(),
+                                                mod_values.end());
 
   // Feature disabled
   EXPECT_FALSE(IsMethylated(read, 1, /*enable_methylation_calling=*/false,
@@ -411,8 +478,8 @@ TEST_F(AlleleCounterTest, IsMethylatedReturnsFalseIf5mCMissing) {
   Read read;
   // Has base modifications but not 5mC
   std::vector<uint8_t> mod_values = {255};
-  (*read.mutable_base_modifications())["non_5mC_mod"].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications["non_5mC_mod"].assign(mod_values.begin(),
+                                                mod_values.end());
 
   EXPECT_FALSE(IsMethylated(read, 0, /*enable_methylation_calling=*/true,
                             /*methylation_calling_threshold=*/0.5));
@@ -421,8 +488,8 @@ TEST_F(AlleleCounterTest, IsMethylatedReturnsFalseIf5mCMissing) {
 TEST_F(AlleleCounterTest, IsMethylatedReturnsFalseIfOffsetInvalid) {
   Read read;
   std::vector<uint8_t> mod_values = {255};  // Only index 0 valid
-  (*read.mutable_base_modifications())[nucleus::k5mC].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications[nucleus::k5mC].assign(mod_values.begin(),
+                                                mod_values.end());
 
   EXPECT_FALSE(IsMethylated(read, -1, /*enable_methylation_calling=*/true,
                             /*methylation_calling_threshold=*/0.5));
@@ -435,8 +502,8 @@ TEST_F(AlleleCounterTest, GetMethylationLevelReturnsCorrectValues) {
   std::vector<uint8_t> mod_values = {static_cast<uint8_t>(42),
                                      static_cast<uint8_t>(128),
                                      static_cast<uint8_t>(255)};
-  (*read.mutable_base_modifications())[nucleus::k5mC].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications[nucleus::k5mC].assign(mod_values.begin(),
+                                                mod_values.end());
   EXPECT_EQ(GetMethylationLevel(read, 0), 42);
   EXPECT_EQ(GetMethylationLevel(read, 1), 128);
   EXPECT_EQ(GetMethylationLevel(read, 2), 255);
@@ -451,17 +518,16 @@ TEST_F(AlleleCounterTest,
 TEST_F(AlleleCounterTest, GetMethylationLevelReturnsZeroOneIf5mCMissing) {
   Read read;
   std::vector<uint8_t> mod_values = {static_cast<uint8_t>(255)};
-  (*read.mutable_base_modifications())["other_mod"].assign(mod_values.begin(),
-                                                           mod_values.end());
+  read.base_modifications["other_mod"].assign(mod_values.begin(),
+                                              mod_values.end());
   EXPECT_EQ(GetMethylationLevel(read, 0), 0);
 }
 
-TEST_F(AlleleCounterTest,
-       GetMethylationLevelReturnsZeroIfIndexOutOfBounds) {
+TEST_F(AlleleCounterTest, GetMethylationLevelReturnsZeroIfIndexOutOfBounds) {
   Read read;
   std::vector<uint8_t> mod_values = {static_cast<uint8_t>(42)};
-  (*read.mutable_base_modifications())[nucleus::k5mC].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications[nucleus::k5mC].assign(mod_values.begin(),
+                                                mod_values.end());
   EXPECT_EQ(GetMethylationLevel(read, -1), 0);
   EXPECT_EQ(GetMethylationLevel(read, 1), 0);
 }
@@ -489,8 +555,8 @@ TEST_F(AlleleCounterTest, TestAddMethylatedRead) {
 
   // Methylation values for each base
   std::vector<uint8_t> mod_values = {0, 255, 0, 0, 0};
-  (*read.mutable_base_modifications())[nucleus::k5mC].assign(mod_values.begin(),
-                                                             mod_values.end());
+  read.base_modifications[nucleus::k5mC].assign(mod_values.begin(),
+                                                mod_values.end());
 
   // Add the read to AlleleCounter
   allele_counter->Add(read, "sample");
@@ -851,12 +917,12 @@ TEST_F(AlleleCounterTest, TestDeletionAtChrStart) {
 }
 
 TEST_F(AlleleCounterTest, TestLowMapqReadsAreIgnored) {
-  Range range = MakeRange("chr1", 0, 4);
+  nucleus::RangeStruct range{"chr1", 0, 4};
   AlleleCounterOptions options;
   options.mutable_read_requirements()->set_min_mapping_quality(10);
   AlleleCounter allele_counter(ref_.get(), range, std::vector<int>(), options);
   auto read = MakeRead("chr1", 0, "ACGT", {"4M"});
-  read.mutable_alignment()->set_mapping_quality(0);
+  read.alignment.mapping_quality = 0;
   allele_counter.Add(read, "sample_id");
 
   // Since the read has a mapping quality below our minimum, we have no counts.
@@ -875,7 +941,7 @@ TEST_F(AlleleCounterTest, TestMinBaseQualSNP) {
         {MakeAllele("G", AlleleType::REFERENCE, 1)},
         {MakeAllele("T", AlleleType::REFERENCE, 1)},
     };
-    read.mutable_aligned_quality()->at(bad_pos) = min_base_quality() - 1;
+    read.aligned_quality.at(bad_pos) = min_base_quality() - 1;
     expected[bad_pos].clear();
     AddAndCheckReads(read, expected);
   }
@@ -896,10 +962,10 @@ TEST_F(AlleleCounterTest, TestMinBaseQualInsertion) {
 
   for (const int bad_pos : {1, 2, 3}) {
     auto read = MakeRead(chr_, start_, "TAAAC", {"1M", "3I", "1M"});
-    for (int i = 0; i < read.aligned_sequence().size(); i++) {
-      read.mutable_aligned_quality()->at(i) = min_base_quality() + 1;
+    for (int i = 0; i < read.aligned_sequence.size(); i++) {
+      read.aligned_quality[i] = min_base_quality() + 1;
     }
-    read.mutable_aligned_quality()->at(bad_pos) = min_base_quality() - 3;
+    read.aligned_quality.at(bad_pos) = min_base_quality() - 3;
     AddAndCheckReads(read, expected);
   }
 }
@@ -919,10 +985,10 @@ TEST_F(AlleleCounterTest, TestMinBaseQualIndelBadInitialBase) {
 
   // The insertion has a bad base, but the C anchor is good so instead of the
   // Cxxx allele we see C as a match.
-  for (int i = 0; i < read.aligned_sequence().size(); i++) {
-    read.mutable_aligned_quality()->at(i) = min_base_quality() + 1;
+  for (int i = 0; i < read.aligned_sequence.size(); i++) {
+    read.aligned_quality[i] = min_base_quality() + 1;
   }
-  read.mutable_aligned_quality()->at(3) = min_base_quality() - 4;
+  read.aligned_quality.at(3) = min_base_quality() - 4;
   AddAndCheckReads(read, {
                              {MakeAllele("T", AlleleType::REFERENCE, 1)},
                              {},
@@ -933,7 +999,7 @@ TEST_F(AlleleCounterTest, TestMinBaseQualIndelBadInitialBase) {
 
   // This case has both the insertion and the anchor base being bad, so there's
   // no count anywhere.
-  read.mutable_aligned_quality()->at(1) = min_base_quality() - 1;
+  read.aligned_quality.at(1) = min_base_quality() - 1;
   AddAndCheckReads(read, {
                              {MakeAllele("T", AlleleType::REFERENCE, 1)},
                              {},
@@ -945,7 +1011,7 @@ TEST_F(AlleleCounterTest, TestMinBaseQualIndelBadInitialBase) {
   // Interestingly, if the previous base is bad but the insertion is good we
   // get the same alleles as in the all good bases case since representing the
   // insertion requires us to encode the anchor base.
-  read.mutable_aligned_quality()->at(3) = min_base_quality() + 1;
+  read.aligned_quality.at(3) = min_base_quality() + 1;
   AddAndCheckReads(read, {
                              {MakeAllele("T", AlleleType::REFERENCE, 1)},
                              {MakeAllele("CAAA", AlleleType::INSERTION, 1)},
@@ -973,10 +1039,10 @@ TEST_F(AlleleCounterTest, TestPairedReads) {
   // have different read numbers (first and second of pair, for example).
   Read read1 = MakeRead(chr_, start_, "TCCAT", {"5M"});
   Read read2 = MakeRead(chr_, start_, "TCAAT", {"5M"});
-  read1.set_fragment_name("fragment");
-  read1.set_read_number(0);
-  read2.set_fragment_name("fragment");
-  read2.set_read_number(1);
+  read1.fragment_name = "fragment";
+  read1.read_number = 0;
+  read2.fragment_name = "fragment";
+  read2.read_number = 1;
   AddAndCheckReads({read1, read2},
                    {
                        {MakeAllele("T", AlleleType::REFERENCE, 2)},
@@ -1247,18 +1313,18 @@ TEST_F(AlleleCounterTest, NormalizeCigarDel) {
   // After shifting the deletion to the left we should get the following cigar.
   // Note that extra REF is added following the deletion to fill the sampe after
   // the deletion.
-  std::vector<CigarUnit> expected_cigar =
-      nucleus::MakeCigar({"16M", "12D", "41M"});
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"16M", "12D", "41M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), 0 + 82, norm_cigar,
+  allele_counts->NormalizeCigar(read.aligned_sequence, 0 + 82, norm_cigar,
                                 read_shift);
 
   EXPECT_EQ(read_shift, 0);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 // Normal case of non-normalized INS surrounded by REFs. Read has 2 bases
@@ -1292,18 +1358,63 @@ TEST_F(AlleleCounterTest, NormalizeCigarIns) {
   // After shifting the deletion to the left we should get the following cigar.
   // Note that extra REF is added following the deletion to fill the sampe after
   // the deletion.
-  std::vector<CigarUnit> expected_cigar =
-      nucleus::MakeCigar({"9M", "2I", "60M"});
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"9M", "2I", "60M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), 0 + 82, norm_cigar,
+  allele_counts->NormalizeCigar(read.aligned_sequence, 0 + 82, norm_cigar,
                                 read_shift);
 
   EXPECT_EQ(read_shift, 0);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
+}
+
+// Normal case of non-normalized INS surrounded by REFs. Read has 2 bases
+// insertion in the middle. There is a SNP preceding the INS. In this case INS
+// cannot be shifted left. After normalization INS stays the same.
+TEST_F(AlleleCounterTest, NormalizeCigarInsFollowingSnp) {
+  int kNum = 1;
+  std::vector<ContigInfo> contigs(kNum);
+  std::vector<ReferenceSequence> seqs(kNum);
+
+  // Creating a InMemoryFastaReader with a test sequence.
+  CreateTestSeq("chr1", 0, 0, 151,
+                "GTCAAAGGGTGTTGCATCTGCTTAAACTCACACATCTCGAAGGTTGCTGTGAAGGTAAACAG"
+                "AAAGCAACGTAAGGCACGGATGTTGATTCGTGTGTCGTGTGTGTGTGTGTGTGTGTGTGTGT"
+                "GCGAAATTTGTACAGCAGTACCTGCAT",
+                &contigs, &seqs);
+  std::unique_ptr<nucleus::InMemoryFastaReader> ref = std::move(
+      nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie());
+
+  // Create AlleleCounter object with our test reference.
+  std::unique_ptr<AlleleCounter> allele_counts =
+      MakeCounter(ref.get(), "chr1", 0, 151);
+
+  // Read is made by taking substring of a reference and removing 12 bases to
+  // create a deletion. Deletion is deliberately created non left aligned.
+  auto read = MakeRead(
+      "chr1", 82,
+      "TGTTGATTCGTGAGTGTCGTGTGTGTGTGTGTGTGTGTGTGTGTGCGAAATTTGTACAGCAGTACCTGCAT",
+      {"13M", "2I", "56M"});
+
+  // After shifting the deletion to the left we should get the following cigar.
+  // Note that extra REF is added following the deletion to fill the sampe after
+  // the deletion.
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"13M", "2I", "56M"});
+
+  // Initialize input/output norm_cigar with the original alignment.
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
+  int read_shift = 0;
+  allele_counts->NormalizeCigar(read.aligned_sequence, 0 + 82, norm_cigar,
+                                read_shift);
+
+  EXPECT_EQ(read_shift, 0);
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 TEST_F(AlleleCounterTest, NormalizeCigarInsDel) {
@@ -1328,18 +1439,18 @@ TEST_F(AlleleCounterTest, NormalizeCigarInsDel) {
   // After shifting the deletion to the left we should get the following cigar.
   // Note that extra REF is added following the deletion to fill the sampe after
   // the deletion.
-  std::vector<CigarUnit> expected_cigar =
-      nucleus::MakeCigar({"3M", "1I", "11M", "1D", "4M"});
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"3M", "1I", "11M", "1D", "4M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), 0, norm_cigar,
+  allele_counts->NormalizeCigar(read.aligned_sequence, 0, norm_cigar,
                                 read_shift);
 
   EXPECT_EQ(read_shift, 0);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 TEST_F(AlleleCounterTest, NormalizeCigarInsertAtTheEnd) {
@@ -1363,18 +1474,18 @@ TEST_F(AlleleCounterTest, NormalizeCigarInsertAtTheEnd) {
   // After shifting the INS to the left we should get the following cigar.
   // Note that extra REF is added following the INS to fill the cigar after
   // after the INS.
-  std::vector<CigarUnit> expected_cigar =
-      nucleus::MakeCigar({"3M", "2I", "9M"});
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"3M", "2I", "9M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), 0, norm_cigar,
+  allele_counts->NormalizeCigar(read.aligned_sequence, 0, norm_cigar,
                                 read_shift);
 
   EXPECT_EQ(read_shift, 0);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 TEST_F(AlleleCounterTest, NormalizeCigarTwoDelsMerged) {
@@ -1406,18 +1517,18 @@ TEST_F(AlleleCounterTest, NormalizeCigarTwoDelsMerged) {
   // Most right DEL is shifted to the left and become adjacent to the DEL on the
   // left. Two DELs should be merged. The resulting DEL should be normalized
   // again.
-  std::vector<CigarUnit> expected_cigar =
-      nucleus::MakeCigar({"2M", "12D", "6M"});
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"2M", "12D", "6M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), interval_offset,
+  allele_counts->NormalizeCigar(read.aligned_sequence, interval_offset,
                                 norm_cigar, read_shift);
 
   EXPECT_EQ(read_shift, 0);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 TEST_F(AlleleCounterTest, NormalizeCigarDelInsMerged) {
@@ -1446,19 +1557,18 @@ TEST_F(AlleleCounterTest, NormalizeCigarDelInsMerged) {
                {"11M", "1D", "4M", "8I", "12M"});
 
   // Most right INS is shifted to the left and become ajacent to the DEL
-  // 1D and 8I should be merged into 1M and 7I. The resulting 7 bases INS is
-  // shifted again to position 4.
-  std::vector<CigarUnit> expected_cigar =
-      nucleus::MakeCigar({"4M", "7I", "24M"});
+  // 1D and 8I should not be merged.
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"11M", "1D", "8I", "16M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), interval_offset,
+  allele_counts->NormalizeCigar(read.aligned_sequence, interval_offset,
                                 norm_cigar, read_shift);
   EXPECT_EQ(read_shift, 0);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 TEST_F(AlleleCounterTest, NormalizeCigarInsShiftedToEdge) {
@@ -1481,20 +1591,22 @@ TEST_F(AlleleCounterTest, NormalizeCigarInsShiftedToEdge) {
   // at 8th position.
   int interval_offset = 8;
   auto read = MakeRead("chr1", interval_offset,
-                       "TCCTTCCTTCCTTCCTTCCTTCCTTCCACT", {"4M", "4I", "22M"});
+                       "TCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCACT",
+                       {"4M", "4I", "26M"});
 
   // INS at the beginning has to be replaced to M and position is shifted by 4.
-  std::vector<CigarUnit> expected_cigar = nucleus::MakeCigar({"30M"});
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"4I", "30M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), interval_offset,
+  allele_counts->NormalizeCigar(read.aligned_sequence, interval_offset,
                                 norm_cigar, read_shift);
 
-  EXPECT_EQ(read_shift, -4);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_EQ(read_shift, 0);
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 TEST_F(AlleleCounterTest, NormalizeCigarInsShiftedAllTheWayToSoftClip) {
@@ -1518,22 +1630,23 @@ TEST_F(AlleleCounterTest, NormalizeCigarInsShiftedAllTheWayToSoftClip) {
   // bases. Read is aligned starting from 4th base (first 3 bases are clipped).
   int interval_offset = 8;
   auto read =
-      MakeRead("chr1", interval_offset, "GGGTCCTTCCTTCCTTCCTTCCTTCCTTCCACT",
-               {"3S", "4M", "4I", "22M"});
+      MakeRead("chr1", interval_offset, "GGGTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCACT",
+               {"3S", "4M", "4I", "26M"});
 
   // INS is shifted to the beginning of the read. INS at the beginning is
   // converted to reference and read alignment is shifted by -4.
-  std::vector<CigarUnit> expected_cigar = nucleus::MakeCigar({"3S", "30M"});
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"3S", "4I", "30M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), interval_offset,
+  allele_counts->NormalizeCigar(read.aligned_sequence, interval_offset,
                                 norm_cigar, read_shift);
 
-  EXPECT_EQ(read_shift, -4);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_EQ(read_shift, 0);
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
 }
 
 TEST_F(AlleleCounterTest, NormalizeCigarDelInsMergedNoShift) {
@@ -1562,19 +1675,316 @@ TEST_F(AlleleCounterTest, NormalizeCigarDelInsMergedNoShift) {
                {"11M", "1D", "8I", "16M"});
 
   // Most right INS is shifted to the left and become ajacent to the DEL
-  // 1D and 8I should be merged into 1M and 7I. The resulting 7 bases INS is
-  // shifted again to position 4.
-  std::vector<CigarUnit> expected_cigar =
-      nucleus::MakeCigar({"4M", "7I", "24M"});
+  // 1D and 8I should not be merged.
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"11M", "1D", "8I", "16M"});
 
   // Initialize input/output norm_cigar with the original alignment.
-  std::vector<CigarUnit> norm_cigar(read.alignment().cigar().begin(),
-                                    read.alignment().cigar().end());
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
   int read_shift = 0;
-  allele_counts->NormalizeCigar(read.aligned_sequence(), interval_offset,
+  allele_counts->NormalizeCigar(read.aligned_sequence, interval_offset,
                                 norm_cigar, read_shift);
   EXPECT_EQ(read_shift, 0);
-  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsProto(), expected_cigar));
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
+}
+
+// Exercises the resume point of NormalizeCigar: the second pass resumes two
+// ops before the shifted indel, and the shifted indel merges into the op at
+// that resume index itself.
+TEST_F(AlleleCounterTest, NormalizeCigarShiftedDelMergesIntoResumeOp) {
+  int kNum = 1;
+  std::vector<ContigInfo> contigs(kNum);
+  std::vector<ReferenceSequence> seqs(kNum);
+
+  // "CC" followed by 7 copies of the AGAT repeat unit.
+  CreateTestSeq("chr1", 0, 0, 30, "CCAGATAGATAGATAGATAGATAGATAGAT", &contigs,
+                &seqs);
+  std::unique_ptr<nucleus::InMemoryFastaReader> ref = std::move(
+      nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie());
+
+  std::unique_ptr<AlleleCounter> allele_counts =
+      MakeCounter(ref.get(), "chr1", 0, 30);
+
+  // Two non left-aligned 4 bp deletions of one repeat unit each.
+  // Ref:  CCAGAT AGAT AGATAGATAGATA GATA GAT
+  // Read: CCAGAT ____ AGATAGATAGATA ____ GAT
+  int interval_offset = 0;
+  auto read = MakeRead("chr1", interval_offset, "CCAGATAGATAGATAGATAGAT",
+                       {"6M", "4D", "13M", "4D", "3M"});
+
+  // Pass 1 shifts the first 4D to the left (6M -> 2M). Pass 2 shifts the
+  // second 4D all the way through the 13M (17M after pass 1) so that it merges
+  // with the first 4D, which sits at the resume index start_idx = 1.
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"2M", "8D", "20M"});
+
+  std::vector<nucleus::CigarOp> norm_cigar(read.alignment.cigar.begin(),
+                                           read.alignment.cigar.end());
+  int read_shift = 0;
+  allele_counts->NormalizeCigar(read.aligned_sequence, interval_offset,
+                                norm_cigar, read_shift);
+  EXPECT_EQ(read_shift, 0);
+  EXPECT_THAT(norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
+}
+
+// Verifies that NormalizeCigar terminates immediately (instead of spinning
+// 100,000 iterations) when an insertion reaches a leading soft clip or an
+// adjacent deletion on a read with many CIGAR operations.
+TEST_F(AlleleCounterTest, NormalizeCigarTerminatesWithoutSpinOnNoOpShift) {
+  int kNum = 1;
+  std::vector<ContigInfo> contigs(kNum);
+  std::vector<ReferenceSequence> seqs(kNum);
+
+  std::string ref_bases = "ATGTTCCTTCCTTCCTTCCTTCCTTCCTTCCACT";
+  for (int i = 0; i < 500; ++i) {
+    ref_bases += "ACGT";
+  }
+  CreateTestSeq("chr1", 0, 0, ref_bases.size(), ref_bases, &contigs, &seqs);
+  std::unique_ptr<nucleus::InMemoryFastaReader> ref = std::move(
+      nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie());
+
+  std::unique_ptr<AlleleCounter> allele_counts =
+      MakeCounter(ref.get(), "chr1", 0, ref_bases.size());
+
+  std::string read_bases = "GGGTCCTTCCTTCCTTCCTTCCTTCCTTCCTTCCACT";
+  std::vector<std::string> cigar_ops = {"3S", "4M", "4I", "26M"};
+  for (int i = 0; i < 500; ++i) {
+    read_bases += "ACGT";
+    cigar_ops.push_back("1=");
+    cigar_ops.push_back("1X");
+    cigar_ops.push_back("2=");
+  }
+  auto read = MakeRead("chr1", 8, read_bases, cigar_ops);
+  int read_shift = 0;
+  std::unique_ptr<std::vector<nucleus::CigarOp>> norm_cigar;
+  // Calling NormalizeAndAddPython 20 times on a 1,500-op CIGAR would take >3
+  // billion operations if the 100,000-iteration spin bug were present; with the
+  // fix it finishes in milliseconds.
+  for (int iter = 0; iter < 20; ++iter) {
+    read_shift = 0;
+    norm_cigar =
+        allele_counts->NormalizeAndAddPython(read, "sample_id", &read_shift);
+    ASSERT_NE(norm_cigar, nullptr);
+  }
+  EXPECT_EQ(read_shift, 0);
+  ASSERT_EQ(norm_cigar->size(), 3);
+  EXPECT_EQ((*norm_cigar)[0].operation, CigarOpType::CLIP_SOFT);
+  EXPECT_EQ((*norm_cigar)[0].operation_length, 3);
+  EXPECT_EQ((*norm_cigar)[1].operation, CigarOpType::INSERT);
+  EXPECT_EQ((*norm_cigar)[1].operation_length, 4);
+  EXPECT_EQ((*norm_cigar)[2].operation, CigarOpType::ALIGNMENT_MATCH);
+  EXPECT_EQ((*norm_cigar)[2].operation_length, 2030);
+}
+
+// Verifies that NormalizeCigar shifts multiple isolated homopolymer indels
+// flanked by matches in a single pass and stops scanning once
+// cur_interval_offset exceeds ref_bases_.size().
+TEST_F(AlleleCounterTest, NormalizeCigarMultipleHomopolymerIndelsFastPath) {
+  int kNum = 1;
+  std::vector<ContigInfo> contigs(kNum);
+  std::vector<ReferenceSequence> seqs(kNum);
+
+  // Two homopolymers ("GGGGGG") separated by non-repeating bases, followed by
+  // sequence beyond the AlleleCounter interval.
+  std::string ref_bases = "ACGTGGGGGGACGTGGGGGGACGTACGT";
+  CreateTestSeq("chr1", 0, 0, ref_bases.size(), ref_bases, &contigs, &seqs);
+  std::unique_ptr<nucleus::InMemoryFastaReader> ref = std::move(
+      nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie());
+
+  // Counter interval covers the first 24 bases (both homopolymers).
+  std::unique_ptr<AlleleCounter> allele_counts =
+      MakeCounter(ref.get(), "chr1", 0, 24);
+
+  // Read has a non-left-aligned 1I in the first G-homopolymer and a
+  // non-left-aligned 1D in the second G-homopolymer, plus bases extending past
+  // the 24 bp interval.
+  auto read = MakeRead("chr1", 0, "ACGTGGGGGGGACGTGGGGGACGTACGT",
+                       {"8M", "1I", "9M", "1D", "10M"});
+
+  int read_shift = 0;
+  std::unique_ptr<std::vector<nucleus::CigarOp>> norm_cigar =
+      allele_counts->NormalizeAndAddPython(read, "sample_id", &read_shift);
+  ASSERT_NE(norm_cigar, nullptr);
+  EXPECT_EQ(read_shift, 0);
+
+  std::vector<nucleus::CigarOp> expected_cigar =
+      deepvariant_MakeCigar({"4M", "1I", "10M", "1D", "13M"});
+  EXPECT_THAT(*norm_cigar, UnorderedPointwise(EqualsCigar(), expected_cigar));
+}
+
+TEST_F(AlleleCounterTest, TrackRefReadsCandidateBitmapAndInteriorFastPath) {
+  // Reference on chr1 [start_, start_ + 5) is "TCCGT".
+  nucleus::RangeStruct range{chr_, start_, start_ + 5};
+  AlleleCounterOptions options;
+  options.set_track_ref_reads(true);
+  options.mutable_read_requirements()->set_min_base_quality(10);
+  // Include out-of-range positions on both sides; only `start_ + 2` is inside
+  // the interval.
+  std::vector<int> candidate_positions = {static_cast<int>(start_ - 1),
+                                          static_cast<int>(start_ + 2),
+                                          static_cast<int>(start_ + 10)};
+  AlleleCounter counter(ref_.get(), range, candidate_positions, options);
+
+  // All-reference 5M read, a read with an insertion after position 1, and a
+  // read starting at position 3 and extending past the interval end (whose
+  // overlapping bases are all non-candidate interior ref matches).
+  Read ref_read = MakeRead(chr_, start_, "TCCGT", {"5M"});
+  ref_read.fragment_name = "ref_frag";
+  // Set base 0 to low quality (< 10): under keep_legacy_behavior=false,
+  // interior low-quality ref bases must not increment
+  // ref_supporting_read_count.
+  ref_read.aligned_quality[0] = 5;
+  counter.Add(ref_read, "sample_id");
+
+  Read ins_read = MakeRead(chr_, start_, "TCACGT", {"2M", "1I", "3M"});
+  ins_read.fragment_name = "ins_frag";
+  counter.Add(ins_read, "sample_id");
+
+  // Read starting at start_ + 3 extending beyond range.end leaves `to_add`
+  // completely empty because all overlapping bases are interior ref matches.
+  Read overhang_read = MakeRead(chr_, start_ + 3, "GTTCC", {"5M"});
+  overhang_read.fragment_name = "overhang_frag";
+  counter.Add(overhang_read, "sample_id");
+
+  const std::vector<AlleleCount>& counts = counter.Counts();
+  ASSERT_THAT(counts, SizeIs(5));
+
+  // Position 0: ins_read counts (1), ref_read is skipped as low quality;
+  // read_alleles and sample_alleles stay empty for non-candidate ref sites.
+  EXPECT_EQ(counts[0].ref_supporting_read_count(), 1);
+  EXPECT_THAT(counts[0].read_alleles(), IsEmpty());
+  EXPECT_THAT(counts[0].sample_alleles(), IsEmpty());
+
+  // Position 1: 1 ref read and 1 insertion ("CA") superseding the 2nd match
+  // base of `ins_read`, keyed under deferred ReadKey and `sample_id`.
+  EXPECT_EQ(counts[1].ref_supporting_read_count(), 1);
+  EXPECT_THAT(counts[1].read_alleles(), SizeIs(1));
+  ASSERT_EQ(counts[1].read_alleles().count("ins_frag/0"), 1);
+  EXPECT_EQ(counts[1].read_alleles().at("ins_frag/0").bases(), "CA");
+  ASSERT_EQ(counts[1].sample_alleles().count("sample_id"), 1);
+  EXPECT_THAT(counts[1].sample_alleles().at("sample_id").alleles(), SizeIs(1));
+
+  // Candidate position 2 tracks reference reads in `read_alleles` and
+  // `sample_alleles` for both `ref_read` and `ins_read`.
+  EXPECT_EQ(counts[2].ref_supporting_read_count(), 2);
+  EXPECT_THAT(counts[2].read_alleles(), SizeIs(2));
+  EXPECT_EQ(counts[2].read_alleles().count("ref_frag/0"), 1);
+  EXPECT_EQ(counts[2].read_alleles().count("ins_frag/0"), 1);
+  ASSERT_EQ(counts[2].sample_alleles().count("sample_id"), 1);
+  EXPECT_THAT(counts[2].sample_alleles().at("sample_id").alleles(), SizeIs(2));
+
+  // Position 3: non-candidate interior match base across all 3 reads.
+  EXPECT_EQ(counts[3].ref_supporting_read_count(), 3);
+  EXPECT_THAT(counts[3].read_alleles(), IsEmpty());
+  EXPECT_THAT(counts[3].sample_alleles(), IsEmpty());
+
+  // Position 4: trailing match base for ref_read and ins_read, plus interior
+  // match base for overhang_read -> 3 ref reads, no read_alleles entries.
+  EXPECT_EQ(counts[4].ref_supporting_read_count(), 3);
+  EXPECT_THAT(counts[4].read_alleles(), IsEmpty());
+  EXPECT_THAT(counts[4].sample_alleles(), IsEmpty());
+}
+
+TEST_F(AlleleCounterTest, FastPathDisabledWhenTrackRefReadsOffOrLegacyQuality) {
+  // Reference on chr1 [start_, start_ + 5) is "TCCGT".
+  nucleus::RangeStruct range{chr_, start_, start_ + 5};
+  AlleleCounterOptions options;
+  options.set_track_ref_reads(false);
+  options.set_keep_legacy_behavior(true);
+  options.mutable_read_requirements()->set_min_base_quality(10);
+  // Even with candidate positions provided, `track_ref_reads=false` skips
+  // populating `read_alleles` for reference matches.
+  std::vector<int> candidate_positions = {static_cast<int>(start_ + 1),
+                                          static_cast<int>(start_ + 2)};
+  AlleleCounter counter(ref_.get(), range, candidate_positions, options);
+
+  // Base 0 low-quality ref (skipped under keep_legacy_behavior=true),
+  // base 1 high-quality candidate ref, base 2 non-canonical 'N' (skipped),
+  // base 3 low-quality substitution 'A' (skipped under legacy), base 4 ref.
+  Read read = MakeRead(chr_, start_, "TCNAT", {"5M"});
+  read.fragment_name = "legacy_frag";
+  read.aligned_quality[0] = 5;
+  read.aligned_quality[3] = 5;
+  counter.Add(read, "sample_id");
+
+  const std::vector<AlleleCount>& counts = counter.Counts();
+  ASSERT_THAT(counts, SizeIs(5));
+  EXPECT_EQ(counts[0].ref_supporting_read_count(), 0);
+  EXPECT_EQ(counts[1].ref_supporting_read_count(), 1);
+  EXPECT_THAT(counts[1].read_alleles(), IsEmpty());
+  EXPECT_EQ(counts[2].ref_supporting_read_count(), 0);
+  EXPECT_THAT(counts[2].read_alleles(), IsEmpty());
+  EXPECT_EQ(counts[3].ref_supporting_read_count(), 0);
+  EXPECT_THAT(counts[3].read_alleles(), IsEmpty());
+  EXPECT_EQ(counts[4].ref_supporting_read_count(), 1);
+  EXPECT_THAT(counts[4].read_alleles(), IsEmpty());
+}
+
+TEST_F(AlleleCounterTest, FastPathPreservesMethylationPhasingAndModLevels) {
+  // Reference on chr1 [start_, start_ + 4) is "TCCG".
+  nucleus::RangeStruct range{chr_, start_, start_ + 4};
+  const std::vector<uint8_t> mod_levels = {0, 200, 100, 250};
+
+  // Case 1: `enable_methylation_aware_phasing=true` (with
+  // `enable_methylation_calling=false` and `track_ref_reads=false`) disables
+  // the interior ref fast path and records methylation metadata on ref alleles.
+  AlleleCounterOptions phasing_options;
+  phasing_options.set_enable_methylation_aware_phasing(true);
+  phasing_options.set_enable_methylation_calling(false);
+  phasing_options.set_track_ref_reads(false);
+  phasing_options.set_methylation_calling_threshold(0.5);
+  AlleleCounter phasing_counter(ref_.get(), range, /*candidate_positions=*/{},
+                                phasing_options);
+
+  Read meth_ref_read = MakeRead(chr_, start_, "TCCG", {"4M"});
+  meth_ref_read.fragment_name = "meth_ref";
+  meth_ref_read.base_modifications[nucleus::k5mC].assign(mod_levels.begin(),
+                                                         mod_levels.end());
+  phasing_counter.Add(meth_ref_read, "sample_id");
+
+  const std::vector<AlleleCount>& phasing_counts = phasing_counter.Counts();
+  ASSERT_THAT(phasing_counts, SizeIs(4));
+  // Interior non-candidate ref base 1 (level 200/255 > 0.5) is recorded as
+  // methylated; base 2 (100/255 < 0.5) is recorded as unmethylated.
+  ASSERT_EQ(phasing_counts[1].read_alleles().count("meth_ref/0"), 1);
+  EXPECT_TRUE(
+      phasing_counts[1].read_alleles().at("meth_ref/0").is_methylated());
+  EXPECT_EQ(
+      phasing_counts[1].read_alleles().at("meth_ref/0").methylation_level(),
+      200);
+  ASSERT_EQ(phasing_counts[2].read_alleles().count("meth_ref/0"), 1);
+  EXPECT_FALSE(
+      phasing_counts[2].read_alleles().at("meth_ref/0").is_methylated());
+  EXPECT_EQ(
+      phasing_counts[2].read_alleles().at("meth_ref/0").methylation_level(),
+      100);
+
+  // Case 2: `base_modifications` present while methylation tracking is
+  // disabled: slow-path alleles (substitution at base 1) still record raw
+  // `methylation_level` with `is_methylated=false`, while interior
+  // non-candidate ref bases (base 0, base 2) take the fast path.
+  AlleleCounterOptions no_meth_options;
+  no_meth_options.set_enable_methylation_aware_phasing(false);
+  no_meth_options.set_enable_methylation_calling(false);
+  AlleleCounter no_meth_counter(ref_.get(), range, /*candidate_positions=*/{},
+                                no_meth_options);
+
+  Read mod_sub_read = MakeRead(chr_, start_, "TACG", {"4M"});
+  mod_sub_read.fragment_name = "mod_sub";
+  mod_sub_read.base_modifications[nucleus::k5mC].assign(mod_levels.begin(),
+                                                        mod_levels.end());
+  no_meth_counter.Add(mod_sub_read, "sample_id");
+
+  const std::vector<AlleleCount>& no_meth_counts = no_meth_counter.Counts();
+  ASSERT_THAT(no_meth_counts, SizeIs(4));
+  EXPECT_EQ(no_meth_counts[0].ref_supporting_read_count(), 1);
+  EXPECT_THAT(no_meth_counts[0].read_alleles(), IsEmpty());
+  ASSERT_EQ(no_meth_counts[1].read_alleles().count("mod_sub/0"), 1);
+  const Allele& sub_allele = no_meth_counts[1].read_alleles().at("mod_sub/0");
+  EXPECT_EQ(sub_allele.type(), AlleleType::SUBSTITUTION);
+  EXPECT_FALSE(sub_allele.is_methylated());
+  EXPECT_EQ(sub_allele.methylation_level(), 200);
 }
 
 }  // namespace deepvariant

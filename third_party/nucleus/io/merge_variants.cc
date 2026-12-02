@@ -31,11 +31,22 @@
  */
 #include "third_party/nucleus/io/merge_variants.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string_view>
+#include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/log/log.h"
+#include "absl/strings/str_cat.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/reference.h"
 #include "third_party/nucleus/io/variant_reader.h"
-#include "third_party/nucleus/protos/range.pb.h"
+#include "third_party/nucleus/io/vcf_writer.h"
 #include "third_party/nucleus/protos/struct.pb.h"
 #include "third_party/nucleus/util/utils.h"
 
@@ -101,7 +112,10 @@ void ZeroScaleGl(Variant* variant) {
   }
 }
 
-constexpr int kCacheSize = 300000000;
+// Per-worker FASTA cache size (16 MB). MergeAndWriteVariantsAndNonVariants
+// only queries single 1-bp reference bases monotonically along a partition, so
+// 16 MB avoids 300 MB * N_workers RSS bloat during parallel postprocessing.
+constexpr int kCacheSize = 16777216;
 
 void MergeAndWriteVariantsAndNonVariants(
     bool only_keep_pass, const std::string& variant_file_path,
@@ -109,8 +123,7 @@ void MergeAndWriteVariantsAndNonVariants(
     const std::string& fasta_path, const std::string& vcf_out_path,
     const std::string& gvcf_out_path,
     const nucleus::genomics::v1::VcfHeader& header,
-    const std::vector<nucleus::genomics::v1::Range>& ranges,
-    bool process_somatic) {
+    const std::vector<nucleus::RangeStruct>& ranges, bool process_somatic) {
   // Create VCF and gVCF writers
   nucleus::genomics::v1::VcfWriterOptions writer_options;
   writer_options.set_round_qual_values(true);
@@ -160,8 +173,7 @@ void MergeAndWriteVariantsAndNonVariants(
     bool only_keep_pass, VariantReader* variant_reader,
     ShardedVariantReader* non_variant_reader, VcfWriter* vcf_writer,
     VcfWriter* gvcf_writer, const GenomeReference& ref,
-    const std::vector<nucleus::genomics::v1::Range>& ranges,
-    bool process_somatic) {
+    const std::vector<nucleus::RangeStruct>& ranges, bool process_somatic) {
   IndexedVariant variant = variant_reader->GetAndReadNext();
 
   IndexedVariant nonvariant = non_variant_reader->GetAndReadNext();

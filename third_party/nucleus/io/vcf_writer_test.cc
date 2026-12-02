@@ -561,6 +561,43 @@ TEST(VcfWriterTest, WritesVCFSomaticMode) {
   EXPECT_EQ(kExpectedVcfContent, vcf_contents);
 }
 
+TEST(VcfWriterTest, WritesVCFSomaticModePreservesPonFilter) {
+  string output_filename = MakeTempFile("writes_somatic_pon_vcf.vcf");
+  nucleus::genomics::v1::VcfHeader header;
+  auto& filter_germline = *header.mutable_filters()->Add();
+  filter_germline.set_id("GERMLINE");
+  filter_germline.set_description("Non somatic variant");
+  auto& filter_pon = *header.mutable_filters()->Add();
+  filter_pon.set_id("PON");
+  filter_pon.set_description("Filtered by PON");
+  auto& format_gt = *header.mutable_formats()->Add();
+  format_gt.set_id("GT");
+  format_gt.set_number("1");
+  format_gt.set_type("String");
+  format_gt.set_description("Genotype");
+  auto& contig = *header.mutable_contigs()->Add();
+  contig.set_name("Chr1");
+  contig.set_n_bases(50);
+  contig.set_pos_in_fasta(0);
+  header.mutable_sample_names()->Add("Fido");
+
+  nucleus::genomics::v1::VcfWriterOptions writer_options;
+  auto writer = VcfWriter::ToFile(output_filename, header, writer_options)
+                    .ConsumeValueOrDie();
+
+  Variant v = MakeVariant({}, "Chr1", 10, 11, "A", {"G"});
+  v.mutable_filter()->Add("PON");
+  v.set_quality(20);
+  *v.add_calls() = MakeVariantCall("Fido", {0, 1});
+  ASSERT_THAT(writer->WriteSomatic(v), IsOK());
+  writer.reset();
+
+  string vcf_contents = nucleus::GetFileContent(output_filename);
+  EXPECT_THAT(vcf_contents,
+              ::testing::HasSubstr(
+                  "Chr1\t11\t.\tA\tG\t20\tGERMLINE;PON\t.\tGT\t0/0\n"));
+}
+
 TEST(VcfWriterTest, WritesVCFWithoutHeader) {
   string output_filename = MakeTempFile("writes_vcf.vcf");
   auto writer = MakeDogVcfWriter(output_filename, false, true, {}, {},

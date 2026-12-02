@@ -43,6 +43,7 @@
 #include <utility>
 
 #include "deepvariant/realigner/ssw.h"
+#include "absl/strings/str_cat.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
 #include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
@@ -74,12 +75,11 @@ PYBIND11_MODULE(ssw, m) {
                        int maskLen) {
         Alignment alignment;
         int cpp_result = self->Align(query, filter, maskLen, &alignment);
-        py::object ret1 = py::cast(std::move(alignment));
-        auto postproc =
-            py::module_::import("third_party.nucleus.io.clif_postproc");
-        py::object ret0 =
-            postproc.attr("ValueErrorOnInaccurate")(cpp_result, ret1);
-        return ret0;
+        if (cpp_result != 0) {
+          throw py::value_error(absl::StrCat(
+              "Alignment is not accurate, returned '", cpp_result, ".'"));
+        }
+        return py::cast(std::move(alignment));
       });
 
   py::classh<Filter>(m, "Filter")

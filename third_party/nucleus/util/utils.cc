@@ -30,18 +30,24 @@
  *
  */
 
+#include "third_party/nucleus/util/utils.h"
+
 #include <algorithm>
+#include <cstddef>
 #include <map>
 #include <string>
 #include <vector>
 
-#include "third_party/nucleus/util/utils.h"
-
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
+#include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
+#include "third_party/nucleus/util/proto_ptr.h"
 
 namespace nucleus {
 
@@ -55,23 +61,6 @@ using absl::string_view;
 using absl::Substitute;
 
 namespace {
-
-// Returns a StringPiece containing the canonical base characters corresponding
-// to the requested CanonicalBases in canon.
-string_view GetCanonicalBases(const CanonicalBases canon) {
-  switch (canon) {
-    case CanonicalBases::ACGT:
-      return "ACGT";
-    case CanonicalBases::ACGTN:
-      return "ACGTN";
-      // We are not adding a default clause here, to explicitly make clang
-      // detect the missing codes. This conversion method must stay in sync with
-      // CanonicalBases enum values.
-  }
-
-  LOG(FATAL) << "Invalid CanonicalBases value" << static_cast<int>(canon);
-  return "";
-}
 
 // Looks up the `variant` name in the mapping `contig_name_to_pos_in_fasta` and
 // returns the corresponding pos_in_fasta. This functions assumes the variant
@@ -88,13 +77,8 @@ int PosInFasta(const std::map<string, int>& contig_name_to_pos_in_fasta,
 
 }  // namespace
 
-bool IsCanonicalBase(const char base, const CanonicalBases canon) {
-  return GetCanonicalBases(canon).find(base) != string_view::npos;
-}
-
 size_t FindNonCanonicalBase(string_view bases, const CanonicalBases canon) {
   for (size_t i = 0; i < bases.size(); i++) {
-    // Meh.  This should be a static lookup table.
     if (!IsCanonicalBase(bases[i], canon)) {
       return i;
     }
@@ -151,10 +135,25 @@ void ReadRangePython(
   range->set_end(ReadEnd(read));
 }
 
+void ReadRangePython(
+    const nucleus::ReadStruct& read,
+    nucleus::EmptyProtoPtr<::nucleus::genomics::v1::Range> range_wrapped) {
+  Range* range = range_wrapped.p_;
+  range->set_reference_name(
+      read.has_alignment ? read.alignment.position.reference_name : "");
+  range->set_start(ReadStart(read));
+  range->set_end(ReadEnd(read));
+}
+
 bool RangeContains(const Range& haystack, const Range& needle) {
   return (needle.reference_name() == haystack.reference_name() &&
           needle.start() >= haystack.start() &&
           needle.end() <= haystack.end());
+}
+
+bool RangeContains(const RangeStruct& haystack, const RangeStruct& needle) {
+  return (needle.reference_name == haystack.reference_name &&
+          needle.start >= haystack.start && needle.end <= haystack.end);
 }
 
 bool RangesContainVariant(
@@ -163,6 +162,17 @@ bool RangesContainVariant(
   for (const auto& range : ranges) {
     if (range.reference_name() == variant.reference_name() &&
         range.start() <= variant.start() && range.end() > variant.start()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool RangesContainVariant(const std::vector<nucleus::RangeStruct>& ranges,
+                          const Variant& variant) {
+  for (const auto& range : ranges) {
+    if (range.reference_name == variant.reference_name() &&
+        range.start <= variant.start() && range.end > variant.start()) {
       return true;
     }
   }
@@ -185,6 +195,18 @@ bool ReadOverlapsRegion(const ::nucleus::genomics::v1::Read& read,
       range.start() < ReadEnd(read) &&
       // Finally we compute if the reference_names are the same.
       range.reference_name() == AlignedContig(read);
+}
+
+bool ReadOverlapsRegion(const ::nucleus::genomics::v1::Read& read,
+                        const nucleus::RangeStruct& range) {
+  return range.end > ReadStart(read) && range.start < ReadEnd(read) &&
+         range.reference_name == AlignedContig(read);
+}
+
+bool ReadOverlapsRegion(const nucleus::ReadStruct& read,
+                        const nucleus::RangeStruct& range) {
+  return range.end > ReadStart(read) && range.start < ReadEnd(read) &&
+         range.reference_name == AlignedContig(read);
 }
 
 // Creates an interval string from its arguments, like chr:start-end
@@ -210,9 +232,18 @@ string MakeIntervalStr(const Range& interval) {
                          interval.end(), true);
 }
 
+string MakeIntervalStr(const RangeStruct& interval) {
+  return MakeIntervalStr(interval.reference_name, interval.start, interval.end,
+                         true);
+}
+
 string AlignedContig(const Read& read) {
   return read.has_alignment() ? read.alignment().position().reference_name()
                               : "";
+}
+
+string AlignedContig(const ReadStruct& read) {
+  return read.has_alignment ? read.alignment.position.reference_name : "";
 }
 
 int64 ReadStart(const Read& read) {
@@ -250,6 +281,24 @@ int ComparePositions(const Position& pos1, const Position& pos2) {
 // TODO: should compare ranges, implement compare range
 int ComparePositions(const Variant& variant1, const Variant& variant2) {
   return ComparePositions(MakePosition(variant1), MakePosition(variant2));
+}
+
+int CompareRanges(const Range& range1, const Range& range2) {
+  int result = range1.reference_name().compare(range2.reference_name());
+  if (result == 0) {
+    if (range1.start() != range2.start()) {
+      return range1.start() < range2.start() ? -1 : 1;
+    }
+    if (range1.end() != range2.end()) {
+      return range1.end() < range2.end() ? -1 : 1;
+    }
+    return 0;
+  }
+  return result;
+}
+
+bool RangeLessThan(const Range& range1, const Range& range2) {
+  return CompareRanges(range1, range2) < 0;
 }
 
 // True if:
@@ -309,6 +358,41 @@ bool CompareVariants(const Variant& a, const Variant& b,
 bool EndsWith(const string& s, const string& t) {
   if (t.size() > s.size()) return false;
   return std::equal(t.rbegin(), t.rend(), s.rbegin());
+}
+
+bool StartsWith(const std::string& s, const std::string& t) {
+  if (t.size() > s.size()) return false;
+  return std::equal(t.begin(), t.end(), s.begin());
+}
+
+int64 ReadStart(const nucleus::ReadStruct& read) {
+  return read.has_alignment ? read.alignment.position.position : 0;
+}
+
+int64 ReadEnd(const nucleus::ReadStruct& read) {
+  int64 position = ReadStart(read);
+  for (const auto& cigar : read.alignment.cigar) {
+    switch (cigar.operation) {
+      case nucleus::CigarOpType::ALIGNMENT_MATCH:
+      case nucleus::CigarOpType::SEQUENCE_MATCH:
+      case nucleus::CigarOpType::DELETE:
+      case nucleus::CigarOpType::SKIP:
+      case nucleus::CigarOpType::SEQUENCE_MISMATCH:
+        position += cigar.operation_length;
+        break;
+      default:
+        // None of the other operations change the alignment offset
+        break;
+    }
+  }
+  return position;
+}
+
+bool ReadOverlapsRegion(const nucleus::ReadStruct& read,
+                        const ::nucleus::genomics::v1::Range& range) {
+  return range.end() > ReadStart(read) && range.start() < ReadEnd(read) &&
+         range.reference_name() ==
+             (read.has_alignment ? read.alignment.position.reference_name : "");
 }
 
 }  // namespace nucleus

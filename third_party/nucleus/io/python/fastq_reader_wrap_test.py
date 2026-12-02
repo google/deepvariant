@@ -26,20 +26,13 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for fastq_reader CLIF python wrappers."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+"""Tests for fastq_reader python wrappers."""
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from third_party.nucleus.io import clif_postproc
 from third_party.nucleus.io.python import fastq_reader
 from third_party.nucleus.protos import fastq_pb2
 from third_party.nucleus.testing import test_utils
-
 
 class FastqReaderTest(parameterized.TestCase):
 
@@ -54,7 +47,7 @@ class FastqReaderTest(parameterized.TestCase):
     path = test_utils.genomics_core_testdata(filename)
     with fastq_reader.FastqReader.from_file(path, self.options) as reader:
       iterable = reader.iterate()
-      self.assertIsInstance(iterable, clif_postproc.WrappedFastqIterable)
+      self.assertIsInstance(iterable, fastq_reader.FastqIterable)
       self.assertEqual(test_utils.iterable_len(iterable), 4)
 
   def test_from_file_raises_with_missing_fastq(self):
@@ -78,7 +71,6 @@ class FastqReaderTest(parameterized.TestCase):
     self.assertIsNotNone(next(iterable))
     with self.assertRaises(ValueError):
       list(iterable)
-
 
 if __name__ == '__main__':
   absltest.main()

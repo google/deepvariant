@@ -3458,6 +3458,7 @@ options {
     channels: "haplotype"
     channels: "diff_channels_alternate_allele_1"
     channels: "diff_channels_alternate_allele_2"
+    base_differs_from_ref_max_insertion_length: 10
   }
   read_requirements {
     min_mapping_quality: 1
@@ -3629,14 +3630,12 @@ options {
     skip_output_generation: true
   }
   sample_role_to_train: "child"
-  min_length_for_sv: 25
   phase_reads: true
   phase_reads_region_padding_pct: 20
   phase_max_candidates: 5000
   denovo_regions_filename: "deeptrio/testdata/input/HG002_GRCh38_1_22_v4.2.1_benchmark.chr20.denovo_regions.bed"
   deterministic_serialization: true
   trim_reads_for_pileup: true
-  shm_buffer_size: 10485760
   exclude_variants_af_threshold: 0.05
   small_model_inference_batch_size: 128
   small_model_vaf_context_window_size: 51
@@ -3669,16 +3668,16 @@ labeling_metrics {
 }
 resource_metrics {
   host_name: "host"
-  physical_core_count: 12
-  cpu_frequency_mhz: 3636.5071666666668
-  total_memory_mb: 128665
-  wall_time_seconds: 11.892533302307129
-  cpu_user_time_seconds: 15.583531
-  cpu_system_time_seconds: 2.908925
-  memory_peak_rss_mb: 1419
-  write_bytes: 8933376
+  physical_core_count: 32
+  cpu_frequency_mhz: 2449.9940000000033
+  total_memory_mb: 120730
+  wall_time_seconds: 12.1952486038208
+  cpu_user_time_seconds: 16.947008
+  cpu_system_time_seconds: 3.89041
+  memory_peak_rss_mb: 1453
+  write_bytes: 8941568
 }
-stats {
+cnn_stats {
   num_examples: 167
   num_indels: 130
   num_snps: 37
@@ -3687,4 +3686,10 @@ stats {
   num_class_2: 32
   num_denovo: 3
   num_nondenovo: 164
+}
+small_model_stats {
+}
+candidate_metrics {
+  n_regions: 2
+  n_candidates: 116
 }

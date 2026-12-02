@@ -39,6 +39,7 @@
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "tensorflow/core/platform/test.h"
 #include "absl/strings/string_view.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/util/utils.h"
@@ -48,7 +49,7 @@ namespace genomics {
 namespace deepvariant {
 namespace {
 
-using ::nucleus::genomics::v1::Read;
+using ::nucleus::ReadStruct;
 
 // Creates a DeepVariantCall proto for testing.
 DeepVariantCall CreateDvCall(
@@ -78,13 +79,12 @@ DeepVariantCall CreateDvCall(
 }
 
 Read CreateRead(absl::string_view fragment_name, int read_number,
-                 std::optional<int> hp_value = std::nullopt) {
+                std::optional<int> hp_value = std::nullopt) {
   Read read;
-  read.set_fragment_name(fragment_name.data());
-  read.set_read_number(read_number);
+  read.fragment_name = fragment_name.data();
+  read.read_number = read_number;
   if (hp_value.has_value()) {
-    auto& info = (*read.mutable_info())["HP"];
-    info.add_values()->set_int_value(hp_value.value());
+    read.info["HP"].push_back(nucleus::InfoValue(hp_value.value()));
   }
   return read;
 }

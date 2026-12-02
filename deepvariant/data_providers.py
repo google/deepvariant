@@ -33,16 +33,18 @@ training and evaluating germline calling accuracy.
 """
 
 import itertools
+import json
+import math
 import os
-from typing import Callable, Dict, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from absl import logging
+from google.protobuf import text_format
 import ml_collections
 import tensorflow as tf
 
 from deepvariant import dv_utils
 from deepvariant.protos import deepvariant_pb2
-from google.protobuf import text_format
 from third_party.nucleus.io import sharded_file_utils
 
 
@@ -65,11 +67,27 @@ def create_parse_example_fn(
     config: ml_collections.ConfigDict,
     mode: str,
     input_shape: Tuple[int, int, int],
+    flatten_images: bool = False,
 ) -> Callable[
-    [tf.train.Example],
-    Dict[str, tf.Tensor],
+    [tf.Tensor],
+    Union[
+        Dict[str, tf.Tensor],
+        Tuple[
+            Union[tf.Tensor, Dict[str, tf.Tensor]],
+            tf.Tensor,
+            tf.Tensor,
+            tf.Tensor,
+        ],
+        Tuple[
+            Union[tf.Tensor, Dict[str, tf.Tensor]],
+            tf.Tensor,
+            tf.Tensor,
+            tf.Tensor,
+            tf.Tensor,
+        ],
+    ],
 ]:
-  """Generates a function for parsing tf.train.Examples.
+  """Generates a function for parsing tf.train.Examples with parse_example.
 
   If mode=debug, all fields are returned including the label.
 
@@ -77,22 +95,33 @@ def create_parse_example_fn(
     config: A DeepVariant configuration.
     mode: One of 'train', 'tune', 'predict' or 'debug'.
     input_shape: The shape of the input image.
+    flatten_images: Whether to flatten images into 1D int32 tensors (when
+      flat_image_size is divisible by 4 and static_batch_size is known) or 2D
+      (batch, H * W * C) uint8 tensors to avoid host-side XLA channel padding
+      and transposition before TPU H2D transfers.
 
   Returns:
-    Callable that returns dicts of DeepVariant tf.Examples.
+    Callable that returns dicts or tuples of DeepVariant tf.Examples.
   """
   if mode == 'debug':
     # Load all features in debug mode.
-    proto_features = _PROTO_FEATURES
+    proto_features = dict(_PROTO_FEATURES)
   elif mode == 'predict':
     proto_features = _select_features(
         _PROTO_FEATURES,
         ['image/encoded', 'variant/encoded', 'alt_allele_indices/encoded'],
     )
   elif mode in ['train', 'tune']:
+    features_to_select = [
+        'image/encoded',
+        'label',
+        'variant_type',
+    ]
+    if config.exclude_fallback_labeled:
+      features_to_select.append('variant/encoded')
     proto_features = _select_features(
         _PROTO_FEATURES,
-        ['image/encoded', 'label', 'variant_type'],
+        features_to_select,
     )
   else:
     raise ValueError(
@@ -104,46 +133,139 @@ def create_parse_example_fn(
 
   # class_weights is a comma-delimited string of weights for each class.
   # e.g. 1,1,10 or 1,1,1
+  class_weights = None
   if config.class_weights:
     class_weights = tf.constant(
         list(map(float, config.class_weights.split(','))), dtype=tf.float16
     )
-
-  def parse_example(
-      example: tf.train.Example,
-  ) -> Union[
-      Dict[str, tf.Tensor], Tuple[tf.Tensor, tf.Tensor, tf.Tensor, tf.Tensor]
-  ]:
-    """Parses a serialized tf.Example, preprocesses the image, and one-hot encodes the label."""
-
-    result = tf.io.parse_single_example(
-        serialized=example, features=proto_features
+  # indel_class_weights is specified the same way as class_weights and, if
+  # specified, overrides class_weights for indel examples
+  # (variant_type == VARIANT_TYPE_INDEL).
+  indel_class_weights = None
+  if config.indel_class_weights:
+    indel_class_weights = tf.constant(
+        list(map(float, config.indel_class_weights.split(','))),
+        dtype=tf.float16,
     )
 
-    image = tf.io.decode_raw(result['image/encoded'], tf.uint8)
-    result['image'] = tf.reshape(image, input_shape)
+  def parse_example(
+      example: tf.Tensor,
+  ) -> Union[
+      Dict[str, tf.Tensor],
+      Tuple[
+          Union[tf.Tensor, Dict[str, tf.Tensor]],
+          tf.Tensor,
+          tf.Tensor,
+          tf.Tensor,
+      ],
+      Tuple[
+          Union[tf.Tensor, Dict[str, tf.Tensor]],
+          tf.Tensor,
+          tf.Tensor,
+          tf.Tensor,
+          tf.Tensor,
+      ],
+  ]:
+    """Parses a batch of serialized tf.Examples using tf.io.parse_example."""
+    if example.shape.rank == 0:
+      example = tf.expand_dims(example, 0)
+    result = tf.io.parse_example(serialized=example, features=proto_features)
+
+    static_batch_size = example.shape[0]
+    batch_dim = -1 if static_batch_size is None else static_batch_size
+    flat_image_size = math.prod(input_shape)
+    if (
+        flatten_images
+        and flat_image_size % 4 == 0
+        and static_batch_size is not None
+    ):
+      image = tf.io.decode_raw(result['image/encoded'], tf.int32)
+      result['image'] = tf.reshape(
+          image, (static_batch_size * (flat_image_size // 4),)
+      )
+    elif flatten_images:
+      image = tf.io.decode_raw(result['image/encoded'], tf.uint8)
+      result['image'] = tf.reshape(image, (batch_dim, flat_image_size))
+    else:
+      image = tf.io.decode_raw(result['image/encoded'], tf.uint8)
+      result['image'] = tf.reshape(image, (batch_dim, *input_shape))
+    batch_size = (
+        static_batch_size
+        if static_batch_size is not None
+        else tf.shape(result['image'])[0]
+    )
 
     # Image preprocessing and one-hot labeling takes place on accelerators to
     # reduce memory usage and speed up training. Do not move those ops here.
 
-    if config.denovo_enabled and result['denovo_label'][0] == 1:
-      # If the example is denovo then set the denovo example weights for this.
-      result['sample_weight'] = tf.constant(
-          config.denovo_weight, dtype=tf.float16
+    if 'label' in result and (
+        class_weights is not None or indel_class_weights is not None
+    ):
+      if class_weights is not None:
+        standard_weights = tf.squeeze(
+            tf.gather(class_weights, result['label']), axis=-1
+        )
+      else:
+        standard_weights = tf.fill(
+            [batch_size], tf.constant(1, dtype=tf.float16)
+        )
+      if indel_class_weights is not None and 'variant_type' in result:
+        indel_weights = tf.squeeze(
+            tf.gather(indel_class_weights, result['label']), axis=-1
+        )
+        is_indel = tf.equal(
+            result['variant_type'],
+            deepvariant_pb2.SampleOptions.VARIANT_TYPE_INDEL,
+        )
+        standard_weights = tf.where(is_indel, indel_weights, standard_weights)
+      if config.denovo_enabled:
+        denovo_weights = tf.fill(
+            [batch_size], tf.constant(config.denovo_weight, dtype=tf.float16)
+        )
+        is_denovo = tf.equal(result['denovo_label'][:, 0], 1)
+        result['sample_weight'] = tf.where(
+            is_denovo, denovo_weights, standard_weights
+        )
+      else:
+        result['sample_weight'] = standard_weights
+    elif config.denovo_enabled:
+      denovo_weights = tf.fill(
+          [batch_size], tf.constant(config.denovo_weight, dtype=tf.float16)
       )
-    elif 'label' in result and config.class_weights:
-      result['sample_weight'] = tf.squeeze(
-          tf.gather(class_weights, result['label'])
+      standard_weights = tf.fill([batch_size], tf.constant(1, dtype=tf.float16))
+      is_denovo = tf.equal(result['denovo_label'][:, 0], 1)
+      result['sample_weight'] = tf.where(
+          is_denovo, denovo_weights, standard_weights
       )
     else:
-      result['sample_weight'] = tf.constant(1, dtype=tf.int8)
+      result['sample_weight'] = tf.fill(
+          [batch_size], tf.constant(1, dtype=tf.int8)
+      )
 
     if 'label' in result:
       result['label'] = tf.cast(result['label'], dtype=tf.int8)
+    image_or_inputs = result['image']
+
     if mode in ['train', 'tune']:
       result['variant_type'] = tf.cast(result['variant_type'], dtype=tf.int8)
+      if config.exclude_fallback_labeled:
+        # Detect FALLBACK_LABELED by checking if the literal string appears
+        # in the serialized Variant proto bytes. This is a pure TF op.
+        variant_encoded = result['variant/encoded']
+        original_len = tf.strings.length(variant_encoded)
+        replaced_len = tf.strings.length(
+            tf.strings.regex_replace(variant_encoded, 'FALLBACK_LABELED', '')
+        )
+        is_fallback = tf.not_equal(original_len, replaced_len)
+        return (
+            image_or_inputs,
+            result['label'],
+            result['sample_weight'],
+            result['variant_type'],
+            is_fallback,
+        )
       return (
-          result['image'],
+          image_or_inputs,
           result['label'],
           result['sample_weight'],
           result['variant_type'],
@@ -186,12 +308,16 @@ def input_fn(
     raise ValueError(
         'Mode must be set to one of train, tune, predict, or debug'
     )
-  is_training = mode in ['train', 'tune']
+  is_train_or_tune = mode in ['train', 'tune']
+  # Shuffle examples only for training. Tune metrics are sums over the tune
+  # set, so order does not matter, and train.py makes a new tune iterator for
+  # every tune, each with its own shuffle buffer in host memory.
+  shuffle_examples = mode == 'train' and config.shuffle_buffer_elements
 
   # Get input shape from input path.
   # First, try finding example_info.json in the same directory as the input
   # path.
-  config_dir = os.path.dirname(path)
+  config_dir = os.path.dirname(path.split(',')[0])
   example_info_json = os.path.join(config_dir, 'example_info.json')
   if tf.io.gfile.exists(example_info_json):
     logging.info('Reading example_info.json: %s', example_info_json)
@@ -212,11 +338,6 @@ def input_fn(
   ]
   file_list = list(itertools.chain(*file_list))
 
-  if is_training:
-    file_list = tf.random.shuffle(file_list)
-
-  ds = tf.data.Dataset.from_tensor_slices(file_list)
-
   def load_dataset(filename: str) -> tf.data.Dataset:
     return tf.data.TFRecordDataset(
         filename,
@@ -224,29 +345,128 @@ def input_fn(
         compression_type='GZIP',
     )
 
+  prefetch_size = (
+      config.get('tune_prefetch_buffer_size', 8)
+      if mode == 'tune'
+      else config.get('prefetch_buffer_size', 16)
+  )
+
+  is_tpu_strategy = isinstance(strategy, tf.distribute.TPUStrategy)
+  flatten_images = (
+      is_tpu_strategy
+      and config.get('flatten_images', False)
+      and is_train_or_tune
+      and not (is_train_or_tune and config.exclude_fallback_labeled)
+  )
+  if flatten_images:
+    parse_example = create_parse_example_fn(
+        config,
+        mode,
+        input_shape,
+        flatten_images=True,
+    )
+    input_options = tf.distribute.InputOptions(
+        experimental_fetch_to_device=True,
+        experimental_per_replica_buffer_size=config.get(
+            'per_replica_buffer_size', 8
+        ),
+    )
+
+    def _tfrecord_dataset_fn(
+        ctx: tf.distribute.InputContext,
+    ) -> tf.data.Dataset:
+      per_replica_bs = ctx.get_per_replica_batch_size(config.batch_size)
+      if (
+          ctx.num_input_pipelines > 1
+          and len(file_list) >= ctx.num_input_pipelines
+      ):
+        worker_files = file_list[
+            ctx.input_pipeline_id :: ctx.num_input_pipelines
+        ]
+      else:
+        worker_files = list(file_list)
+      if is_train_or_tune:
+        worker_files = tf.random.shuffle(worker_files)
+      worker_ds = tf.data.Dataset.from_tensor_slices(worker_files)
+      worker_ds = worker_ds.interleave(
+          load_dataset,
+          cycle_length=config.input_read_threads,
+          block_length=config.get('block_length', 64),
+          num_parallel_calls=tf.data.AUTOTUNE,
+          deterministic=False,
+      )
+      if mode != 'tune' or ctx.num_input_pipelines > 1:
+        worker_ds = worker_ds.repeat()
+      if shuffle_examples:
+        worker_ds = worker_ds.shuffle(
+            config.shuffle_buffer_elements, reshuffle_each_iteration=True
+        )
+      worker_ds = worker_ds.batch(
+          batch_size=per_replica_bs,
+          deterministic=False,
+          drop_remainder=True,
+          num_parallel_calls=tf.data.AUTOTUNE,
+      )
+      worker_ds = worker_ds.map(
+          map_func=parse_example,
+          num_parallel_calls=tf.data.AUTOTUNE,
+          deterministic=False,
+      )
+      worker_ds = worker_ds.prefetch(prefetch_size)
+      worker_options = tf.data.Options()
+      return worker_ds.with_options(worker_options)
+
+    return strategy.distribute_datasets_from_function(
+        _tfrecord_dataset_fn, input_options
+    )
+
+  if is_train_or_tune:
+    file_list = tf.random.shuffle(file_list)
+
+  ds = tf.data.Dataset.from_tensor_slices(file_list)
+
   ds = ds.interleave(
       load_dataset,
       cycle_length=config.input_read_threads,
+      block_length=config.get('block_length', 64),
       num_parallel_calls=tf.data.AUTOTUNE,
       deterministic=False,
   )
 
-  ds = ds.repeat()
+  if mode != 'tune':
+    ds = ds.repeat()
 
   # Retrieve preprocess function
+  parse_batch_size = config.get('parse_batch_size', 64)
   parse_example = create_parse_example_fn(
       config,
       mode,
       input_shape,
   )
-
+  ds = ds.batch(parse_batch_size)
   ds = ds.map(
       map_func=parse_example,
       num_parallel_calls=tf.data.AUTOTUNE,
       deterministic=False,
   )
+  ds = ds.unbatch()
 
-  if is_training and config.shuffle_buffer_elements:
+  if is_train_or_tune and config.exclude_fallback_labeled:
+    # Filter out examples where FALLBACK_LABELED is set.
+    ds = ds.filter(
+        lambda image, label, weight, vtype, is_fb: tf.logical_not(is_fb)
+    )
+    # Strip the is_fallback flag so downstream sees the original 4-tuple.
+    ds = ds.map(
+        lambda image, label, weight, vtype, is_fb: (
+            image,
+            label,
+            weight,
+            vtype,
+        ),
+    )
+
+  if shuffle_examples:
     ds = ds.shuffle(
         config.shuffle_buffer_elements, reshuffle_each_iteration=True
     )
@@ -257,13 +477,100 @@ def input_fn(
       drop_remainder=True,
   )
 
-  # Prefetch overlaps in-feed with training
-  ds = ds.prefetch(tf.data.AUTOTUNE)
+  ds = ds.prefetch(prefetch_size)
+
+  options = tf.data.Options()
+  options.experimental_slack = True
+  ds = ds.with_options(options)
 
   # Distribute the dataset
   ds = strategy.experimental_distribute_dataset(ds)
 
   return ds
+
+
+def _get_num_examples(counts: Dict[str, Any], dataset_name: str) -> int:
+  """Extracts example count for dataset_name from counts dictionary."""
+  if dataset_name not in counts:
+    raise ValueError(
+        f'Number of examples not found for {dataset_name} in'
+        ' example_counts.json'
+    )
+  val = counts[dataset_name]
+  if isinstance(val, dict):
+    if 'count' not in val:
+      raise ValueError(
+          f'Expected "count" field in {dataset_name} dict in'
+          ' example_counts.json'
+      )
+    return int(val['count'])
+  return int(val)
+
+
+def _create_nf_dataset_config(
+    dataset_dirs: Union[str, List[str]],
+    dataset_name: str,
+    counts: Dict[str, Any],
+) -> deepvariant_pb2.DeepVariantDatasetConfig:
+  """Creates a DeepVariantDatasetConfig proto for config.dataset_dir."""
+  # This is used for make_examples_nf.
+  if isinstance(dataset_dirs, str):
+    dataset_dirs = [dataset_dirs]
+
+  config = deepvariant_pb2.DeepVariantDatasetConfig()
+  config.name = dataset_name
+  config.tfrecord_path = ','.join(
+      os.path.join(d, dataset_name, '*.tfrecord.gz') for d in dataset_dirs
+  )
+  config.num_examples = _get_num_examples(counts, dataset_name)
+  return config
+
+
+def read_nf_dataset_config(
+    dataset_dir: str,
+) -> Tuple[
+    deepvariant_pb2.DeepVariantDatasetConfig,
+    deepvariant_pb2.DeepVariantDatasetConfig,
+]:
+  """Returns the dataset config for the given dataset directory or directories.
+
+  Args:
+    dataset_dir: A directory path or a comma-separated list of directory paths
+      containing DeepVariant training datasets generated by make_examples_nf.
+    train_regions: Optional regions or .bed file path for training subset when
+    tune_regions: Optional regions or .bed file path for tuning subset when
+  """
+  dirs = [d.strip() for d in dataset_dir.split(',') if d.strip()]
+  if not dirs:
+    raise ValueError('dataset_dir must contain at least one directory path.')
+
+  combined_counts = {}
+  for d in dirs:
+    json_path = os.path.join(d, 'example_counts.json')
+    if not tf.io.gfile.exists(json_path):
+      raise ValueError(f'example_counts.json not found in {d}')
+
+    try:
+      with tf.io.gfile.GFile(json_path) as f:
+        counts = json.load(f)
+    except Exception as e:
+      raise ValueError(
+          f'Failed to load example_counts.json from {json_path}: {e}'
+      ) from e
+
+    for dataset_name in ('train', 'eval'):
+      combined_counts[dataset_name] = combined_counts.get(
+          dataset_name, 0
+      ) + _get_num_examples(counts, dataset_name)
+
+  train_dataset_config = _create_nf_dataset_config(
+      dirs, 'train', combined_counts
+  )
+  eval_dataset_config = _create_nf_dataset_config(dirs, 'eval', combined_counts)
+  # The 'eval' dataset is named 'tune' for historical reasons.
+  eval_dataset_config.name = 'tune'
+
+  return train_dataset_config, eval_dataset_config
 
 
 def read_dataset_config(dataset_config_filename):

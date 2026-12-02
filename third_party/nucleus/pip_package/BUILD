@@ -8,7 +8,6 @@ filegroup(
     data = [
         "//third_party:abseil_cpp.LICENSE",
         "//third_party:bazel.LICENSE",
-        "//third_party:clif.LICENSE",
         "//:LICENSE",
         "@htslib//:LICENSE",
         # The following dependencies contain LICENSE files, but

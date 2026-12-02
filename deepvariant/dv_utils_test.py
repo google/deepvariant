@@ -241,6 +241,19 @@ class MaybeCastImagesToBfloat16Test(parameterized.TestCase):
     casted_images = dv_utils.maybe_cast_images_to_bfloat16(images, config)
     self.assertEqual(casted_images.dtype, tf.uint8)
 
+  def test_preprocess_images_preserves_bfloat16(self):
+    images = tf.constant([0, 128, 255], dtype=tf.uint8)
+    images = tf.reshape(images, [1, 3])
+    config = ml_collections.ConfigDict()
+    config.use_mixed_precision = True
+    config.tpu_casts_images_to_bfloat16 = True
+    casted_images = dv_utils.maybe_cast_images_to_bfloat16(images, config)
+    preprocessed = dv_utils.preprocess_images(casted_images)
+    self.assertEqual(preprocessed.dtype, tf.bfloat16)
+    expected = tf.constant([-1.0, 0.0, 0.9921875], dtype=tf.bfloat16)
+    expected = tf.reshape(expected, [1, 3])
+    self.assertTrue(tf.reduce_all(tf.equal(preprocessed, expected)))
+
 
 if __name__ == '__main__':
   tf.config.run_functions_eagerly(True)

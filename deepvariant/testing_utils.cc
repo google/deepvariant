@@ -41,6 +41,9 @@
 #include "absl/log/check.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/read_struct.h"
+#include "third_party/nucleus/protos/cigar.pb.h"
+#include "third_party/nucleus/protos/position.pb.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/protos/struct.pb.h"
@@ -54,7 +57,6 @@ namespace deepvariant {
 
 using ContigInfo = nucleus::genomics::v1::ContigInfo;
 using ReferenceSequence = nucleus::genomics::v1::ReferenceSequence;
-using Range = nucleus::genomics::v1::Range;
 
 void CreateTestSeq(const std::string& name, const int pos_in_fasta,
                    const int range_start, const int range_end,
@@ -72,17 +74,37 @@ void CreateTestSeq(const std::string& name, const int pos_in_fasta,
   seq->set_bases(bases);
 }
 
-nucleus::genomics::v1::Read MakeRead(
-    const absl::string_view chr, const int start, const std::string& bases,
-    absl::Span<const std::string> cigar_elements,
-    const absl::string_view read_name, int hp_tag) {
-  nucleus::genomics::v1::Read read = nucleus::MakeRead(
+nucleus::ReadStruct MakeRead(const absl::string_view chr, const int start,
+                             const std::string& bases,
+                             absl::Span<const std::string> cigar_elements,
+                             const absl::string_view read_name, int hp_tag) {
+  nucleus::genomics::v1::Read proto_read = nucleus::MakeRead(
       std::string(chr), start, bases,
       std::vector<std::string>(cigar_elements.begin(), cigar_elements.end()));
-  read.set_fragment_name(std::string(read_name));
+
+  nucleus::ReadStruct read;
+  read.fragment_name = std::string(read_name);
+  read.aligned_sequence = proto_read.aligned_sequence();
+  read.aligned_quality = proto_read.aligned_quality();
+  read.has_alignment = proto_read.has_alignment();
+  if (read.has_alignment) {
+    read.alignment.position.reference_name =
+        proto_read.alignment().position().reference_name();
+    read.alignment.position.position =
+        proto_read.alignment().position().position();
+    read.alignment.position.reverse_strand =
+        proto_read.alignment().position().reverse_strand();
+    read.alignment.mapping_quality = proto_read.alignment().mapping_quality();
+    for (const auto& op : proto_read.alignment().cigar()) {
+      nucleus::CigarOp cu;
+      cu.operation = static_cast<nucleus::CigarOpType>(op.operation());
+      cu.operation_length = op.operation_length();
+      read.alignment.cigar.push_back(cu);
+    }
+  }
+
   if (hp_tag >= 0) {
-    auto hp_field = (*read.mutable_info())["HP"].add_values();
-    hp_field->set_int_value(hp_tag);
+    nucleus::SetReadStructInfoField("HP", hp_tag, &read);
   }
   return read;
 }
@@ -136,8 +158,7 @@ std::unique_ptr<ImageRow> MakeImageRow(
   return std::make_unique<ImageRow>(row);
 }
 
-PileupImageOptions MakeDefaultPileupImageOptions(int width,
-                                                 int height,
+PileupImageOptions MakeDefaultPileupImageOptions(int width, int height,
                                                  int ref_band_height) {
   PileupImageOptions options;
   options.set_reference_band_height(ref_band_height);
@@ -163,7 +184,6 @@ PileupImageOptions MakeDefaultPileupImageOptions(int width,
   options.set_min_non_zero_allele_frequency(0.00001);
   return options;
 }
-
 
 }  // namespace deepvariant
 }  // namespace genomics

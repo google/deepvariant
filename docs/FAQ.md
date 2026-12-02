@@ -263,6 +263,15 @@ want to inspect more closely.
 For an example, please see:
 https://github.com/google/deepvariant/issues/691#issuecomment-2014404465
 
+To look at one region without rerunning DeepVariant, you can also try
+[Inspector for DeepVariant](https://marianattestad.github.io/inspector-for-deepvariant/),
+an independent tool by Maria Nattestad. It runs DeepVariant in your browser and
+shows the reads before and after realignment, the pileup images, and the
+genotype probabilities. You can open your whole BAM and its index, and enter the
+position. Only that region is read, and your files stay on your computer. For a
+step-by-step example, see:
+https://github.com/google/deepvariant/issues/691#issuecomment-7291588013
+
 
 ## How are `AD` and `DP` values calculated?
 

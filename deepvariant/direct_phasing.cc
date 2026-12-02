@@ -35,6 +35,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <ostream>
 #include <sstream>
@@ -44,6 +45,7 @@
 #include <utility>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/algorithm/container.h"
 #include "absl/container/btree_map.h"
@@ -52,14 +54,13 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "boost/graph/graphviz.hpp"
 #include "third_party/nucleus/core/statusor.h"
-#include "third_party/nucleus/protos/struct.pb.h"
-#include "third_party/nucleus/protos/variants.pb.h"
-#include "third_party/nucleus/util/proto_ptr.h"
+#include "third_party/nucleus/io/read_struct.h"
 
 namespace learning {
 namespace genomics {
@@ -71,16 +72,94 @@ const int kNumOfPhases = 2;
 const float kMinMethylationThreshold = 0.4;
 const float kMaxMethylationThreshold = 0.6;
 
-std::string ReadKey(const nucleus::genomics::v1::Read& read) {
-  return absl::StrCat(read.fragment_name(), "/", read.read_number());
+namespace {
+
+void SortAndUnique(std::vector<ReadIndex>* reads) {
+  std::sort(reads->begin(), reads->end());
+  reads->erase(std::unique(reads->begin(), reads->end()), reads->end());
+}
+
+std::vector<ReadIndex> SetUnion(absl::Span<const ReadIndex> a,
+                                absl::Span<const ReadIndex> b) {
+  std::vector<ReadIndex> result;
+  result.reserve(a.size() + b.size());
+  std::set_union(a.begin(), a.end(), b.begin(), b.end(),
+                 std::back_inserter(result));
+  return result;
+}
+
+int UniqueReadCount(absl::Span<const ReadSupportStruct> read_support) {
+  absl::flat_hash_set<absl::string_view> seen;
+  seen.reserve(read_support.size());
+  for (const auto& item : read_support) {
+    seen.insert(item.read_name);
+  }
+  return static_cast<int>(seen.size());
+}
+
+}  // namespace
+
+std::string ReadKey(const nucleus::ReadStruct& read) {
+  return absl::StrCat(read.fragment_name, "/", read.read_number);
+}
+
+nucleus::StatusOr<std::vector<int>> DirectPhasing::PhaseFromCandidates(
+    absl::Span<const DeepVariantCallStruct* const> candidates,
+    absl::Span<const DeepVariantCallStruct* const> candidates_of_interest,
+    absl::Span<const nucleus::ReadStruct* const> reads,
+    absl::Span<const nucleus::ReadStruct* const> reads_of_interest) {
+  Clear();
+  absl::flat_hash_map<int, CandidateInfo>
+      candidates_of_interest_by_position;
+  for (const auto* candidate : candidates_of_interest) {
+    CHECK(candidate != nullptr);
+    candidates_of_interest_by_position[candidate->variant.start].ref_support =
+        UniqueReadCount(candidate->ref_support_ext);
+    for (const auto& allele : candidate->variant.alternate_bases) {
+      std::string real_allele =
+          NormalizeAllele(allele, candidate->variant.reference_bases);
+      candidates_of_interest_by_position[candidate->variant.start]
+          .alleles.push_back(real_allele);
+    }
+  }
+
+  allele_filter_fn_ = [candidates_of_interest_by_position](
+                            absl::string_view allele, int position) -> bool {
+    auto it = candidates_of_interest_by_position.find(position);
+    if (it == candidates_of_interest_by_position.end()) {
+      return false;
+    }
+    for (const auto& allele_ : it->second.alleles) {
+      if (allele == allele_) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  ref_allele_filter_fn_ = [candidates_of_interest_by_position](
+                                        int position) -> bool {
+    auto it = candidates_of_interest_by_position.find(position);
+    if (it == candidates_of_interest_by_position.end()) {
+      return true;
+    }
+    if (it->second.ref_support < kMinRefAlleleDepth) {
+      return false;
+    }
+    return true;
+  };
+  allow_indels_ = true;
+  auto result = PhaseReads(candidates, reads, reads_of_interest);
+  allow_indels_ = false;
+  return result;
 }
 
 nucleus::StatusOr<std::vector<int>> DirectPhasing::PhaseReads(
-    absl::Span<const DeepVariantCall> candidates,
-    absl::Span<const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>
-        reads) {
+    absl::Span<const DeepVariantCallStruct* const> candidates,
+    absl::Span<const nucleus::ReadStruct* const> reads,
+    absl::Span<const nucleus::ReadStruct* const> reads_of_interest) {
   // Build graph from candidates.
-  Build(candidates, reads);
+  Build(candidates, reads, reads_of_interest);
   // Iterate positions in order. Calculate the score for each combination of
   // allele pairs.
   for (int i = 0; i < positions_.size(); i++) {
@@ -99,7 +178,18 @@ nucleus::StatusOr<std::vector<int>> DirectPhasing::PhaseReads(
     // This is a simplified example showing how a broken path may still
     // need to be considered. In this case we will create extra edges
     // connecting T with C.
-    absl::btree_set<Edge> incoming_edges;
+    // Custom comparator using stable vertex/edge IDs instead of raw
+    // pointers, which vary across processes.
+    auto edge_cmp = [this](const Edge& a, const Edge& b) {
+      uint32_t a_src = graph_[a.m_source].id;
+      uint32_t b_src = graph_[b.m_source].id;
+      if (a_src != b_src) return a_src < b_src;
+      uint32_t a_tgt = graph_[a.m_target].id;
+      uint32_t b_tgt = graph_[b.m_target].id;
+      if (a_tgt != b_tgt) return a_tgt < b_tgt;
+      return graph_[a].id < graph_[b].id;
+    };
+    absl::btree_set<Edge, decltype(edge_cmp)> incoming_edges(edge_cmp);
     if (i > 0 &&
         HasAtLeastOneIncomingEdge(vertices_by_position_[positions_[i]])) {
       for (const auto& v : vertices_by_position_[positions_[i]]) {
@@ -119,11 +209,17 @@ nucleus::StatusOr<std::vector<int>> DirectPhasing::PhaseReads(
       continue;
     }
 
-    absl::btree_map<std::pair<std::string, std::string>, Edge> keyed_edges;
+    // Include source/target vertex IDs in the key so edges between
+    // different vertices that share the same base strings are not
+    // overwritten.
+    absl::btree_map<std::tuple<std::string, std::string, uint32_t, uint32_t>,
+                    Edge>
+        keyed_edges;
     for (const auto& edge : incoming_edges) {
       std::string edge_source = graph_[edge.m_source].allele_info.bases;
       std::string edge_target = graph_[edge.m_target].allele_info.bases;
-      keyed_edges[{edge_source, edge_target}] = edge;
+      keyed_edges[{edge_source, edge_target, graph_[edge.m_source].id,
+                   graph_[edge.m_target].id}] = edge;
     }
 
     // Enumerate all edge pairs
@@ -148,17 +244,18 @@ nucleus::StatusOr<std::vector<int>> DirectPhasing::PhaseReads(
         auto existing_score_it = scores_.find({to_1, to_2});
         // If the score for the given vertices does not exist then we create it.
         if (existing_score_it == scores_.end()) {
-          scores_[{to_1, to_2}] = score;
-        // If the score for the given vertices already exists then we update it.
+          scores_[{to_1, to_2}] = std::move(score);
+          // If the score for the given vertices already exists then we update
+          // it.
         } else if (existing_score_it->second.score < score.score) {
-          existing_score_it->second = score;
-        // If the existing score is the same then we try to distinguish two
-        // scores by comparing allele bases in "from" verteces.
+          existing_score_it->second = std::move(score);
+          // If the existing score is the same then we try to distinguish two
+          // scores by comparing allele bases in "from" verteces.
         } else if (existing_score_it->second.score == score.score) {
           if (CompareVertexPairByBases(score.from[0], score.from[1],
                                       existing_score_it->second.from[0],
                                        existing_score_it->second.from[1])) {
-            existing_score_it->second =  score;
+            existing_score_it->second = std::move(score);
           }
         }
       }  // for edge_2
@@ -197,7 +294,8 @@ bool DirectPhasing::HasAtLeastOneIncomingEdge(
 }
 
 bool DirectPhasing::AllScoresAreTheSame(
-    const absl::btree_map<std::pair<std::string, std::string>, Edge>&
+    const absl::btree_map<
+        std::tuple<std::string, std::string, uint32_t, uint32_t>, Edge>&
         keyed_edges) const {
   int min_score = std::numeric_limits<int>::max();
   int max_score = 0;
@@ -233,14 +331,19 @@ bool DirectPhasing::CompareVertexPairByBases(
   if (v2_1 == nullptr || v2_2 == nullptr) {
     return true;
   }
-  if (graph_[v1_1].allele_info.bases > graph_[v2_1].allele_info.bases) {
-    return true;
+  // Primary: compare phase 1 bases.
+  if (graph_[v1_1].allele_info.bases != graph_[v2_1].allele_info.bases) {
+    return graph_[v1_1].allele_info.bases > graph_[v2_1].allele_info.bases;
   }
-  if (graph_[v1_1].allele_info.bases < graph_[v2_1].allele_info.bases) {
-    return false;
-  } else {
+  // Secondary: compare phase 2 bases.
+  if (graph_[v1_2].allele_info.bases != graph_[v2_2].allele_info.bases) {
     return graph_[v1_2].allele_info.bases > graph_[v2_2].allele_info.bases;
   }
+  // Tertiary: compare stable vertex IDs for complete tie-breaking.
+  if (graph_[v1_1].id != graph_[v2_1].id) {
+    return graph_[v1_1].id > graph_[v2_1].id;
+  }
+  return graph_[v1_2].id > graph_[v2_2].id;
 }
 
 absl::flat_hash_map<DirectPhasing::VertexPair,
@@ -360,9 +463,6 @@ void DirectPhasing::AssignPhasesToVertices() {
         graph_[max_score_it->first.phase_1_vertex].allele_info.phase = 0;
         graph_[max_score_it->first.phase_2_vertex].allele_info.phase = 0;
         i--;
-        LOG(WARNING) << "Unexpected phasing score at position "
-            << graph_[max_score_it->first.phase_1_vertex].allele_info.position
-            << " with score " << max_score_it->second.score;
         break;
       }
       // Go to the next score.
@@ -389,7 +489,7 @@ void DirectPhasing::AssignPhasesToVertices() {
       i--;
     }
   }  // while all positions
-  if (prev_score != scores_.end()) {
+  if (prev_score != scores_.end() && max_score_it != scores_.end()) {
     graph_[max_score_it->first.phase_1_vertex]
         .allele_info.is_first_in_block = true;
     graph_[max_score_it->first.phase_2_vertex]
@@ -427,8 +527,7 @@ std::vector<PhasedVariant> DirectPhasing::GetPhasedVariants() const {
 }
 
 std::vector<int> DirectPhasing::AssignPhasesToReads(
-    absl::Span<const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>
-        reads) const {
+    absl::Span<const nucleus::ReadStruct* const> reads) const {
   // Assign phase reads
   // 1. For each read find all allele the read overlaps.
   // 2. Assign the phase to the read based on the majority phase of all
@@ -436,13 +535,14 @@ std::vector<int> DirectPhasing::AssignPhasesToReads(
   // Each read is assigned a phase (1,2) or 0 if phase cannot be determined.
   std::vector<int> phases(reads.size(), 0);
   for (int i = 0; i < reads.size(); i++) {
-    ReadIndex read_index = read_to_index_.at(ReadKey(*reads[i].p_));
+    ReadIndex read_index = read_to_index_.at(ReadKey(*reads[i]));
 
     // Calculate the number of alleles of each phase the read overlaps.
-    if (read_to_alleles_.contains(read_index)) {
+    auto it = read_to_alleles_.find(read_index);
+    if (it != read_to_alleles_.end()) {
       std::array<int, 3> read_phases = {0};
 
-      for (auto allele_support : read_to_alleles_.at(read_index)) {
+      for (const auto& allele_support : it->second) {
         const Vertex& v = allele_support.vertex;
         read_phases[graph_[v].allele_info.phase]++;
       }
@@ -463,36 +563,35 @@ std::vector<int> DirectPhasing::AssignPhasesToReads(
 }
 
 void DirectPhasing::InitializeReadMaps(
-    absl::Span<const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>
-        reads) {
+    absl::Span<const nucleus::ReadStruct* const> reads,
+    absl::Span<const nucleus::ReadStruct* const> reads_of_interest) {
   size_t index = 0;
   for (const auto& read : reads) {
-    read_to_index_[ReadKey(*read.p_)] = index;
-    index_to_read_name_[index] = read.p_->fragment_name();
+    read_to_index_[ReadKey(*read)] = index;
+    index_to_read_name_[index] = read->fragment_name;
+    index++;
+  }
+  for (const auto& read : reads_of_interest) {
+    read_to_index_[ReadKey(*read)] = index;
+    index_to_read_name_[index] = read->fragment_name;
     index++;
   }
 }
 
 // From <starting_score> we know the originating vertex. We need to find all the
 // reads that support a connection between originating vertex in
-// <starting_score> and a new <vertex>. In addition we count reads that start
-// at <vertex>.
-std::vector<absl::flat_hash_set<ReadIndex>> DirectPhasing::FindSupportingReads(
+// <starting_score> and a new <vertex>.
+std::vector<ReadIndex> DirectPhasing::FindSupportingReads(
     const Vertex& vertex, const Score& starting_score, int phase) const {
   CHECK_GE(phase, 0);
   CHECK_LT(phase, kNumOfPhases);
-  // Find all reads supporting <vertex> vertex
-  std::vector<absl::flat_hash_set<ReadIndex>> reads(2);
-  int num_first_alleles = 0;
-  for (const ReadSupportInfo& rs : graph_[vertex].allele_info.read_support) {
-    if (rs.is_first_allele) {
-      reads[1].insert(rs.read_index);
-      num_first_alleles++;
-    }
-    if (starting_score.read_support[phase].contains(rs.read_index)) {
-      reads[0].insert(rs.read_index);
-    }
-  }
+  const VertexInfo& vertex_info = graph_[vertex];
+  const std::vector<ReadIndex>& prev_reads = starting_score.read_support[phase];
+  std::vector<ReadIndex> reads;
+  reads.reserve(std::min(vertex_info.reads.size(), prev_reads.size()));
+  std::set_intersection(vertex_info.reads.begin(), vertex_info.reads.end(),
+                        prev_reads.begin(), prev_reads.end(),
+                        std::back_inserter(reads));
   return reads;
 }
 
@@ -503,42 +602,35 @@ DirectPhasing::Score DirectPhasing::CalculateScore(const Edge& edge1,
 
   // The function should not be called if preceding score does not exist.
   // TODO Replace with assert.
-  if (!scores_.contains({from_vertices[0], from_vertices[1]})) {
+  auto prev_it = scores_.find({from_vertices[0], from_vertices[1]});
+  if (prev_it == scores_.end()) {
     return Score();
   }
 
   // Getting a preceding score.
-  const Score& prev_score = scores_.at({from_vertices[0], from_vertices[1]});
+  const Score& prev_score = prev_it->second;
 
   // Get all reads that support a given path. There are two sets of reads that
   // support each phase. The first set is reads that overlap previous vertex and
   // current vertex. The second set is reads that start at current vertex.
-  std::vector<std::vector<absl::flat_hash_set<ReadIndex>>>
-      supporting_reads_by_phase(kNumOfPhases);
+  std::array<std::vector<ReadIndex>, kNumOfPhases> supporting_reads_by_phase;
   for (int phase = 0; phase < kNumOfPhases; phase++) {
     supporting_reads_by_phase[phase] =
         FindSupportingReads(to_vertices[phase], prev_score, phase);
   }
 
-  absl::flat_hash_set<ReadIndex> all_supporting_reads;
-  absl::flat_hash_set<ReadIndex> all_first_allele_reads;
-  for (int phase = 0; phase < kNumOfPhases; phase++) {
-    all_supporting_reads.insert(supporting_reads_by_phase[phase][0].begin(),
-                                supporting_reads_by_phase[phase][0].end());
-    all_first_allele_reads.insert(supporting_reads_by_phase[phase][1].begin(),
-                                  supporting_reads_by_phase[phase][1].end());
-  }
+  std::vector<ReadIndex> all_supporting_reads =
+      SetUnion(supporting_reads_by_phase[0], supporting_reads_by_phase[1]);
+  std::vector<ReadIndex> all_first_allele_reads = SetUnion(
+      graph_[to_vertices[0]].first_reads, graph_[to_vertices[1]].first_reads);
 
-  std::vector<absl::flat_hash_set<ReadIndex>> read_support_by_phase(
-      kNumOfPhases);
+  std::array<std::vector<ReadIndex>, kNumOfPhases> read_support_by_phase;
   for (int phase = 0; phase < kNumOfPhases; phase++) {
     // First set is reads that overlap previous vertex and current vertex.
     // Second set is reads that start at current vertex.
-    for (int i = 0; i < 2; i++) {
-      read_support_by_phase[phase].insert(
-          supporting_reads_by_phase[phase][i].begin(),
-          supporting_reads_by_phase[phase][i].end());
-    }
+    read_support_by_phase[phase] =
+        SetUnion(supporting_reads_by_phase[phase],
+                 graph_[to_vertices[phase]].first_reads);
   }
   // New score is old score + number of all supporting reads.
   // Reads that start at the new vertex are worth half as much as reads that
@@ -548,14 +640,14 @@ DirectPhasing::Score DirectPhasing::CalculateScore(const Edge& edge1,
               all_first_allele_reads.size() / 2;
   // At least 2 reads overlapping previous vertex and current vertex are
   // required for each pase.
-  if (supporting_reads_by_phase[0][0].size() < 2 &&
-      supporting_reads_by_phase[1][0].size() < 2) {
+  if (supporting_reads_by_phase[0].size() < 2 &&
+      supporting_reads_by_phase[1].size() < 2) {
     score = prev_score.score;
   }
-  return Score{
-      .score = score,
-      .from = {from_vertices[0], from_vertices[1]},
-      .read_support = {read_support_by_phase[0], read_support_by_phase[1]}};
+  return Score{.score = score,
+               .from = {from_vertices[0], from_vertices[1]},
+               .read_support = {std::move(read_support_by_phase[0]),
+                                std::move(read_support_by_phase[1])}};
 }
 
 void DirectPhasing::UpdateStartingScore(const std::vector<Vertex>& verts) {
@@ -572,14 +664,8 @@ void DirectPhasing::UpdateStartingScore(const std::vector<Vertex>& verts) {
     for (int j = i; j < verts.size(); j++) {
       const auto& v1 = verts[i];
       const auto& v2 = verts[j];
-      absl::flat_hash_set<ReadIndex> cur1_support;
-      for (auto rs : graph_[v1].allele_info.read_support) {
-        cur1_support.insert(rs.read_index);
-      }
-      absl::flat_hash_set<ReadIndex> cur2_support;
-      for (auto rs : graph_[v2].allele_info.read_support) {
-        cur2_support.insert(rs.read_index);
-      }
+      const std::vector<ReadIndex>& cur1_support = graph_[v1].reads;
+      const std::vector<ReadIndex>& cur2_support = graph_[v2].reads;
       // Score equals the total number of unique supporting reads. If candidate
       // is heterozygous then supporting reads are disjoint sets. If candidate
       // is homozygous then supporting reads are equal sets. With that in mind
@@ -595,17 +681,38 @@ void DirectPhasing::UpdateStartingScore(const std::vector<Vertex>& verts) {
   }
 }
 
-std::vector<ReadSupportInfo> DirectPhasing::ReadSupportFromProto(
-    const google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport>& read_support)
-    const {
+std::string DirectPhasing::NormalizeAllele(absl::string_view allele,
+                                           absl::string_view ref_bases) const {
+  // Allele bases between samples may be represented differently. For
+  // example, deletion may be represented as "AAAA->AA" in one sample and
+  // "AAA->A" in another. In that case we need to represent the allele in
+  // a consistent way. We also need to be able to distinguish between
+  // insertions and deletions. We do this by prepending the allele with "+"
+  // or "-" sign.
+  std::string normalized = std::string(allele);
+  if (allele.length() > ref_bases.length()) {  // INS
+    normalized = "+";
+    normalized.append(allele.substr(ref_bases.length()));
+  } else if (allele.length() < ref_bases.length()) {  // DEL
+    normalized = "-";
+    normalized.append(ref_bases.substr(allele.length()));
+  }
+  return normalized;
+}
+
+std::vector<ReadSupportInfo> DirectPhasing::ReadSupportFromStruct(
+    absl::Span<const ReadSupportStruct> read_support) const {
   std::vector<ReadSupportInfo> read_support_infos;
   read_support_infos.reserve(read_support.size());
+  absl::flat_hash_set<int> seen_read_indices;
+  seen_read_indices.reserve(read_support.size());
   for (const auto& read_support_item : read_support) {
-    auto it = read_to_index_.find(read_support_item.read_name());
-    if (it != read_to_index_.end() && !read_support_item.is_low_quality()) {
-      read_support_infos.push_back(ReadSupportInfo{
-          .read_index = it->second,
-          .is_low_quality = read_support_item.is_low_quality()});
+    auto it = read_to_index_.find(read_support_item.read_name);
+    if (it != read_to_index_.end() && !read_support_item.is_low_quality &&
+        seen_read_indices.insert(it->second).second) {
+      read_support_infos.push_back(
+          ReadSupportInfo{.read_index = it->second,
+                          .is_low_quality = read_support_item.is_low_quality});
     }
   }
   return read_support_infos;
@@ -613,12 +720,17 @@ std::vector<ReadSupportInfo> DirectPhasing::ReadSupportFromProto(
 
 DirectPhasing::Vertex DirectPhasing::AddVertex(
     int64_t position, AlleleType allele_type, absl::string_view bases,
-    const google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport>& reads) {
+    absl::string_view normalized_allele,
+    absl::Span<const ReadSupportStruct> reads) {
   Vertex v = boost::add_vertex(
-      VertexInfo{AlleleInfo{.type = allele_type,
-                            .position = position,
-                            .bases = std::string(bases),
-                            .read_support = ReadSupportFromProto(reads)}},
+      VertexInfo{
+          .allele_info =
+              AlleleInfo{.type = allele_type,
+                         .position = position,
+                         .bases = std::string(bases),
+                         .normalized_allele = std::string(normalized_allele),
+                         .read_support = ReadSupportFromStruct(reads)},
+          .id = next_vertex_id_++},
       graph_);
   return v;
 }
@@ -631,7 +743,8 @@ DirectPhasing::Edge DirectPhasing::AddEdge(const Vertex& in_vertex,
   std::tie(edge, was_present) = boost::edge(in_vertex, out_vertex, graph_);
   if (!was_present) {
     std::tie(edge, std::ignore) =
-        boost::add_edge(in_vertex, out_vertex, EdgeInfo{0}, graph_);
+        boost::add_edge(in_vertex, out_vertex, EdgeInfo{0, next_edge_id_++},
+                        graph_);
   }
   EdgeInfo& ei = graph_[edge];
   ei.weight += weight;
@@ -648,9 +761,11 @@ DirectPhasing::Edge DirectPhasing::AddEdge(const Vertex& in_vertex,
 }
 
 void DirectPhasing::UpdateReadToAllelesMap(const Vertex& v) {
-  vertices_by_position_[graph_[v].allele_info.position].push_back(v);
+  VertexInfo& vertex_info = graph_[v];
+  vertices_by_position_[vertex_info.allele_info.position].push_back(v);
 
-  for (auto& read_support_info : graph_[v].allele_info.read_support) {
+  vertex_info.reads.reserve(vertex_info.allele_info.read_support.size());
+  for (auto& read_support_info : vertex_info.allele_info.read_support) {
     bool is_first = (read_to_alleles_.find(read_support_info.read_index) ==
                      read_to_alleles_.end());
     read_support_info.is_first_allele = is_first;
@@ -662,106 +777,99 @@ void DirectPhasing::UpdateReadToAllelesMap(const Vertex& v) {
                           .is_low_quality = read_support_info.is_low_quality,
                           .is_first_allele = is_first,
                       }});
+    vertex_info.reads.push_back(read_support_info.read_index);
+    if (is_first) {
+      vertex_info.first_reads.push_back(read_support_info.read_index);
+    }
   }
+  SortAndUnique(&vertex_info.reads);
+  SortAndUnique(&vertex_info.first_reads);
 }
 
-void DirectPhasing::AddMethylatedRefCandidate(
-    const DeepVariantCall& candidate) {
+bool DirectPhasing::AddMethylatedRefCandidate(
+    const DeepVariantCallStruct& candidate) {
   // Retrieve REF supporting reads.
-  const google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport>& ref_reads =
-      candidate.ref_support_ext().read_infos();
+  const std::vector<ReadSupportStruct>& ref_reads = candidate.ref_support_ext;
 
-  google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport> methyl_reads;
-  google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport> unmethyl_reads;
+  std::vector<ReadSupportStruct> methyl_reads;
+  std::vector<ReadSupportStruct> unmethyl_reads;
 
   // Extract MF from INFO fields.
-  float ref_methylation = 0.0;
-  if (candidate.variant().calls_size() > 0) {
-    auto mf_it = candidate.variant().calls(0).info().find("MF");
-    if (mf_it != candidate.variant().calls(0).info().end() &&
-        !mf_it->second.values().empty()) {
-      ref_methylation = mf_it->second.values(0).number_value();
+  float ref_methylation = 0.0f;
+  if (!candidate.variant.calls.empty()) {
+    auto mf_it = candidate.variant.calls[0].info.find("MF");
+    if (mf_it != candidate.variant.calls[0].info.end() &&
+        !mf_it->second.empty()) {
+      if (!absl::SimpleAtof(mf_it->second[0], &ref_methylation)) {
+        ref_methylation = 0.0f;
+      }
     }
   }
 
   // Keep only potentially heterozygous methylation sites.
   if (ref_methylation <= kMinMethylationThreshold ||
       ref_methylation >= kMaxMethylationThreshold) {
-    return;
+    return false;
   }
 
   // Separate methylated and unmethylated REF reads.
   for (const auto& read : ref_reads) {
-    if (read.is_methylated()) {
-      *methyl_reads.Add() = read;
+    if (read.is_methylated) {
+      methyl_reads.push_back(read);
     } else {
-      *unmethyl_reads.Add() = read;
+      unmethyl_reads.push_back(read);
     }
   }
 
-  std::vector<DeepVariantCall_ReadSupport> methyl_reads_vec(
-      methyl_reads.begin(), methyl_reads.end());
-  std::vector<DeepVariantCall_ReadSupport> unmethyl_reads_vec(
-      unmethyl_reads.begin(), unmethyl_reads.end());
-
-  std::sort(methyl_reads_vec.begin(), methyl_reads_vec.end(),
-            [](const DeepVariantCall_ReadSupport& a,
-               const DeepVariantCall_ReadSupport& b) {
-              return a.read_name() < b.read_name();
+  std::sort(methyl_reads.begin(), methyl_reads.end(),
+            [](const ReadSupportStruct& a, const ReadSupportStruct& b) {
+              return a.read_name < b.read_name;
             });
 
-  std::sort(unmethyl_reads_vec.begin(), unmethyl_reads_vec.end(),
-            [](const DeepVariantCall_ReadSupport& a,
-               const DeepVariantCall_ReadSupport& b) {
-              return a.read_name() < b.read_name();
+  std::sort(unmethyl_reads.begin(), unmethyl_reads.end(),
+            [](const ReadSupportStruct& a, const ReadSupportStruct& b) {
+              return a.read_name < b.read_name;
             });
 
   // Add methylated REF reads.
   // Represent methylation state as "M" (methylated) and "U" (unmethylated),
   // analogous to how alleles are encoded.
+  bool candidate_added = false;
   if (!methyl_reads.empty()) {
-    UpdateReadToAllelesMap(AddVertex(candidate.variant().start(),
-                                     AlleleType::REFERENCE, "M",
+    UpdateReadToAllelesMap(AddVertex(candidate.variant.start,
+                                     AlleleType::REFERENCE, "M", "M",
                                      methyl_reads));
+    candidate_added = true;
   }
 
   // Add unmethylated REF reads.
   if (!unmethyl_reads.empty()) {
-    UpdateReadToAllelesMap(AddVertex(candidate.variant().start(),
-                                     AlleleType::REFERENCE, "U",
+    UpdateReadToAllelesMap(AddVertex(candidate.variant.start,
+                                     AlleleType::REFERENCE, "U", "U",
                                      unmethyl_reads));
+    candidate_added = true;
   }
+  return candidate_added;
 }
 
-void DirectPhasing::AddCandidate(const DeepVariantCall& candidate) {
-  // Rreference sites are included as candidates in
+bool DirectPhasing::AddCandidate(const DeepVariantCallStruct& candidate) {
+  // Reference sites are included as candidates in
   // CallVariantPosition() only if they have methylated reads.
   // This check for reference site (i.e., the alternate
   // base is ".") helps identify positions where we need to perform phasing for
   // reference sites with methylation-specific signals separately.
-  bool is_ref_site = candidate.variant().alternate_bases().size() == 1 &&
-                     candidate.variant().alternate_bases(0) == ".";
+  bool is_ref_site = candidate.variant.alternate_bases.size() == 1 &&
+                     candidate.variant.alternate_bases[0] == ".";
 
   if (is_ref_site) {
-    AddMethylatedRefCandidate(candidate);
-    return;
-  }
-
-  // Add REF if it has read support.
-  const google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport>& ref_reads =
-      candidate.ref_support_ext().read_infos();
-  // Add REF allele.
-  if (ref_reads.size() >= kMinRefAlleleDepth) {
-    UpdateReadToAllelesMap(AddVertex(candidate.variant().start(),
-                                     AlleleType::REFERENCE, kRef, ref_reads));
+    return AddMethylatedRefCandidate(candidate);
   }
 
   // Add alt alleles.
-  // using AlleleSupportItem =
-  //     std::pair<std::string, DeepVariantCall_SupportingReadsExt>;
   struct AlleleSupportItem {
     std::string allele;
-    DeepVariantCall_SupportingReadsExt read_support;
+    std::string real_allele;
+    const std::vector<ReadSupportStruct>* read_support;
     bool operator < (const AlleleSupportItem& other) const {
       return allele < other.allele;
     }
@@ -771,45 +879,69 @@ void DirectPhasing::AddCandidate(const DeepVariantCall& candidate) {
   // Without it alleles order (and therefore phase assignment)
   // is random, but phasing is still correct.
   absl::btree_set<AlleleSupportItem> alleles;
-  for (const auto& [allele, read_support] : candidate.allele_support_ext()) {
-    if (allele != kUncalledAllele) {
-      alleles.insert(AlleleSupportItem({allele, read_support}));
+  for (const auto& [allele, read_support] : candidate.allele_support_ext) {
+    std::string real_allele =
+        NormalizeAllele(allele, candidate.variant.reference_bases);
+    if (allele != kUncalledAllele &&
+        AlleleFilter(real_allele, candidate.variant.start)) {
+      alleles.insert(AlleleSupportItem{allele, real_allele, &read_support});
     }
   }
 
-  for (const auto& allele_support : alleles) {
-    UpdateReadToAllelesMap(AddVertex(
-        candidate.variant().start(),
-        AlleleTypeFromCandidate(allele_support.allele, candidate),
-        allele_support.allele, allele_support.read_support.read_infos()));
+  const std::vector<ReadSupportStruct>& ref_reads = candidate.ref_support_ext;
+  const int unique_ref_reads = UniqueReadCount(ref_reads);
+
+  // Node is created if there are multiple alleles or one allele and enough
+  // ref support for ref allele.
+  if (alleles.size() > 1 ||
+      (alleles.size() == 1 && unique_ref_reads >= kMinRefAlleleDepth)) {
+    // Add REF if it has read support.
+    if (RefAlleleFilter(candidate.variant.start) &&
+        unique_ref_reads >= kMinRefAlleleDepth) {
+      UpdateReadToAllelesMap(AddVertex(candidate.variant.start,
+                                       AlleleType::REFERENCE, kRef, kRef,
+                                       ref_reads));
+    }
+
+    for (const auto& allele_support : alleles) {
+      UpdateReadToAllelesMap(
+          AddVertex(candidate.variant.start,
+                    AlleleTypeFromCandidate(allele_support.allele, candidate),
+                    allele_support.allele, allele_support.real_allele,
+                    *allele_support.read_support));
+    }
+    return true;
   }
+  return false;
 }
 
 // Filters out all homozygous candidates and candidates containing indels.
-bool CandidateFilter(const DeepVariantCall& candidate, uint32_t* indel_end)  {
+bool CandidateFilter(const DeepVariantCallStruct& candidate,
+                     uint32_t* indel_end, bool allow_indels) {
   // If there is only one allele and not enough support for the ref then
   // empirically we can consider this candidate homozygous.
   const int num_called_alleles = absl::c_count_if(
-      candidate.allele_support_ext(),
+      candidate.allele_support_ext,
       [](const auto& p) { return p.first != kUncalledAllele; });
 
   if (num_called_alleles <= 1 &&
-       candidate.ref_support_ext().read_infos_size() < kMinRefAlleleDepth) {
+      UniqueReadCount(candidate.ref_support_ext) < kMinRefAlleleDepth) {
     return false;
   }
   // The test filters out all candidates containing indels.
-  for (const auto& [allele, read_support] : candidate.allele_support_ext()) {
+  for (const auto& [allele, read_support] : candidate.allele_support_ext) {
     if (allele == kUncalledAllele) {
       continue;
     }
     // Allele must not be overlapped by an INDEL and allele has to be a SNP.
-    if (candidate.variant().end() <= *indel_end
-        || allele.size() != candidate.variant().end()
-                            - candidate.variant().start()) {
-      if (*indel_end < candidate.variant().end()) {
-        *indel_end = candidate.variant().end();
+    if (!allow_indels) {
+      if (candidate.variant.end <= *indel_end ||
+          allele.size() != candidate.variant.end - candidate.variant.start) {
+        if (*indel_end < candidate.variant.end) {
+          *indel_end = candidate.variant.end;
+        }
+        return false;
       }
-      return false;
     }
   }
   return true;
@@ -824,6 +956,8 @@ void DirectPhasing::Clear() {
   read_to_alleles_.clear();
   read_to_index_.clear();
   graph_.clear();
+  next_vertex_id_ = 0;
+  next_edge_id_ = 0;
 }
 
 // Iterate through all candidates in the region. For each potentially
@@ -831,25 +965,26 @@ void DirectPhasing::Clear() {
 // allele. Candidate is heterozygous if there is a ref allele, or there are
 // multiple distinctive alt alleles.
 void DirectPhasing::Build(
-    absl::Span<const DeepVariantCall> candidates,
-    absl::Span<const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>
-        reads) {
+    absl::Span<const DeepVariantCallStruct* const> candidates,
+    absl::Span<const nucleus::ReadStruct* const> reads,
+    absl::Span<const nucleus::ReadStruct* const> reads_of_interest) {
   Clear();
-  InitializeReadMaps(reads);
+  InitializeReadMaps(reads, reads_of_interest);
 
   // Iterate all candidates and create graph nodes.
   // It is assumed that candidates are processed in the position order.
   uint32_t indel_end = 0;
   for (int i = 0; i < candidates.size(); i++) {
-    const auto& candidate = candidates[i];
+    CHECK(candidates[i] != nullptr);
+    const auto& candidate = *candidates[i];
     if (i > 0) {
-      CHECK_LT(candidates[i - 1].variant().start(),
-               candidate.variant().start());
+      CHECK_LT(candidates[i - 1]->variant.start, candidate.variant.start);
     }
-    if (CandidateFilter(candidate, &indel_end)) {
-      AddCandidate(candidate);
-      // Keep an ordered vector of positions.
-      positions_.push_back(candidate.variant().start());
+    if (CandidateFilter(candidate, &indel_end, allow_indels_)) {
+      if (AddCandidate(candidate)) {
+        // Keep an ordered vector of positions.
+        positions_.push_back(candidate.variant.start);
+      }
     }
   }  // for candidates
 
@@ -867,12 +1002,16 @@ void DirectPhasing::Build(
       }
       CHECK(prev_allele_support.is_set);
       auto pos_it =
-          std::find(positions_.begin(), positions_.end(),
-                    graph_[allele_support.vertex].allele_info.position);
+          std::lower_bound(positions_.begin(), positions_.end(),
+                           graph_[allele_support.vertex].allele_info.position);
+      if (pos_it == positions_.begin()) {
+        prev_allele_support = allele_support;
+        continue;
+      }
       int prev_pos = *(--pos_it);
       int prev_allele_pos =
           graph_[prev_allele_support.vertex].allele_info.position;
-      if (pos_it == positions_.begin() || prev_pos == prev_allele_pos) {
+      if (prev_pos == prev_allele_pos) {
         AddEdge(prev_allele_support.vertex,
                 prev_allele_support.read_support.is_low_quality,
                 allele_support.vertex,
@@ -902,37 +1041,23 @@ void DirectPhasing::RebuildIndexMap() {
 
 // Helper functions.
 AlleleType AlleleTypeFromCandidate(std::string_view bases,
-                                   const DeepVariantCall& candidate) {
-  if (bases.size() > candidate.variant().end() - candidate.variant().start()) {
+                                   const DeepVariantCallStruct& candidate) {
+  if (bases.size() > candidate.variant.end - candidate.variant.start) {
     return AlleleType::INSERTION;
   }
-  if (bases.size() < candidate.variant().end() - candidate.variant().start()) {
+  if (bases.size() < candidate.variant.end - candidate.variant.start) {
     return AlleleType::DELETION;
   }
-  if (bases.size() == candidate.variant().end() - candidate.variant().start()) {
+  if (bases.size() == candidate.variant.end - candidate.variant.start) {
     return AlleleType::SUBSTITUTION;
   }
   return AlleleType::UNSPECIFIED;
 }
 
-int NumOfSubstitutionAlleles(const DeepVariantCall& candidate) {
+int NumOfIndelAlleles(const DeepVariantCallStruct& candidate) {
   return std::count_if(
-      candidate.allele_support_ext().begin(),
-      candidate.allele_support_ext().end(),
-      [candidate](
-          std::pair<std::string, DeepVariantCall_SupportingReadsExt> it) {
-        return (it.first != kUncalledAllele &&
-                AlleleTypeFromCandidate(it.first, candidate) ==
-                    AlleleType::SUBSTITUTION);
-      });
-}
-
-int NumOfIndelAlleles(const DeepVariantCall& candidate) {
-  return std::count_if(
-      candidate.allele_support_ext().begin(),
-      candidate.allele_support_ext().end(),
-      [candidate](
-          std::pair<std::string, DeepVariantCall_SupportingReadsExt> it) {
+      candidate.allele_support_ext.begin(), candidate.allele_support_ext.end(),
+      [&candidate](const auto& it) {
         return (it.first != kUncalledAllele &&
                 (AlleleTypeFromCandidate(it.first, candidate) ==
                      AlleleType::DELETION ||
@@ -941,14 +1066,14 @@ int NumOfIndelAlleles(const DeepVariantCall& candidate) {
       });
 }
 
-int SubstitutionAllelesDepth(const DeepVariantCall& candidate) {
+int SubstitutionAllelesDepth(const DeepVariantCallStruct& candidate) {
   int count = 0;
-  for (const auto& allele_info_it : candidate.allele_support_ext()) {
+  for (const auto& allele_info_it : candidate.allele_support_ext) {
     if (allele_info_it.first != kUncalledAllele &&
         AlleleTypeFromCandidate(allele_info_it.first, candidate) ==
             AlleleType::SUBSTITUTION) {
       // TODO Low quality reads are included here. To be verified.
-      count += allele_info_it.second.read_infos_size();
+      count += UniqueReadCount(allele_info_it.second);
     }
   }
   return count;

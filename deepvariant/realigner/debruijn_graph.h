@@ -42,6 +42,7 @@
 #include "absl/types/span.h"
 #include "boost/graph/adjacency_list.hpp"
 #include "boost/graph/graph_traits.hpp"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/util/proto_ptr.h"
@@ -61,15 +62,14 @@ struct EdgeInfo {
   bool is_ref;  // True iff this edge is reflected by the reference sequence.
 };
 
-
 class DeBruijnGraph {
  private:
-  using BoostGraph = boost::adjacency_list<
-    boost::setS,            // Out edge list type.
-    boost::listS,           // Vertex list type.
-    boost::bidirectionalS,  // Directed graph.
-    VertexInfo,             // Vertex label.
-    EdgeInfo>;              // Edge label.
+  using BoostGraph =
+      boost::adjacency_list<boost::setS,            // Out edge list type.
+                            boost::listS,           // Vertex list type.
+                            boost::bidirectionalS,  // Directed graph.
+                            VertexInfo,             // Vertex label.
+                            EdgeInfo>;              // Edge label.
 
   using VertexIterator = boost::graph_traits<BoostGraph>::vertex_iterator;
   using EdgeIterator = boost::graph_traits<BoostGraph>::edge_iterator;
@@ -106,12 +106,9 @@ class DeBruijnGraph {
   // Private constructor.  Public interface via factory only allows access to
   // acyclic DeBruijn graphs.  Argument `k` is used to construct the graph;
   // filtering settings are taken from options.
-  DeBruijnGraph(
-      absl::string_view ref,
-      absl::Span<
-          const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>
-          reads,
-      const Options& options, int k);
+  DeBruijnGraph(absl::string_view ref,
+                absl::Span<const nucleus::ReadStruct* const> reads,
+                const Options& options, int k);
 
   // Add edge, implicitly adding the vertices if needed.  If such an edge is
   // already present, we merely increment its weight to reflect its "multiedge"
@@ -132,7 +129,7 @@ class DeBruijnGraph {
 
   // Add all the edges implied by the given read (and according to our edge
   // filtering criteria).
-  void AddEdgesForRead(const nucleus::genomics::v1::Read& read);
+  void AddEdgesForRead(const nucleus::ReadStruct& read);
 
   // Returns candidate haplotype paths through the graph.  If more that
   // options.max_num_paths paths are found, this will return an empty vector.
@@ -141,6 +138,11 @@ class DeBruijnGraph {
   // Returns the string traced by a path through the graph.
   string HaplotypeForPath(const Path& path) const;
 
+ public:
+  // Collapses straight paths in the graph. A straight path is a sequence of
+  // vertices where each internal vertex has in-degree 1 and out-degree 1.
+  void Collapse();
+
   // Removes low weight non-ref edges from the graph.
   void Prune();
 
@@ -148,7 +150,6 @@ class DeBruijnGraph {
   // in-degree and zero out-degree).
   void PruneLite();
 
- public:
   // We attempt to build acyclic graphs with increasing kmer size until we
   // achieve an acyclic graph---kmer size starts with options.min_k and goes
   // linearly up to options.max_k, stepping by options.step_k.  If we are able
@@ -156,14 +157,13 @@ class DeBruijnGraph {
   // otherwise we return nullptr.
   static std::unique_ptr<DeBruijnGraph> Build(
       absl::string_view ref,
-      const std::vector<
-          nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>& reads,
+      const std::vector<const nucleus::ReadStruct*>& reads,
       const Options& options);
 
   // Gets all the candidate haplotypes defined by paths through the graph.  If
   // more than options.max_num_paths() haplotypes are identified, returns an
   // empty vector, to preempt excessive computation.
-  std::vector<string> CandidateHaplotypes() const;
+  std::vector<string> CandidateHaplotypes(int min_haplotype_len = 0) const;
 
   // Gets a GraphViz representation of the graph.
   string GraphViz() const;
@@ -183,7 +183,6 @@ class DeBruijnGraph {
   absl::flat_hash_map<absl::string_view, Vertex> kmer_to_vertex_;
   RawVertexIndexMap vertex_index_map_;
 };
-
 
 }  // namespace deepvariant
 }  // namespace genomics

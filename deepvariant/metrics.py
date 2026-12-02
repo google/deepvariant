@@ -40,6 +40,7 @@ class MetricSubset(enum.Enum):
 
 
 class F1ScorePerClass(tf.keras.metrics.F1Score):
+
   """Reports F1 Score for a target class."""
 
   def __init__(self, target_class: int, name: str):
@@ -50,13 +51,29 @@ class F1ScorePerClass(tf.keras.metrics.F1Score):
     return super().result()[self.target_class]
 
 
+def create_lite_metrics(
+    config: ml_collections.ConfigDict | None = None,
+) -> list[tf.keras.metrics.Metric]:
+  del config  # Unused.
+  return [
+      tf.keras.metrics.CategoricalAccuracy(name='categorical_accuracy'),
+      tf.keras.metrics.Mean(name='loss'),
+  ]
+
+
 def create_metrics(
     config: ml_collections.ConfigDict,
 ) -> list[tf.keras.metrics.Metric]:
+  """Creates training/tuning evaluation metrics for model evaluation."""
   metrics = create_full_metrics()
-  if config.include_snp_indel_metrics:
-    metrics.extend(create_limited_metrics(MetricSubset.SNP))
-    metrics.extend(create_limited_metrics(MetricSubset.INDEL))
+  is_somatic = config.get('is_somatic', False)
+  if config.get('include_snp_indel_metrics', True):
+    metrics.extend(
+        create_limited_metrics(MetricSubset.SNP, is_somatic=is_somatic)
+    )
+    metrics.extend(
+        create_limited_metrics(MetricSubset.INDEL, is_somatic=is_somatic)
+    )
   # Leave mean loss as the last metric as it is updated differently.
   metrics.append(tf.keras.metrics.Mean(name='loss'))
   return metrics
@@ -91,11 +108,13 @@ def create_full_metrics() -> list[tf.keras.metrics.Metric]:
 
 def create_limited_metrics(
     metric_subset: MetricSubset,
+    is_somatic: bool = False,
 ) -> list[tf.keras.metrics.Metric]:
+  """Creates subset-specific evaluation metrics (e.g. SNP or Indel)."""
   metric_name_suffix = (
       '' if metric_subset == MetricSubset.ALL else f'_{metric_subset.value}'
   )
-  return [
+  metrics = [
       tf.keras.metrics.CategoricalAccuracy(
           name=f'categorical_accuracy{metric_name_suffix}'
       ),
@@ -104,3 +123,38 @@ def create_limited_metrics(
           name=f'f1_weighted{metric_name_suffix}',
       ),
   ]
+  if is_somatic:
+    metrics.append(
+        F1ScorePerClass(
+            target_class=2,
+            name=f'f1_homalt{metric_name_suffix}',
+        )
+    )
+  return metrics
+
+
+def add_somatic_metrics(
+    metrics_dict: dict[str, float],
+    prefix: str,
+    is_somatic: bool,
+) -> dict[str, float]:
+  """Adds somatic metrics such as f1_homalt_snp_indel_macro to metrics_dict.
+
+  Note: With few somatic INDELs in small validation sets, f1_homalt_indel can
+  be noisy (or 0 when none are present), which can make the macro average jumpy
+  when used as best_checkpoint_metric for early stopping.
+
+  Args:
+    metrics_dict: Dictionary of evaluated metric name to scalar value.
+    prefix: Metric prefix (e.g., 'tune' or 'train').
+    is_somatic: Whether the configuration is for a somatic model.
+
+  Returns:
+    The updated metrics_dict with derived metrics added in-place.
+  """
+  snp, indel = f'{prefix}/f1_homalt_snp', f'{prefix}/f1_homalt_indel'
+  if is_somatic and snp in metrics_dict and indel in metrics_dict:
+    metrics_dict[f'{prefix}/f1_homalt_snp_indel_macro'] = 0.5 * (
+        metrics_dict[snp] + metrics_dict[indel]
+    )
+  return metrics_dict

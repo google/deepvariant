@@ -61,13 +61,13 @@ import enum
 import heapq
 import itertools
 import operator
+import time
 
 from absl import logging
 
 from deepvariant.labeler import variant_labeler
 from deepvariant.protos import deepvariant_pb2
-from third_party.nucleus.io import fasta
-from third_party.nucleus.util import ranges
+from third_party.nucleus.util import struct_utils
 from third_party.nucleus.util import variant_utils
 from third_party.nucleus.util import variantcall_utils
 
@@ -86,12 +86,23 @@ _MAX_SEPARATION_WITHIN_VARIANT_GROUP = 30
 # The default maximum product of possible genotypes combinations.
 _MAX_GT_OPTIONS_PRODUCT = 100000
 
+# The maximum number of iterations we allow during haplotype enumeration
+# to prevent indefinite hangs in highly complex regions (e.g., dense
+# homopolymers).
+# This is set to match _MAX_GT_OPTIONS_PRODUCT to keep complexity limits
+# consistent across variant grouping and enumeration.
+_MAX_ENUMERATION_ITERATIONS = 100000
+
 # The variants that are within this value will be forcefully grouped together.
 # This is to ensure that we don't decouple a candidate with its truth variant
 # in variant dense regions.
 # The value of this is set to 0bp because 1bp creates a lot of overhead.
 # Context about the value: internal#comment3
 _FORCE_GROUP_WITHIN_BP = 0
+
+# The threshold in seconds above which progress and completion logging for
+# haplotype enumeration will be emitted as INFO level rather than DEBUG level.
+_ENUMERATION_LOG_THRESHOLD_SECONDS = 10
 
 # True we will generate enough information into our logs to help debug bad
 # regions.
@@ -109,6 +120,7 @@ class HaplotypeLabeler(variant_labeler.VariantLabeler):
       max_group_size=_MAX_GROUP_SIZE,
       max_separation=_MAX_SEPARATION_WITHIN_VARIANT_GROUP,
       max_gt_options_product=_MAX_GT_OPTIONS_PRODUCT,
+      use_phasing=False,
   ):
     """Creates a new HaplotypeVariantLabeler.
 
@@ -125,19 +137,24 @@ class HaplotypeLabeler(variant_labeler.VariantLabeler):
         placed in separate groups for labeling.
       max_gt_options_product: int >= 0. The maximum number of combinations of
         genotypes (product of all genotypes in the group).
+      use_phasing: bool. If True, use phased truth genotypes to break ties
+        between candidate labelings that spell the same haplotypes in repeats.
+        See find_best_matching_haplotypes.
 
     Raises:
       ValueError: if vcf_reader is None.
     """
     super().__init__(
-        truth_vcf_reader=truth_vcf_reader, confident_regions=confident_regions
+        truth_vcf_reader=truth_vcf_reader,
+        confident_regions=confident_regions,
+        ref_reader=ref_reader,
     )
     if confident_regions is None:
       raise ValueError('confident_regions cannot be None for HaplotypeLabeler.')
-    self._ref_reader = ref_reader
     self.max_group_size = max_group_size
     self.max_separation = max_separation
     self.max_gt_options_product = max_gt_options_product
+    self.use_phasing = use_phasing
     self._metrics = deepvariant_pb2.LabelingMetrics()
 
   def label_variants(self, variants, region):
@@ -164,20 +181,58 @@ class HaplotypeLabeler(variant_labeler.VariantLabeler):
 
     # Now loop over our grouped variants, labeling them, and yielding
     # VariantLabel objects.
-    for candidates_group, truth_group in grouped:
+    for candidates_group, truth_group, is_complexity_split in grouped:
+      # Fast path: when there are no truth variants in this group, the optimal
+      # match against empty (reference) truth is always homozygous reference
+      # (0, 0) for all candidates. Skip reference FASTA extraction, sequence
+      # slicing, and haplotype alignment for the entire group.
+      if not truth_group:
+        for candidate in candidates_group:
+          is_confident = self._confident_regions.variant_overlaps(candidate)
+          if not is_confident:
+            self._metrics.n_non_confident_candidate_variant_sites += 1
+          else:
+            n_alts = len(candidate.alternate_bases)
+            self._metrics.n_candidate_variant_sites += 1
+            self._metrics.n_candidate_variant_alleles += n_alts
+            self._metrics.n_false_positive_sites += 1
+            self._metrics.n_false_positive_alleles += n_alts
+
+          labeled = copy.deepcopy(candidate)
+          if is_complexity_split:
+            struct_utils.set_bool_field(labeled.info, 'FALLBACK_LABELED', True)
+          yield variant_labeler.VariantLabel(
+              is_confident=is_confident,
+              genotype=(0, 0),
+              variant=labeled,
+          )
+        continue
+
       ref = self.make_labeler_ref(candidates_group, truth_group)
       labeling = find_best_matching_haplotypes(
-          candidates_group, truth_group, ref
+          candidates_group, truth_group, ref, use_phasing=self.use_phasing
       )
       if labeling is None:
         # Note this test must be 'is None' since label_variants can return an
-        # empty list.
-        raise ValueError(
-            'Failed to assign labels for variants',
-            candidates_group,
-            truth_group,
-            ref,
+        # empty list. When labeling is None due to complexity, we skip this
+        # group and assign hom-ref genotypes to all candidates.
+        logging.warning(
+            'Failed to assign labels for group (%d candidates, %d truths).'
+            ' Assigning hom-ref genotypes.',
+            len(candidates_group),
+            len(truth_group),
         )
+        for candidate in candidates_group:
+          labeled = copy.deepcopy(candidate)
+          call = labeled.calls[0] if labeled.calls else labeled.calls.add()
+          variantcall_utils.set_gt(call, (0, 0))
+          struct_utils.set_bool_field(labeled.info, 'FALLBACK_LABELED', True)
+          yield variant_labeler.VariantLabel(
+              is_confident=self._confident_regions.variant_overlaps(labeled),
+              genotype=(0, 0),
+              variant=labeled,
+          )
+        continue
 
       self._update_metrics(labeling)
       for labeled in labeling.candidates_with_assigned_genotypes():
@@ -190,6 +245,11 @@ class HaplotypeLabeler(variant_labeler.VariantLabeler):
         # like another approach would be to assign confidence if it has a
         # non-ref genotype (as we only consider confident truth variants) or if
         # it overlaps the confident regions.
+        if is_complexity_split:
+          # This group was split off from a larger group because the combined
+          # genotype product exceeded max_gt_options_product. Tag it so it can
+          # be identified and potentially filtered during training.
+          struct_utils.set_bool_field(labeled.info, 'FALLBACK_LABELED', True)
         yield variant_labeler.VariantLabel(
             is_confident=self._confident_regions.variant_overlaps(labeled),
             genotype=tuple(labeled.calls[0].genotype),
@@ -307,39 +367,8 @@ class HaplotypeLabeler(variant_labeler.VariantLabeler):
       elif _has_alt_genotypes(genotype):
         self._metrics.n_inexact_position_matches += 1
 
-  def make_labeler_ref(self, candidates, true_variants, bufsize=20):
-    all_variants = candidates + true_variants
-    contig = all_variants[0].reference_name
-    start = min(x.start for x in all_variants)
-    end = max(x.end for x in all_variants)
-    contig_nbp = self._ref_reader.contig(contig).n_bases
-    region = ranges.make_range(
-        contig, max(start - 1, 0), min(end + bufsize, contig_nbp)
-    )
-    ref_bases = self._ref_reader.query(region)
-    return ReferenceRegion(ref_bases, start=region.start)
 
-
-class ReferenceRegion(fasta.InMemoryFastaReader):
-  """Allows us to get bases from a cached reference interval."""
-
-  # We don't want to worry about the chromosome we are working on for code
-  # clarity, so we create an InMemoryFastaReader that has a single chromosome
-  # named _PLACEHOLDER_CHROM_NAME which allows us to provide a bases(start, end)
-  # function for convenient reading of bases.
-  _PLACEHOLDER_CHROM_NAME = '*'
-
-  def __init__(self, bases, start):
-    super(ReferenceRegion, self).__init__(
-        [(self._PLACEHOLDER_CHROM_NAME, start, bases)]
-    )
-    self.start = start
-    self.end = start + len(bases)
-
-  def bases(self, start, end):
-    return self.query(
-        ranges.make_range(self._PLACEHOLDER_CHROM_NAME, start, end)
-    )
+ReferenceRegion = variant_labeler.ReferenceRegion
 
 
 _CANDIDATE_MARKER = 'candidate'
@@ -439,15 +468,19 @@ def group_variants(
     """Selects a list of Variant protos from list[_VariantToGroup] of type."""
     return [gv.variant for gv in group if gv.type == required_type]
 
-  def _split_grouped_variants(group):
+  def _split_grouped_variants(group, is_complexity_split):
     """Splits a list of _VariantToGroup into candidate and truth variants."""
-    return _of_type(group, _CANDIDATE_MARKER), _of_type(group, _TRUTH_MARKER)
+    return (
+        _of_type(group, _CANDIDATE_MARKER),
+        _of_type(group, _TRUTH_MARKER),
+        is_complexity_split,
+    )
 
   def _include_in_variant_group(group, group_variant, new_gt_options_product):
     if not group:
-      return True
+      return True, False
     if new_gt_options_product >= max_gt_options_product:
-      logging.info(
+      logging.debug(
           (
               'Not including more because genotype_options_product will '
               'be %s, which exceeds max(=%s)'
@@ -455,23 +488,32 @@ def group_variants(
           new_gt_options_product,
           max_gt_options_product,
       )
-      return False
+      return False, True  # excluded due to complexity
     n_of_type = sum(1 for g in group if g.type == group_variant.type)
     if n_of_type >= max_group_size:
-      return False
+      return False, False
     else:
-      return any(
-          group_variant.variant.start - g.variant.end + 1 <= max_separation
-          for g in group
+      return (
+          any(
+              group_variant.variant.start - g.variant.end + 1 <= max_separation
+              for g in group
+          ),
+          False,
       )
 
   def _include_group_by_end_in_variant_group(
       group, group_by_end, new_gt_options_product
   ):
+    """Returns (include, is_complexity_split)."""
+    is_complexity_split = False
     for variant in group_by_end:
-      if not _include_in_variant_group(group, variant, new_gt_options_product):
-        return False
-    return True
+      include, complexity_split = _include_in_variant_group(
+          group, variant, new_gt_options_product
+      )
+      if not include:
+        is_complexity_split = is_complexity_split or complexity_split
+        return False, is_complexity_split
+    return True, False
 
   def _regroup_by_end(current_group, force_group_within_bp):
     """Regroups variants by end positions, if force_group_within_bp >= 0."""
@@ -505,9 +547,13 @@ def group_variants(
   # Then, consider each group, and merge them into groups according to
   # the predicate _include_group_by_end_in_variant_group.
   groups = []
+  # Tracks whether each group was forced to split due to complexity.
+  groups_complexity_split = []
   current_group = []
   current_gt_options_product = 1
   previous_pos_end = 0
+  # Whether the *next* group to be emitted was split off due to complexity.
+  next_group_is_complexity_split = False
   variants_groups_by_end = _regroup_by_end(
       groupable_variants, force_group_within_bp
   )
@@ -516,26 +562,30 @@ def group_variants(
     for group_variant in group_by_end:
       new_gt_options_product *= _num_genotypes(group_variant.variant)
     distance_from_prev_variant = group_by_end[0].variant.end - previous_pos_end
-    if (
-        _include_group_by_end_in_variant_group(
-            current_group, group_by_end, new_gt_options_product
-        )
-        or distance_from_prev_variant <= force_group_within_bp
-    ):
+    include, is_complexity_split = _include_group_by_end_in_variant_group(
+        current_group, group_by_end, new_gt_options_product
+    )
+    if include or distance_from_prev_variant <= force_group_within_bp:
       current_group.extend(group_by_end)
       current_gt_options_product = new_gt_options_product
     else:
       groups.append(current_group)
+      groups_complexity_split.append(next_group_is_complexity_split)
       current_group = group_by_end
+      next_group_is_complexity_split = is_complexity_split
       current_gt_options_product = 1
       for v in group_by_end:
         current_gt_options_product *= _num_genotypes(v.variant)
     previous_pos_end = group_by_end[0].variant.end
   if current_group:
     groups.append(current_group)
+    groups_complexity_split.append(next_group_is_complexity_split)
 
-  # Finally split up each group into candidates and truths.
-  return [_split_grouped_variants(g) for g in groups]
+  # Finally split up each group into candidates, truths, and complexity flag.
+  return [
+      _split_grouped_variants(g, cs)
+      for g, cs in zip(groups, groups_complexity_split)
+  ]
 
 
 def with_false_negative_genotypes(gt):
@@ -578,7 +628,76 @@ class ImpossibleHaplotype(Exception):
   pass
 
 
-def enumerate_all_possible_haplotypes(variants, ref, enumeration_type):
+def _truth_allele_phase(variant, allele_index):
+  """Returns which side of a phased truth genotype holds allele_index.
+
+  Args:
+    variant: nucleus.protos.Variant. A truth variant.
+    allele_index: int. The allele index (0 for ref, >= 1 for alt).
+
+  Returns:
+    1 or 2 if the first call is phased and allele_index is on only that side of
+    the genotype (e.g. 2 for allele 1 in 0|1), otherwise 0 (unknown).
+  """
+  if allele_index == 0 or not variant.calls or not variant.calls[0].is_phased:
+    return 0
+  gt = tuple(variant.calls[0].genotype)
+  if len(gt) != 2 or gt[0] == gt[1]:
+    return 0
+  if gt[0] == allele_index:
+    return 1
+  if gt[1] == allele_index:
+    return 2
+  return 0
+
+
+def _combine_phases(phase1, phase2):
+  """Returns the phase of a haplotype made of two parts, or None on a conflict.
+
+  Args:
+    phase1: int or None. 0 (unknown), 1, or 2.
+    phase2: int or None. 0 (unknown), 1, or 2.
+
+  Returns:
+    The known phase if the two parts agree (0 counts as agreeing with
+    anything), or None if they hold alleles from opposite sides, or if either
+    part is already None.
+  """
+  if phase1 is None or phase2 is None:
+    return None
+  if phase1 and phase2 and phase1 != phase2:
+    return None
+  return phase1 or phase2
+
+
+def _haplotype_phase(variants, haploid_genotype):
+  """Returns the phase of the alleles placed on one haplotype.
+
+  Phased truth variants of a labeling group are assumed to share one phase set.
+  Note that this only forbids putting alleles from both sides of the phased
+  genotypes on one haplotype; it does not force two same-side alleles onto the
+  same haplotype.
+
+  Args:
+    variants: Sequence[nucleus.protos.Variant]. The truth variants of a group.
+    haploid_genotype: Sequence[int]. One allele index per variant.
+
+  Returns:
+    0, 1, or 2 (see _combine_phases), or None on a conflict.
+  """
+  phase = 0
+  for variant, allele_index in zip(variants, haploid_genotype):
+    phase = _combine_phases(phase, _truth_allele_phase(variant, allele_index))
+  return phase
+
+
+def enumerate_all_possible_haplotypes(
+    variants,
+    ref,
+    enumeration_type,
+    max_enumeration_iterations=_MAX_ENUMERATION_ITERATIONS,
+    use_phasing=False,
+):
   """Returns all possible haplotype/genotype combinations for variants.
 
   Args:
@@ -588,6 +707,11 @@ def enumerate_all_possible_haplotypes(variants, ref, enumeration_type):
       at least the span of the variants.
     enumeration_type: EnumerationType enum value. What kind of enumeration do we
       want to do? Can be either CANDIDATES or TRUTH.
+    max_enumeration_iterations: int. The maximum product of genotype options to
+      enumerate. If exceeded, we abort and return None.
+    use_phasing: bool. If True, never put alleles from opposite sides of phased
+      genotypes on one haplotype (see _haplotype_phase). If False (default),
+      phase is ignored.
 
   Returns:
     Dict[Haplotypes, List[Genotypes]]
@@ -606,13 +730,18 @@ def enumerate_all_possible_haplotypes(variants, ref, enumeration_type):
   def create_haplotypes_recursive(variants_and_genotypes, last_pos):
     """Recursive driver to enumerate all haplotypes."""
     if not variants_and_genotypes:
-      yield {ref.bases(last_pos, ref.end)} if last_pos != ref.end else {''}
+      ref_str = ref.bases(last_pos, ref.end) if last_pos != ref.end else ''
+      yield {(ref_str, 0)} if use_phasing else {ref_str}
     else:
       group, remaining = split_independent_variants(variants_and_genotypes)
       group_haplotypes, next_pos = phased_genotypes_to_haplotypes(
           group, last_pos, ref
       )
-      prefix_haplotypes = list(all_diploid_haplotypes(group, group_haplotypes))
+      prefix_haplotypes = list(
+          all_diploid_haplotypes(
+              group, group_haplotypes, use_phasing=use_phasing
+          )
+      )
 
       if not prefix_haplotypes:
         # prefix_haplotypes can be empty when group contains incompatible
@@ -641,20 +770,78 @@ def enumerate_all_possible_haplotypes(variants, ref, enumeration_type):
       # this case we simply `pass`, as we cannot construct any valid haplotypes.
       pass
 
+  t0_enum = time.time()
   genotype_options = genotype_options_for_variants(variants, enumeration_type)
   haplotypes_to_genotypes_dict = collections.OrderedDict()
+  n_genotype_combos = 0
   for genotypes in itertools.product(*genotype_options):
+    n_genotype_combos += 1
+    if n_genotype_combos > max_enumeration_iterations:
+      logging.warning(
+          'Aborting haplotype enumeration: exceeded %d iterations for %d '
+          'variants (type=%s). This group is too complex for haplotype '
+          'labeling.',
+          max_enumeration_iterations,
+          len(variants),
+          enumeration_type,
+      )
+      return None
+    if n_genotype_combos % 5000 == 0:
+      progress_elapsed = time.time() - t0_enum
+      progress_log_fn = (
+          logging.info
+          if progress_elapsed > _ENUMERATION_LOG_THRESHOLD_SECONDS
+          else logging.debug
+      )
+      progress_log_fn(
+          'enumerate_all_possible_haplotypes progress: processed %d genotype '
+          'combos (%.1fs elapsed)',
+          n_genotype_combos,
+          progress_elapsed,
+      )
     paired = [VariantAndGenotypes(v, g) for v, g in zip(variants, genotypes)]
     for haplotypes in create_haplotypes(paired, ref.start):
-      key = frozenset(haplotypes)
+      if use_phasing:
+        # Phases only constrain the enumeration; matching uses sequences.
+        key = frozenset(seq for seq, _ in haplotypes)
+      else:
+        key = frozenset(haplotypes)
       if key not in haplotypes_to_genotypes_dict:
         haplotypes_to_genotypes_dict[key] = []
       haplotypes_to_genotypes_dict[key].append(genotypes)
+  elapsed = time.time() - t0_enum
+  log_fn = (
+      logging.info
+      if elapsed > _ENUMERATION_LOG_THRESHOLD_SECONDS
+      else logging.debug
+  )
+  log_fn(
+      'enumerate_all_possible_haplotypes done: processed %d genotype combos '
+      'in %.1fs',
+      n_genotype_combos,
+      elapsed,
+  )
   return haplotypes_to_genotypes_dict
 
 
-def all_diploid_haplotypes(variants_and_genotypes, genotypes2haplotype):
-  """Returns all diploid haplotypes for variants given their genotypes."""
+def all_diploid_haplotypes(
+    variants_and_genotypes, genotypes2haplotype, use_phasing=False
+):
+  """Yields all diploid haplotypes for variants given their genotypes.
+
+  Args:
+    variants_and_genotypes: list[VariantAndGenotypes]. The variants of one group
+      and the genotype assigned to each of them.
+    genotypes2haplotype: dict[tuple[int], str]. Maps each haploid genotype (one
+      allele index per variant) to the haplotype sequence it spells.
+    use_phasing: bool. If False, yields sets of 1 or 2 haplotype strings. If
+      True, yields sets of 1 or 2 (string, phase) tuples (see _haplotype_phase),
+      and skips pairings where a haplotype would hold alleles from opposite
+      sides of phased genotypes.
+
+  Yields:
+    Sets of 1 or 2 haplotypes (strings, or tuples if use_phasing is True).
+  """
 
   def complement_haploid_genotype(haploid_genotype, genotypes):
     assert len(haploid_genotype) == len(genotypes)
@@ -664,13 +851,22 @@ def all_diploid_haplotypes(variants_and_genotypes, genotypes2haplotype):
     )
 
   genotypes = [vg.genotypes for vg in variants_and_genotypes]
+  variants = [vg.variant for vg in variants_and_genotypes]
   generated_already = set()
   for haploid_genotype, haplotype in genotypes2haplotype.items():
     complement = complement_haploid_genotype(haploid_genotype, genotypes)
     complement_haplotype = genotypes2haplotype.get(complement, None)
     if complement_haplotype is not None and complement not in generated_already:
+      if not use_phasing:
+        generated_already.add(haploid_genotype)
+        yield {haplotype, complement_haplotype}
+        continue
+      phase1 = _haplotype_phase(variants, haploid_genotype)
+      phase2 = _haplotype_phase(variants, complement)
+      if phase1 is None or phase2 is None:
+        continue
       generated_already.add(haploid_genotype)
-      yield {haplotype, complement_haplotype}
+      yield {(haplotype, phase1), (complement_haplotype, phase2)}
 
 
 class EnumerationType(enum.Enum):
@@ -729,10 +925,10 @@ def genotype_options_for_variants(variants, enumeration_type):
     ]
   elif enumeration_type == EnumerationType.CANDIDATES:
     return [
-        {
+        [
             (i, j)
             for i, j, _, _ in variant_utils.genotype_ordering_in_likelihoods(v)
-        }
+        ]
         for v in variants
     ]
   elif enumeration_type == EnumerationType.ONLY_HOM_REF:
@@ -763,11 +959,15 @@ def extend_haplotypes(prefix_haplotypes_list, haplotypes):
     prefix_haplotypes_list: list[set[string]]: prefix_haplotypes_list contains a
       list of set[string], which are just like haplotypes (i.e., contains 1 or 2
       strings), that collectively represent all possible prefixes of haplotypes.
+      With phasing (see enumerate_all_possible_haplotypes), the elements are
+      (string, phase) tuples instead of strings.
     haplotypes: set[string]. A set containing 1 or 2 haplotype strings. So it
-      looks like {h} or {h1, h2}.
+      looks like {h} or {h1, h2}. With phasing, (string, phase) tuples.
 
   Yields:
-    A series of set[string], each containing 1 or 2 haplotype strings.
+    A series of set[string], each containing 1 or 2 haplotype strings. With
+    phasing, sets of (string, phase) tuples, and only the combinations
+    whose phases agree.
 
   Raises:
     ValueError: if any of the arguments are invalid.
@@ -777,19 +977,59 @@ def extend_haplotypes(prefix_haplotypes_list, haplotypes):
   if len(haplotypes) not in {1, 2}:
     raise ValueError('haplotypes must have exactly 1 or 2 elements', haplotypes)
 
+  if isinstance(next(iter(haplotypes)), tuple):
+    yield from _extend_phased_haplotypes(prefix_haplotypes_list, haplotypes)
+    return
+
   for prefix_haplotypes in prefix_haplotypes_list:
     if len(prefix_haplotypes) == 1:
       (f,) = prefix_haplotypes
       yield {f + h for h in haplotypes}
     else:
-      f1, f2 = prefix_haplotypes
+      f1, f2 = sorted(prefix_haplotypes)
       if len(haplotypes) == 1:
         (h,) = haplotypes
         yield {f1 + h, f2 + h}
       else:
-        h1, h2 = haplotypes
+        h1, h2 = sorted(haplotypes)
         yield {f1 + h1, f2 + h2}
         yield {f1 + h2, f2 + h1}
+
+
+def _extend_phased_haplotypes(prefix_haplotypes_list, haplotypes):
+  """Version of extend_haplotypes for (string, phase) tuples.
+
+  Same pairings as extend_haplotypes, but a prefix and a suffix are only joined
+  if their phases agree (see _combine_phases).
+
+  Args:
+    prefix_haplotypes_list: list[set[tuple[str, int]]]. All possible prefixes.
+    haplotypes: set[tuple[str, int]]. 1 or 2 haplotypes to append.
+
+  Yields:
+    Sets of 1 or 2 (string, phase) tuples.
+  """
+  suffixes = sorted(haplotypes)
+  for prefix_haplotypes in prefix_haplotypes_list:
+    prefixes = sorted(prefix_haplotypes)
+    if len(prefixes) == 1:
+      pairings = [[(prefixes[0], h) for h in suffixes]]
+    elif len(suffixes) == 1:
+      pairings = [[(f, suffixes[0]) for f in prefixes]]
+    else:
+      pairings = [
+          zip(prefixes, suffixes),
+          zip(prefixes, reversed(suffixes)),
+      ]
+    for pairing in pairings:
+      joined = set()
+      for (f_seq, f_phase), (h_seq, h_phase) in pairing:
+        phase = _combine_phases(f_phase, h_phase)
+        if phase is None:
+          break
+        joined.add((f_seq + h_seq, phase))
+      else:
+        yield joined
 
 
 def phased_genotypes_to_haplotypes(variants_and_genotypes, start, ref):
@@ -1140,10 +1380,119 @@ def deduplicate_haplotypes(haplotypes_to_genotypes_dict):
   """
   retval = {}
   for haplotypes, genotypes in haplotypes_to_genotypes_dict.items():
-    # Keep the last element in the dedup process. The reason is for the
-    # behavior to be the same as the previous implementation using list.
-    retval[haplotypes] = genotypes[-1]
+    # Pick the lexicographically largest genotype combination for
+    # determinism and to prefer left-aligned variant representations.
+    # Previously we kept genotypes[-1] from a sorted list, which had the
+    # same effect.
+    retval[haplotypes] = max(genotypes)
   return retval
+
+
+def _is_partial_representation(candidate, truth):
+  """Checks if candidate is a partial representation of a truth variant.
+
+  A candidate is considered partial when it represents a different
+  normalization or subset of a truth variant that cannot be reconciled by
+  downstream evaluation tools like hap.py. Specifically:
+
+  1. Same position, different REF: The candidate uses a different reference
+     representation than truth, meaning its ALT alleles encode a different
+     genomic span and cannot directly correspond to truth alleles.
+
+  2. Candidate within truth's span: The candidate starts at a position
+     strictly within the truth variant's reference span, indicating it
+     captures only a portion of the truth's larger event.
+
+  Note: Same position and same REF with fewer ALT alleles is NOT considered
+  partial — the candidate legitimately represents a subset of truth alleles.
+
+  Args:
+    candidate: nucleus.protos.Variant. The candidate variant.
+    truth: nucleus.protos.Variant. The truth variant.
+
+  Returns:
+    True if the candidate is a partial representation of the truth.
+  """
+  if candidate.start == truth.start:
+    # Same position but different REF alleles: the candidate uses a different
+    # reference representation, so its ALT alleles cannot directly correspond
+    # to truth ALT alleles. This is a representation mismatch.
+    if candidate.reference_bases != truth.reference_bases:
+      return True
+    # Same position, same REF: candidate legitimately represents a subset of
+    # truth alleles (e.g., truth has ALTs G,C and candidate has ALT C).
+    return False
+
+  # Candidate starts within the truth variant's reference span: the candidate
+  # captures only a sub-region of a larger truth event.
+  if truth.start < candidate.start < truth.end:
+    return True
+
+  return False
+
+
+def _demote_partial_matches(match):
+  """Demotes candidates that are partial representations of degraded truths.
+
+  When the best haplotype match has false negatives (truth variants whose
+  assigned genotype has fewer non-ref alleles than the original), this function
+  checks if any candidate with a non-ref genotype positionally overlaps a
+  degraded truth variant and is a partial representation of it. If so, the
+  candidate's genotype is demoted to hom-ref (0, 0).
+
+  This prevents the labeler from confidently assigning non-ref genotypes to
+  candidates that only partially capture a complex truth variant. Such partial
+  matches cause downstream evaluation tools (e.g., hap.py) to reject the
+  candidate as a false positive while counting the truth as a false negative.
+
+  Args:
+    match: HaplotypeMatch. The best match from select_best_haplotype_match.
+
+  Returns:
+    A HaplotypeMatch with demoted candidate genotypes, or the original match
+    if no candidates were demoted.
+  """
+  if match.n_false_negatives == 0:
+    return match
+
+  new_candidate_genotypes = list(match.candidate_genotypes)
+  changed = False
+
+  for truth, orig_gt, assigned_gt in zip(
+      match.truths, match.original_truth_genotypes, match.truth_genotypes
+  ):
+    # Check if this truth variant was degraded (assigned fewer non-ref
+    # alleles than the original genotype).
+    orig_nonref = sum(1 for g in orig_gt if g > 0)
+    assigned_nonref = sum(1 for g in assigned_gt if g > 0)
+    if assigned_nonref >= orig_nonref:
+      continue
+
+    # This truth has missed alleles. Check for overlapping candidates.
+    for c_idx, (candidate, c_gt) in enumerate(
+        zip(match.candidates, new_candidate_genotypes)
+    ):
+      if sum(c_gt) == 0:
+        continue  # Already hom-ref, skip.
+
+      # Check positional overlap between candidate and truth.
+      if not (candidate.start < truth.end and truth.start < candidate.end):
+        continue
+
+      # Check if this candidate is a partial representation of the truth.
+      if _is_partial_representation(candidate, truth):
+        new_candidate_genotypes[c_idx] = (0, 0)
+        changed = True
+
+  if changed:
+    return HaplotypeMatch(
+        haplotypes=match.haplotypes,
+        candidates=match.candidates,
+        candidate_genotypes=new_candidate_genotypes,
+        truths=match.truths,
+        truth_genotypes=match.truth_genotypes,
+    )
+  return match
 
 
 # TODO: Create a comparison engine that accepts an iterable of
@@ -1151,7 +1500,7 @@ def deduplicate_haplotypes(haplotypes_to_genotypes_dict):
 # truth variant sequentially. This should be the primary API. Refactor
 # label_examples to use this new API. Then create a new implementation that does
 # the fast version.
-def find_best_matching_haplotypes(candidates, truths, ref):
+def find_best_matching_haplotypes(candidates, truths, ref, use_phasing=False):
   """Assigns genotypes to each variant to best match truths.
 
   See the module-level documentation for general information on how this
@@ -1164,6 +1513,10 @@ def find_best_matching_haplotypes(candidates, truths, ref):
       coordinate-sorted order, for the same interval on the genome as variants.
     ref: ReferenceRegion. Used to get reference bases for variants. Must cover
       at least the span of the variants.
+    use_phasing: bool. If True, truth haplotypes are only built in ways that
+      agree with phased truth genotypes (see enumerate_all_possible_haplotypes).
+      This decides between candidate genotypes that spell the same haplotypes in
+      repeats. Candidate phase (e.g. ALT_PS) is not used.
 
   Returns:
     A HaplotypeMatch object describing the best assignment of genotypes between
@@ -1189,18 +1542,39 @@ def find_best_matching_haplotypes(candidates, truths, ref):
     """If list_of_variants is empty, use a ONLY_HOM_REF enum for speed."""
     return non_empty_enum if list_of_variants else EnumerationType.ONLY_HOM_REF
 
-  truth_haplotypes = deduplicate_haplotypes(
-      enumerate_all_possible_haplotypes(
-          truths, ref, _hom_ref_enum_if_empty(candidates, EnumerationType.TRUTH)
-      )
+  truth_haplotypes_raw = enumerate_all_possible_haplotypes(
+      truths,
+      ref,
+      _hom_ref_enum_if_empty(candidates, EnumerationType.TRUTH),
+      use_phasing=use_phasing,
   )
+  if truth_haplotypes_raw is None:
+    logging.warning(
+        'Truth haplotype enumeration aborted due to complexity. '
+        'Falling back to None labeling for %d candidates, %d truths.',
+        len(candidates),
+        len(truths),
+    )
+    return None
+  truth_haplotypes = deduplicate_haplotypes(truth_haplotypes_raw)
 
+  candidate_enum_type = _hom_ref_enum_if_empty(
+      truths, EnumerationType.CANDIDATES
+  )
   # Note, it may be worth deduplicating these haplotypes as well.
   variant_haplotypes = enumerate_all_possible_haplotypes(
       candidates,
       ref,
-      _hom_ref_enum_if_empty(truths, EnumerationType.CANDIDATES),
+      candidate_enum_type,
   )
+  if variant_haplotypes is None:
+    logging.warning(
+        'Candidate haplotype enumeration aborted due to complexity. '
+        'Falling back to None labeling for %d candidates, %d truths.',
+        len(candidates),
+        len(truths),
+    )
+    return None
 
   found = []
   for vh, vgt_list in variant_haplotypes.items():
@@ -1223,14 +1597,39 @@ def find_best_matching_haplotypes(candidates, truths, ref):
   if not found:
     return None
   else:
-    return select_best_haplotype_match(found)
+    best = select_best_haplotype_match(found)
+    # Post-process: demote candidates that are partial representations of
+    # degraded truth variants. This prevents confident labeling of candidates
+    # that only partially capture a complex truth variant.
+    best = _demote_partial_matches(best)
+    return best
+
+
+def _match_sort_key(match):
+  """Returns a fully-deterministic sort key for a HaplotypeMatch.
+
+  The primary key is match_metrics (lower is better).  When multiple matches
+  tie on match_metrics we break ties by the candidate and truth genotype
+  tuples so that the same match is always selected regardless of iteration
+  order.
+
+  Args:
+    match: HaplotypeMatch. The match object to get the sort key for.
+  """
+  return (
+      match.match_metrics,
+      tuple(match.candidate_genotypes),
+      tuple(match.truth_genotypes),
+  )
 
 
 def select_best_haplotype_match(all_matches):
   """Returns the best HaplotypeMatch among all_matches.
 
   The best matching HaplotypeMatch is the one with the lowest match_metrics
-  score.
+  score.  When multiple matches tie on match_metrics, the one with the
+  lexicographically smallest (candidate_genotypes, truth_genotypes) is chosen
+  for determinism.
 
   Args:
     all_matches: iterable[HaplotypeMatch]. An iterable of HaplotypeMatch objects
@@ -1239,7 +1638,7 @@ def select_best_haplotype_match(all_matches):
   Returns:
     The best matching HaplotypeMatch object.
   """
-  sorted_matches = sorted(all_matches, key=lambda x: x.match_metrics)
+  sorted_matches = sorted(all_matches, key=_match_sort_key)
   best = sorted_matches[0]
   equivalents = [
       f for f in all_matches if f.match_metrics == best.match_metrics
@@ -1249,9 +1648,10 @@ def select_best_haplotype_match(all_matches):
   if len(equivalents) > 1:
     for i, f in enumerate(equivalents):
       extra_info = 'best' if i == 0 else i
-      logging.warning('Equivalent match to best: %s [%s]', f, extra_info)
+      if _DEBUG_PRINTING_IS_ENABLED:
+        logging.warning('Equivalent match to best: %s [%s]', f, extra_info)
 
-  return equivalents[0]
+  return sorted_matches[0]
 
 
 # -----------------------------------------------------------------------------

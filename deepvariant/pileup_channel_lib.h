@@ -38,13 +38,14 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/position.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/struct.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 
@@ -52,7 +53,7 @@ namespace learning {
 namespace genomics {
 namespace deepvariant {
 
-using nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 
 //------------------------//
 // Default Channels Names //
@@ -65,6 +66,8 @@ static const auto& ch_read_supports_variant = "read_supports_variant";
 static const auto& ch_read_supports_variant_fuzzy =
     "read_supports_variant_fuzzy";
 static const auto& ch_base_differs_from_ref = "base_differs_from_ref";
+static const auto& ch_insertion_length_base_differs_from_ref =
+    "insertion_length_base_differs_from_ref";
 
 //--------------------//
 // Opt Channels Names //
@@ -147,10 +150,6 @@ class Channels {
       DeepVariantChannelEnum channel_enum, int width,
       const learning::genomics::deepvariant::PileupImageOptions& options);
 
-  // Scales an input vector to pixel range 0-254
-  std::vector<std::uint8_t> ScaleColorVector(
-      std::vector<std::uint8_t>& channel_values, float max_val);
-
   //---------------//
   // Base Channels //
   //---------------//
@@ -172,20 +171,34 @@ class Channels {
 
   std::vector<int> channel_enum_to_index_;
 
-  bool CalculateChannels(
-      std::vector<std::vector<unsigned char>>& data,
-      absl::Span<const DeepVariantChannelEnum> channel_enums,
-      const nucleus::genomics::v1::Read& read, absl::string_view ref_bases,
-      const DeepVariantCall& dv_call,
-      const std::vector<std::string>& alt_alleles, int image_start_pos,
-      absl::flat_hash_set<DeepVariantChannelEnum> channels_enum_to_blank = {});
+  bool CalculateChannels(std::vector<std::vector<unsigned char>>& data,
+                         absl::Span<const DeepVariantChannelEnum> channel_enums,
+                         const nucleus::ReadStruct& read,
+                         absl::string_view ref_bases,
+                         const DeepVariantCallStruct& dv_call,
+                         const std::vector<std::string>& alt_alleles,
+                         int image_start_pos,
+                         const absl::flat_hash_set<DeepVariantChannelEnum>&
+                             channels_enum_to_blank = {});
+
+  // For callers that still pass protos (tests, pybind); converts with
+  // FromProto.
+  bool CalculateChannels(std::vector<std::vector<unsigned char>>& data,
+                         absl::Span<const DeepVariantChannelEnum> channel_enums,
+                         const nucleus::ReadStruct& read,
+                         absl::string_view ref_bases,
+                         const DeepVariantCall& dv_call,
+                         const std::vector<std::string>& alt_alleles,
+                         int image_start_pos,
+                         const absl::flat_hash_set<DeepVariantChannelEnum>&
+                             channels_enum_to_blank = {});
 
   // Calculate values for channels that only depend on information at the
   // granularity of an entire read.
   bool CalculateReadLevelData(
       std::vector<std::vector<unsigned char>>& read_level_data,
-      DeepVariantChannelEnum channel_enum,
-      const nucleus::genomics::v1::Read& read, const DeepVariantCall& dv_call,
+      DeepVariantChannelEnum channel_enum, const nucleus::ReadStruct& read,
+      const DeepVariantCallStruct& dv_call,
       const std::vector<std::string>& alt_alleles);
 
   // Calculate values for channels that depend on information at the
@@ -193,7 +206,7 @@ class Channels {
   bool CalculateBaseLevelData(
       const Read& read,
       std::function<bool(int, int,
-                         const nucleus::genomics::v1::CigarUnit::Operation&)>
+                         const nucleus::CigarOpType&, bool, int)>
           action_per_cigar_unit);
 
   std::uint8_t GetChannelData(const std::string& channel, int col);

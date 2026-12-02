@@ -28,17 +28,11 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 """Tests for third_party.nucleus.io.sharded_file_utils."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 from absl.testing import absltest
 from absl.testing import parameterized
 
 from third_party.nucleus.io import sharded_file_utils as io
 from third_party.nucleus.testing import test_utils
-
 
 class IOTest(parameterized.TestCase):
 
@@ -48,56 +42,89 @@ class IOTest(parameterized.TestCase):
       dict(
           task_id=0,
           filespecs=['foo.txt', 'bar.txt'],
-          expected=[0, 'foo.txt', 'bar.txt']),
+          expected=[0, 'foo.txt', 'bar.txt'],
+      ),
       dict(
           task_id=0,
           filespecs=['bar.txt', 'foo.txt'],
-          expected=[0, 'bar.txt', 'foo.txt']),
+          expected=[0, 'bar.txt', 'foo.txt'],
+      ),
       # It's ok to have False values for other bindings.
       dict(
-          task_id=0, filespecs=['foo.txt', None], expected=[0, 'foo.txt',
-                                                            None]),
+          task_id=0, filespecs=['foo.txt', None], expected=[0, 'foo.txt', None]
+      ),
       dict(task_id=0, filespecs=['foo.txt', ''], expected=[0, 'foo.txt', '']),
       dict(
           task_id=0,
           filespecs=['foo@10.txt', None],
-          expected=[10, 'foo-00000-of-00010.txt', None]),
+          expected=[10, 'foo-00000-of-00010.txt', None],
+      ),
       dict(
           task_id=0,
           filespecs=['foo@10.txt', ''],
-          expected=[10, 'foo-00000-of-00010.txt', '']),
+          expected=[10, 'foo-00000-of-00010.txt', ''],
+      ),
       # Simple check that master behaves as expected.
       dict(
           task_id=0,
           filespecs=['foo@10.txt', None],
-          expected=[10, 'foo-00000-of-00010.txt', None]),
+          expected=[10, 'foo-00000-of-00010.txt', None],
+      ),
       dict(
           task_id=0,
           filespecs=['foo@10', None],
-          expected=[10, 'foo-00000-of-00010', None]),
+          expected=[10, 'foo-00000-of-00010', None],
+      ),
       dict(
           task_id=1,
           filespecs=['foo@10', None],
-          expected=[10, 'foo-00001-of-00010', None]),
+          expected=[10, 'foo-00001-of-00010', None],
+      ),
       dict(
           task_id=9,
           filespecs=['foo@10', None],
-          expected=[10, 'foo-00009-of-00010', None]),
+          expected=[10, 'foo-00009-of-00010', None],
+      ),
       # Make sure we handle sharding of multiple filespecs.
       dict(
           task_id=0,
           filespecs=['foo@10', 'bar@10', 'baz@10'],
           expected=[
-              10, 'foo-00000-of-00010', 'bar-00000-of-00010',
-              'baz-00000-of-00010'
-          ]),
+              10,
+              'foo-00000-of-00010',
+              'bar-00000-of-00010',
+              'baz-00000-of-00010',
+          ],
+      ),
       dict(
           task_id=9,
           filespecs=['foo@10', 'bar@10', 'baz@10'],
           expected=[
-              10, 'foo-00009-of-00010', 'bar-00009-of-00010',
-              'baz-00009-of-00010'
-          ]),
+              10,
+              'foo-00009-of-00010',
+              'bar-00009-of-00010',
+              'baz-00009-of-00010',
+          ],
+      ),
+      # First filespec empty or None with non-empty subsequent filespec.
+      dict(
+          task_id=0,
+          filespecs=['', 'foo@10', None],
+          expected=[10, '', 'foo-00000-of-00010', None],
+      ),
+      dict(
+          task_id=1,
+          filespecs=[None, 'foo@10', 'bar@10'],
+          expected=[10, None, 'foo-00001-of-00010', 'bar-00001-of-00010'],
+      ),
+      dict(
+          task_id=0,
+          filespecs=['', 'foo.txt', None],
+          expected=[0, '', 'foo.txt', None],
+      ),
+      # All filespecs empty or None.
+      dict(task_id=0, filespecs=['', None], expected=[0, '', None]),
+      dict(task_id=0, filespecs=[''], expected=[0, '']),
   )
   def test_resolve_filespecs(self, task_id, filespecs, expected):
     self.assertEqual(io.resolve_filespecs(task_id, *filespecs), expected)
@@ -105,11 +132,13 @@ class IOTest(parameterized.TestCase):
   @parameterized.parameters(
       # shard >= num_shards.
       (10, ['foo@10']),
-      # shard > 0 but master isn't sharded.
+      # shard > 0 but primary isn't sharded.
       (1, ['foo']),
+      # shard > 0 but all filespecs are empty.
+      (1, ['', None]),
       # Inconsistent sharding.
       (0, ['foo@10', 'bad@11']),
-      # master isn't sharded but bad is.
+      # primary isn't sharded but bad is.
       (0, ['foo', 'bad@11']),
   )
   def test_resolve_filespecs_raises_with_bad_inputs(self, task_id, outputs):
@@ -130,7 +159,6 @@ class IOTest(parameterized.TestCase):
   )
   def test_maybe_generate_sharded_filenames(self, filespec, expected):
     self.assertEqual(io.maybe_generate_sharded_filenames(filespec), expected)
-
 
 class ShardsTest(parameterized.TestCase):
 

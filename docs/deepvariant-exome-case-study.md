@@ -1,8 +1,12 @@
 # DeepVariant whole exome sequencing (WES) case study
 
-Similar to the [case study on whole genome sequencing data], in this
-study we describe applying DeepVariant to a real exome sample using a single
-machine.
+Similar to the [case study on whole genome sequencing data], in this study we
+describe applying DeepVariant to a real exome sample using a single machine.
+
+There are two ways to run this case study: a step-by-step process using Docker
+(detailed below), and a
+[streamlined Nextflow pipeline](#running-with-the-deepvariant_nf-nextflow-pipeline)
+(`deepvariant_nf`) that automates data staging, variant calling, and evaluation.
 
 Please see the [metrics page](metrics.md) for details on runtime and data.
 
@@ -63,7 +67,6 @@ HTTPDIR=https://storage.googleapis.com/deepvariant/exome-case-study-testdata
 curl ${HTTPDIR}/idt_capture_novogene.grch38.bed > input/idt_capture_novogene.grch38.bed
 ```
 
-
 ## Running on a CPU-only machine
 
 ```bash
@@ -91,10 +94,9 @@ sudo docker run \
 By specifying `--model_type WES`, you'll be using a model that is best suited
 for Illumina Whole Exome Sequencing data.
 
-NOTE: If you want to run each of the steps separately, add `--dry_run=true`
-to the command above to figure out what flags you need in each step. Based on
-the different model types, different flags are needed in the `make_examples`
-step.
+NOTE: If you want to run each of the steps separately, add `--dry_run=true` to
+the command above to figure out what flags you need in each step. Based on the
+different model types, different flags are needed in the `make_examples` step.
 
 `--intermediate_results_dir` flag is optional. By specifying it, the
 intermediate outputs of `make_examples` and `call_variants` stages can be found
@@ -133,15 +135,52 @@ sudo docker run \
   --pass-only
 ```
 
-Output:
+You can view the benchmarking summary with:
 
+```bash
+cat happy/happy.output.summary.csv
 ```
-Benchmarking Summary:
-Type Filter  TRUTH.TOTAL  TRUTH.TP  TRUTH.FN  QUERY.TOTAL  QUERY.FP  QUERY.UNK  FP.gt  FP.al  METRIC.Recall  METRIC.Precision  METRIC.Frac_NA  METRIC.F1_Score  TRUTH.TOTAL.TiTv_ratio  QUERY.TOTAL.TiTv_ratio  TRUTH.TOTAL.het_hom_ratio  QUERY.TOTAL.het_hom_ratio
-INDEL    ALL         1051      1024        27         1485         8        430      5      2       0.974310          0.992417        0.289562         0.983280                     NaN                     NaN                   1.747283                   1.796935
-INDEL   PASS         1051      1024        27         1485         8        430      5      2       0.974310          0.992417        0.289562         0.983280                     NaN                     NaN                   1.747283                   1.796935
-  SNP    ALL        25279     24983       296        27709        60       2665     36      4       0.988291          0.997604        0.096178         0.992926                2.854703                2.761297                   1.623027                   1.628821
-  SNP   PASS        25279     24983       296        27709        60       2665     36      4       0.988291          0.997604        0.096178         0.992926                2.854703                2.761297                   1.623027                   1.628821
+
+## Running with the `deepvariant_nf` nextflow pipeline
+
+You can also run this case study end-to-end using our
+[deepvariant-nf Nextflow pipeline](https://github.com/google/deepvariant/blob/r1.10/pipelines/deepvariant_nf/README.md).
+The pipeline automates data staging, `make_examples`, `call_variants`,
+`postprocess_variants`, and `hap.py` benchmarking in a single workflow.
+
+Running this pipeline requires
+[Nextflow](https://docs.seqera.io/nextflow/install). If executing locally,
+ensure [Docker](https://docs.docker.com/get-started/get-docker/) is also
+installed and running.
+
+Run the pipeline locally with Docker (or use `-profile gcs` to run on Google
+Cloud Batch):
+
+```bash
+NXF_VER=25.04.2 nextflow run pipelines/deepvariant_nf/deepvariant.nf \
+  -config pipelines/nextflow.config \
+  -profile local \
+  --sample_sheet pipelines/deepvariant_nf/case_studies_public/quickstart/quickstart_deepvariant.yaml \
+  --uid_filter wes-cases \
+  --output_dir ./output_wes_cases
 ```
+
+## Results
+
+After the pipeline completes, you can inspect the accuracy summary table in the
+output directory.
+
+```bash
+cat output_wes_cases/happy.summary.md
+```
+
+<!-- mdformat: keep-sorted start -->
+
+uid       | sample | Type  | TRUTH.TOTAL | TRUTH.TP | TRUTH.FN | QUERY.TOTAL | QUERY.FP | Recall   | Precision | F1_Score
+:-------- | :----- | :---- | ----------: | -------: | -------: | ----------: | -------: | -------: | --------: | -------:
+wes-cases | HG003  | INDEL | 1051        | 1024     | 27       | 1485        | 8        | 0.97431  | 0.992417  | 0.98328
+wes-cases | HG003  | SNP   | 25279       | 24983    | 296      | 27709       | 60       | 0.988291 | 0.997604  | 0.992926
+
+<!-- mdformat: keep-sorted end -->
 
 [case study on whole genome sequencing data]: deepvariant-case-study.md

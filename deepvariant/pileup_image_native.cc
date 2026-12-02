@@ -41,6 +41,8 @@
 #include <utility>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
+#include "deepvariant/libstdcxx_shuffle.h"
 #include "deepvariant/pileup_channel_lib.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "deepvariant/sampling_util.h"
@@ -52,13 +54,10 @@
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "third_party/nucleus/protos/cigar.pb.h"
-#include "third_party/nucleus/protos/position.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
-#include "third_party/nucleus/protos/struct.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 
-using nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 using std::vector;
 
 using learning::genomics::deepvariant::DeepVariantCall;
@@ -95,10 +94,9 @@ bool SortImageRows(const ReadPileupTuple& a, const ReadPileupTuple& b) {
   }
 
   // Tie-breaking: fragment_name, then read_number.
-  return std::tuple<std::string, int>(read1->fragment_name(),
-                                      read1->read_number()) <
-         std::tuple<std::string, int>(read2->fragment_name(),
-                                      read2->read_number());
+  return std::tuple<std::string, int>(read1->fragment_name,
+                                      read1->read_number) <
+         std::tuple<std::string, int>(read2->fragment_name, read2->read_number);
 }
 
 ImageRow::ImageRow(int width, int num_channels)
@@ -118,7 +116,7 @@ PileupImageEncoderNative::PileupImageEncoderNative(
   // alt_aligned_representation is handled at the python level
   channel_enums_ = AllChannelsEnum(/*alt_aligned_representation=*/"");
 
-  // TODO should be CHECK_EQ, but that breaks a test
+  // TODO: should be CHECK_EQ, but that breaks a test
   CHECK_LE(channel_enums_.size(), options_.num_channels());
 }
 
@@ -151,15 +149,18 @@ vector<DeepVariantChannelEnum> PileupImageEncoderNative::AllChannelsEnum(
 }
 
 std::vector<int> DownsampleReadIndices(
-    const std::vector<const ::nucleus::genomics::v1::Read*>& reads,
-    int max_reads, std::mt19937_64 gen) {
+    const std::vector<const ::nucleus::ReadStruct*>& reads, int max_reads,
+    std::mt19937_64 gen) {
   // TODO: Use the sampling util function instead.
   std::vector<int> read_indices(reads.size());
   std::iota(read_indices.begin(), read_indices.end(), 0);
   if (reads.size() > max_reads) {
-    // Shuffle the indices instead of the reads, so that we won't change the
-    // order of the reads list.
-    std::shuffle(read_indices.begin(), read_indices.end(), gen);
+    // Use libstdc++-compatible shuffle for cross-platform reproducibility.
+    // libc++'s std::shuffle produces a different sequence for the same
+    // generator state, causing pileup image differences at high-coverage
+    // sites.
+    ::learning::genomics::deepvariant::dv_shuffle::Shuffle(
+        read_indices.begin(), read_indices.end(), gen);
   }
   return read_indices;
 }
@@ -178,6 +179,32 @@ AltAlignedPileup GetAltAlignedPileup(std::string alt_aligned_pileup_name) {
   }
   LOG(FATAL) << "Unknown value is specified for alt_aligned_pileup";
   return AltAlignedPileup::kNone;
+}
+
+int GetAltAlignedChannelIndex(const MakeExamplesOptions& options) {
+  absl::string_view channel;
+  switch (GetAltAlignedPileup(options.pic_options().alt_aligned_pileup())) {
+    case AltAlignedPileup::kDiffChannels:
+      channel = ch_base_differs_from_ref;
+      break;
+    case AltAlignedPileup::kBaseChannels:
+      channel = ch_read_base;
+      break;
+    default:
+      return -1;
+  }
+  // Count only names that get an ImageRow channel, like AllChannelsEnum does.
+  int index = 0;
+  for (const std::string& name : options.pic_options().channels()) {
+    if (name == channel) return index;
+    if (Channels::ChannelStrToEnum(name) !=
+        DeepVariantChannelEnum::CH_UNSPECIFIED) {
+      ++index;
+    }
+  }
+  LOG(FATAL) << "--alt_aligned_pileup="
+             << options.pic_options().alt_aligned_pileup() << " needs the "
+             << channel << " channel in --channel_list.";
 }
 
 AltAlignedPileup GetSampleAltAlignedPileup(
@@ -239,28 +266,37 @@ int CalculatePileupImageHeight(const MakeExamplesOptions& options) {
   return pileup_image_height;
 }
 
-// Returns a vector of vectors, where each inner vector represents a partition
-// of read indices supporting a single allele. The last partition is for reads
-// supporting the reference allele.
+// Partitions read indices by the allele each read supports in
+// `dv_call.allele_support()`. Reads not listed under any allele form one more
+// partition (assumed to support the reference). A read listed under several
+// alleles goes to the allele whose key sorts first.
 absl::btree_set<absl::btree_set<int>> GetReadIndicesAllelePartition(
-    const DeepVariantCall& dv_call,
-    const std::vector<const ::nucleus::genomics::v1::Read*>& reads) {
+    const DeepVariantCallStruct& dv_call,
+    const std::vector<const ::nucleus::ReadStruct*>& reads) {
   // Map read names to their indices in the reads vector. This is used to
-  // convert the read names in the DeepVariantCall proto to read indices.
+  // convert the read names in the DeepVariantCallStruct to read indices.
   absl::flat_hash_map<string, int> read_name_to_index_map;
   for (int i = 0; i < reads.size(); ++i) {
-    std::string key = (reads[i]->fragment_name() + "/" +
-                       std::to_string(reads[i]->read_number()));
+    std::string key =
+        (reads[i]->fragment_name + "/" + std::to_string(reads[i]->read_number));
     read_name_to_index_map[key] = i;
   }
 
   // Create a partition element for each allele.
   absl::btree_set<absl::btree_set<int>> read_index_partition_by_allele;
 
-  // Iterate over the allele support map.
-  for (const auto& [allele_key, supporting_reads] : dv_call.allele_support()) {
+  // Visit alleles in sorted key order: hash map order is unspecified, and the
+  // first allele visited claims any shared read name.
+  std::vector<std::pair<absl::string_view, const std::vector<std::string>*>>
+      sorted_allele_support;
+  sorted_allele_support.reserve(dv_call.allele_support.size());
+  for (const auto& [allele_key, supporting_reads] : dv_call.allele_support) {
+    sorted_allele_support.emplace_back(allele_key, &supporting_reads);
+  }
+  absl::c_sort(sorted_allele_support);
+  for (const auto& [allele_key, supporting_reads] : sorted_allele_support) {
     absl::btree_set<int> read_indices_supporting_allele;
-    for (const std::string& read_name : supporting_reads.read_names()) {
+    for (const std::string& read_name : *supporting_reads) {
       auto it = read_name_to_index_map.find(read_name);
       if (it != read_name_to_index_map.end()) {
         read_indices_supporting_allele.insert(it->second);
@@ -283,9 +319,16 @@ absl::btree_set<absl::btree_set<int>> GetReadIndicesAllelePartition(
   return read_index_partition_by_allele;
 }
 
+absl::btree_set<absl::btree_set<int>> GetReadIndicesAllelePartition(
+    const DeepVariantCall& dv_call,
+    const std::vector<const ::nucleus::ReadStruct*>& reads) {
+  return GetReadIndicesAllelePartition(
+      DeepVariantCallStruct::FromProto(dv_call), reads);
+}
+
 absl::StatusOr<absl::btree_set<int>> DownsampleReadIndicesWithMinsPerAllele(
-    const std::vector<const ::nucleus::genomics::v1::Read*>& reads,
-    int max_reads, const DeepVariantCall& dv_call, int min_per_allele,
+    const std::vector<const ::nucleus::ReadStruct*>& reads, int max_reads,
+    const DeepVariantCallStruct& dv_call, int min_per_allele,
     std::mt19937_64 gen) {
   absl::btree_set<absl::btree_set<int>> allele_to_read_indices_map =
       GetReadIndicesAllelePartition(dv_call, reads);
@@ -295,12 +338,11 @@ absl::StatusOr<absl::btree_set<int>> DownsampleReadIndicesWithMinsPerAllele(
 
 std::vector<std::unique_ptr<ImageRow>>
 PileupImageEncoderNative::BuildPileupForOneSample(
-    const DeepVariantCall& dv_call, const string& ref_bases,
-    const std::vector<const ::nucleus::genomics::v1::Read*>& reads,
-    int image_start_pos, const vector<std::string>& alt_alleles,
-    const SampleOptions& sample_options, const float mean_coverage,
-    const std::vector<int64_t>* alignment_positions,
-    absl::flat_hash_set<DeepVariantChannelEnum> channels_enum_to_blank) {
+    const DeepVariantCallStruct& dv_call, const string& ref_bases,
+    const std::vector<const ::nucleus::ReadStruct*>& reads, int image_start_pos,
+    const vector<std::string>& alt_alleles, const SampleOptions& sample_options,
+    const float mean_coverage, const std::vector<int64_t>* alignment_positions,
+    const absl::flat_hash_set<DeepVariantChannelEnum>& channels_enum_to_blank) {
   // The width of a pileup is defined by the length of ref_bases. ref_bases must
   // have the correct length.
   CHECK(alignment_positions == nullptr || alignment_positions->empty() ||
@@ -316,10 +358,11 @@ PileupImageEncoderNative::BuildPileupForOneSample(
   rows.reserve(pileup_height);
 
   // Reference band at the top of the image.
-  // TODO Calculate the reference band once and reuse it for each
-  // row.
-  for (int i = 0; i < options_.reference_band_height(); i++) {
-    rows.push_back(EncodeReference(ref_bases));
+  if (options_.reference_band_height() > 0) {
+    const std::unique_ptr<ImageRow> ref_row = EncodeReference(ref_bases);
+    for (int i = 0; i < options_.reference_band_height(); i++) {
+      rows.push_back(std::make_unique<ImageRow>(*ref_row));
+    }
   }
 
   // Create a downsampled vector of read indices.
@@ -347,13 +390,15 @@ PileupImageEncoderNative::BuildPileupForOneSample(
   absl::flat_hash_map<std::string, int> read_name_to_allele_group_map;
   int num_alt_alleles_in_variant = 0;
 
-  if (options_.sort_by_alt_allele_support()) {
-    num_alt_alleles_in_variant = dv_call.variant().alternate_bases_size();
+  bool sort_by_alt_allele = options_.sort_by_alt_allele_support() ||
+                            sample_options.sort_by_alt_allele_support();
+  if (sort_by_alt_allele) {
+    num_alt_alleles_in_variant = dv_call.variant.alternate_bases.size();
     for (int i = 0; i < num_alt_alleles_in_variant; ++i) {
-      const std::string& alt = dv_call.variant().alternate_bases(i);
-      auto it = dv_call.allele_support().find(alt);
-      if (it != dv_call.allele_support().end()) {
-        for (const std::string& read_name : it->second.read_names()) {
+      const std::string& alt = dv_call.variant.alternate_bases[i];
+      auto it = dv_call.allele_support.find(alt);
+      if (it != dv_call.allele_support.end()) {
+        for (const std::string& read_name : it->second) {
           read_name_to_allele_group_map[read_name] = i;
         }
       }
@@ -371,18 +416,18 @@ PileupImageEncoderNative::BuildPileupForOneSample(
     const Read& read = *reads[index];
     std::unique_ptr<ImageRow> image_row =
         EncodeRead(dv_call, ref_bases, read, image_start_pos, alt_alleles,
-                  channels_enum_to_blank);
+                   channels_enum_to_blank);
     if (image_row == nullptr) {
       continue;
     }
 
     int hap_idx = GetHapIndex(read);
     int allele_support_group;
-    if (options_.sort_by_alt_allele_support()) {
+    if (sort_by_alt_allele) {
       // Default to a group that sorts after all specific alt alleles.
       allele_support_group = num_alt_alleles_in_variant;
       std::string read_key =
-          read.fragment_name() + "/" + std::to_string(read.read_number());
+          read.fragment_name + "/" + std::to_string(read.read_number);
       auto map_it = read_name_to_allele_group_map.find(read_key);
       if (map_it != read_name_to_allele_group_map.end()) {
         allele_support_group = map_it->second;
@@ -394,7 +439,7 @@ PileupImageEncoderNative::BuildPileupForOneSample(
 
     int64_t read_align_pos =
         (alignment_positions == nullptr || alignment_positions->empty())
-            ? read.alignment().position().position()
+            ? read.alignment.position.position
             : alignment_positions->at(index);
 
     pileup_of_reads.emplace_back(hap_idx, allele_support_group,
@@ -402,35 +447,26 @@ PileupImageEncoderNative::BuildPileupForOneSample(
                                  std::move(image_row));
   }
 
-  absl::c_stable_sort(pileup_of_reads,
-                   SortImageRows);
+  absl::c_stable_sort(pileup_of_reads, SortImageRows);
   for (auto& [hap_idx, allele_group, pos, read_ptr, row_ptr] :
        pileup_of_reads) {
     rows.push_back(std::move(row_ptr));
   }
 
-  // Finally, fill in any missing rows to bring our image to pileup_height rows
-  // with empty (all black) pixels.
-  int empty_rows = pileup_height - rows.size();
-  int num_channels = AllChannelsEnum("").size();
-  if (empty_rows > 0) {
-    for (int i = 0; i < empty_rows; i++) {
-      rows.push_back(std::make_unique<ImageRow>(
-          ImageRow(ref_bases.size(), num_channels)));
-    }
-  }
-
   // Add average coverage information after reads are added and sorted.
-  vector<DeepVariantChannelEnum> channels = AllChannelsEnum("");
   auto it = std::find(channel_enums_.begin(), channel_enums_.end(),
                       DeepVariantChannelEnum::CH_MEAN_COVERAGE);
   if (it != channel_enums_.end()) {
     int coverage_channel_index = it - channel_enums_.begin();
     int pileup_width = ref_bases.size();
-    for (int i = 0; i < std::min(static_cast<int>(mean_coverage) +
-                                     options_.reference_band_height(),
-                                 pileup_height);
-         i++) {
+    int coverage_rows = std::min(
+        static_cast<int>(mean_coverage) + options_.reference_band_height(),
+        pileup_height);
+    int num_channels = channel_enums_.size();
+    while (static_cast<int>(rows.size()) < coverage_rows) {
+      rows.push_back(std::make_unique<ImageRow>(pileup_width, num_channels));
+    }
+    for (int i = 0; i < coverage_rows; i++) {
       if (i < options_.reference_band_height()) {
         // Reference band at the top of the image.
         rows[i]->channel_data[coverage_channel_index].assign(pileup_width,
@@ -443,46 +479,60 @@ PileupImageEncoderNative::BuildPileupForOneSample(
     }
   }
 
+  // Ensure the first row is non-null so callers can query width and channel
+  // count via rows[0], then leave any remaining empty rows as nullptr to avoid
+  // allocating zero-filled ImageRows.
+  if (rows.empty() && pileup_height > 0) {
+    rows.push_back(
+        std::make_unique<ImageRow>(ref_bases.size(), channel_enums_.size()));
+  }
+  if (static_cast<int>(rows.size()) < pileup_height) {
+    rows.resize(pileup_height);
+  }
+
   return rows;
+}
+
+std::vector<std::unique_ptr<ImageRow>>
+PileupImageEncoderNative::BuildPileupForOneSample(
+    const DeepVariantCall& dv_call, const string& ref_bases,
+    const std::vector<const ::nucleus::ReadStruct*>& reads, int image_start_pos,
+    const vector<std::string>& alt_alleles, const SampleOptions& sample_options,
+    const float mean_coverage, const std::vector<int64_t>* alignment_positions,
+    const absl::flat_hash_set<DeepVariantChannelEnum>& channels_enum_to_blank) {
+  return BuildPileupForOneSample(DeepVariantCallStruct::FromProto(dv_call),
+                                 ref_bases, reads, image_start_pos, alt_alleles,
+                                 sample_options, mean_coverage,
+                                 alignment_positions, channels_enum_to_blank);
 }
 
 int PileupImageEncoderNative::GetHapIndex(const Read& read) {
   int default_hap_idx = 0;
-  if (!options_.sort_by_haplotypes() || !read.info().contains("HP")) {
+  if (!options_.sort_by_haplotypes() || read.info.count("HP") == 0) {
     return default_hap_idx;
   }
-  nucleus::genomics::v1::ListValue read_info_hp = read.info().at("HP");
-  if (read_info_hp.values().empty()) {
+  const std::vector<nucleus::InfoValue>& read_info_hp = read.info.at("HP");
+  if (read_info_hp.empty()) {
     return default_hap_idx;
   }
-  const nucleus::genomics::v1::Value& hp_field = read_info_hp.values(0);
-  if (hp_field.kind_case() != nucleus::genomics::v1::Value::kIntValue) {
+  const nucleus::InfoValue& hp_field = read_info_hp.at(0);
+  if (hp_field.type != nucleus::InfoValue::kInt) {
     return default_hap_idx;
   }
-  int hp_value = hp_field.int_value();
-  int hp_tag_for_assembly_polishing = options_.hp_tag_for_assembly_polishing();
-  if (hp_tag_for_assembly_polishing > 0 &&
-      hp_value == hp_tag_for_assembly_polishing) {
-    // For the target HP tag, set it to -1 so it will be sorted on top of the
-    // pileup image.
-    return -1;
-  } else if (hp_value < 0) {
+  int hp_value = hp_field.int_value;
+  if (hp_value < 0) {
     // For reads with HP < 0, assume it is not tagged.
     return 0;
-  } else {
-    return hp_value;
   }
+  return hp_value;
 }
 
 std::unique_ptr<ImageRow> PileupImageEncoderNative::EncodeRead(
-    const DeepVariantCall& dv_call, absl::string_view ref_bases,
+    const DeepVariantCallStruct& dv_call, absl::string_view ref_bases,
     const Read& read, int image_start_pos,
     const vector<std::string>& alt_alleles,
-    const absl::flat_hash_set<DeepVariantChannelEnum> channels_enum_to_blank) {
-  int num_channels = AllChannelsEnum("").size();
-  ImageRow img_row(ref_bases.size(), num_channels);
-
-  const int mapping_quality = read.alignment().mapping_quality();
+    const absl::flat_hash_set<DeepVariantChannelEnum>& channels_enum_to_blank) {
+  const int mapping_quality = read.alignment.mapping_quality;
   const int min_mapping_quality =
       options_.read_requirements().min_mapping_quality();
   if (mapping_quality < min_mapping_quality) {
@@ -490,15 +540,13 @@ std::unique_ptr<ImageRow> PileupImageEncoderNative::EncodeRead(
     return nullptr;
   }
 
+  int num_channels = channel_enums_.size();
+  auto img_row = std::make_unique<ImageRow>(ref_bases.size(), num_channels);
+
   // Calculate Channels
   Channels channel_set{options_};
-  img_row.channel_data =
-      std::vector<std::vector<unsigned char>>(channel_enums_.size());
-  for (int i = 0; i < channel_enums_.size(); ++i) {
-    img_row.channel_data[i] = std::vector<unsigned char>(ref_bases.size(), 0);
-  }
   bool ok = channel_set.CalculateChannels(
-      img_row.channel_data, channel_enums_, read, ref_bases, dv_call,
+      img_row->channel_data, channel_enums_, read, ref_bases, dv_call,
       alt_alleles, image_start_pos, channels_enum_to_blank);
   // Bail out if we found an issue while calculating channels
   // (a low-quality base at the call site, mapping quality is too low, etc)
@@ -506,7 +554,16 @@ std::unique_ptr<ImageRow> PileupImageEncoderNative::EncodeRead(
     return nullptr;
   }
 
-  return std::make_unique<ImageRow>(img_row);
+  return img_row;
+}
+
+std::unique_ptr<ImageRow> PileupImageEncoderNative::EncodeRead(
+    const DeepVariantCall& dv_call, absl::string_view ref_bases,
+    const Read& read, int image_start_pos,
+    const vector<std::string>& alt_alleles,
+    const absl::flat_hash_set<DeepVariantChannelEnum>& channels_enum_to_blank) {
+  return EncodeRead(DeepVariantCallStruct::FromProto(dv_call), ref_bases, read,
+                    image_start_pos, alt_alleles, channels_enum_to_blank);
 }
 
 std::unique_ptr<ImageRow> PileupImageEncoderNative::EncodeReference(

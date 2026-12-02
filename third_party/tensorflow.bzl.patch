@@ -1,6 +1,6 @@
---- ../tensorflow/tensorflow/tensorflow.bzl.orig	2024-12-18 06:57:21.962949628 +0000
-+++ ../tensorflow/tensorflow/tensorflow.bzl	2024-12-18 06:55:42.651140412 +0000
-@@ -2935,7 +2935,7 @@
+--- /tmp/tensorflow.bzl.orig	2026-08-04 21:52:52.053569757 -0500
++++ /tmp/tensorflow.bzl.modified	2026-08-04 21:54:02.209445114 -0500
+@@ -3007,7 +3007,7 @@
          deps = [],
          **kwargs):
      # Mark common dependencies as required for build_cleaner.
@@ -9,7 +9,7 @@
  
      native.cc_library(
          name = name,
-@@ -2945,10 +2945,32 @@
+@@ -3017,10 +3017,33 @@
              "-parse_headers",
          ],
          tags = tags,
@@ -22,11 +22,12 @@
 +    """Creates a symbolic link between src and out."""
 +    out = ctx.outputs.out
 +    src = ctx.attr.src.files.to_list()[0]
-+    cmd = "ln -f -r -s %s %s" % (src.path, out.path)
 +    ctx.actions.run_shell(
 +        inputs = [src],
 +        outputs = [out],
-+        command = cmd,
++        arguments = [src.path, out.path],
++        use_default_shell_env = True,
++        command = '"${PYTHON_BIN_PATH:-python3}" -c \'import os,sys; s,d=sys.argv[1:3]; os.path.lexists(d) and os.unlink(d); os.symlink(os.path.relpath(s, os.path.dirname(d) or "."), d)\' "$1" "$2"',
 +    )
 +
 +symlink = rule(
@@ -43,7 +44,7 @@
  # buildozer: disable=function-docstring-args
  def pybind_extension_opensource(
          name,
-@@ -3083,46 +3105,46 @@
+@@ -3155,46 +3178,46 @@
          if link_in_framework:
              srcs += tf_binary_additional_srcs()
  
@@ -130,7 +131,7 @@
  
          # For Windows, emulate the above filegroup with the shared object.
          native.alias(
-@@ -3144,11 +3166,21 @@
+@@ -3216,11 +3239,21 @@
          testonly = testonly,
      )
  

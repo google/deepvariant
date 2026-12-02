@@ -67,6 +67,7 @@ class ResourcesTest(absltest.TestCase):
         mock.patch.object(resources, '_get_cpu_count', return_value=3),
         mock.patch.object(resources, '_get_cpu_frequency', return_value=2312.4),
         mock.patch.object(resources, '_get_total_memory', return_value=1234),
+        mock.patch.object(resources.sys, 'platform', 'linux'),
         mock.patch.object(
             resources.resource,
             'getrusage',
@@ -108,6 +109,28 @@ class ResourcesTest(absltest.TestCase):
   def test_start_returns_self(self):
     monitor = resources.ResourceMonitor()
     self.assertIs(monitor.start(), monitor)
+
+  def test_metrics_on_macos(self):
+    # On macOS, ru_maxrss is in bytes and psutil has no io_counters().
+    process_mock = mock.Mock(spec=[])
+    with (
+        mock.patch.object(resources.sys, 'platform', 'darwin'),
+        mock.patch.object(
+            resources.resource,
+            'getrusage',
+            return_value=mock.Mock(
+                ru_utime=1.0, ru_stime=2.0, ru_maxrss=3 * 1024 * 1024
+            ),
+        ),
+        mock.patch.object(
+            resources.psutil, 'Process', return_value=process_mock
+        ),
+    ):
+      with resources.ResourceMonitor() as monitor:
+        metrics = monitor.metrics()
+        self.assertEqual(metrics.memory_peak_rss_mb, 3)
+        self.assertEqual(metrics.read_bytes, 0)
+        self.assertEqual(metrics.write_bytes, 0)
 
   def test_metrics_without_start_raises_exception(self):
     monitor = resources.ResourceMonitor()

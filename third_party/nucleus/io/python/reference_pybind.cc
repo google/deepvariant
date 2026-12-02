@@ -30,6 +30,8 @@
  *
  */
 
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
 #include <pybind11/pybind11.h>
@@ -54,17 +56,37 @@ PYBIND11_MODULE(reference, m) {
       .def_property_readonly("contig_names", &GenomeReference::ContigNames)
       .def_property_readonly("contigs", &GenomeReference::Contigs)
       .def("contig", &GenomeReference::Contig, py::arg("chrom"))
-      .def("bases", &GenomeReference::GetBases, py::arg("region"))
+      .def("bases",
+           py::overload_cast<const RangeStruct&>(&GenomeReference::GetBases,
+                                                 py::const_),
+           py::arg("region"))
+      .def("bases",
+           py::overload_cast<const nucleus::genomics::v1::Range&>(
+               &GenomeReference::GetBases, py::const_),
+           py::arg("region"))
       .def("iterate",
-           [](const GenomeReference& self) {
-             auto cpp_result = self.Iterate();
-             auto ret0 = py::cast(std::move(cpp_result));
-             auto postproc = py::module_::import(
-                 "third_party.nucleus.io.clif_postproc");
-             return postproc.attr("WrappedReferenceIterable")(ret0);
+           [](GenomeReference& self) {
+             auto it = self.Iterate();
+             if (!it.ok()) {
+               throw py::value_error(it.status().ToString());
+             }
+             if (it.ValueOrDie() == nullptr) {
+               throw py::value_error(
+                   "Cannot create concurrent iterator on GenomeReference. "
+                   "Another iterator is still active. Try wrapping your call "
+                   "to the iterator in a `with` block or materializing the "
+                   "entire iterable explicitly.");
+             }
+             return it.ConsumeValueOrDie();
            })
       .def("has_contig", &GenomeReference::HasContig, py::arg("contig_name"))
-      .def("is_valid_interval", &GenomeReference::IsValidInterval,
+      .def("is_valid_interval",
+           py::overload_cast<const RangeStruct&>(
+               &GenomeReference::IsValidInterval, py::const_),
+           py::arg("region"))
+      .def("is_valid_interval",
+           py::overload_cast<const nucleus::genomics::v1::Range&>(
+               &GenomeReference::IsValidInterval, py::const_),
            py::arg("region"))
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__",
@@ -105,6 +127,19 @@ PYBIND11_MODULE(reference, m) {
            [](UnindexedFastaReader& self, py::args) { return self.Close(); });
 
   py::classh<GenomeReferenceRecordIterable>(m, "GenomeReferenceRecordIterable")
+      .def("__iter__", [](py::object self) { return self; })
+      .def("__next__",
+           [](GenomeReferenceRecordIterable& self) {
+             GenomeReferenceRecord record;
+             StatusOr<bool> status = self.Next(&record);
+             if (!status.ok()) {
+               throw py::value_error(status.status().ToString());
+             }
+             if (!status.ValueOrDie()) {
+               throw py::stop_iteration();
+             }
+             return record;
+           })
       .def("Next",
            [](GenomeReferenceRecordIterable& self) {
              GenomeReferenceRecord record;

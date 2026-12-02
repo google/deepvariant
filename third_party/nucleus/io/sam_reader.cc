@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -45,9 +46,9 @@
 #include <vector>
 
 #include "absl/log/log.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
@@ -58,6 +59,7 @@
 #include "third_party/nucleus/core/status.h"
 #include "third_party/nucleus/core/statusor.h"
 #include "third_party/nucleus/io/hts_path.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/sam_utils.h"
 #include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
@@ -68,10 +70,10 @@
 #include "google/protobuf/repeated_field.h"
 #include "re2/re2.h"
 
-
 namespace nucleus {
 
 using absl::string_view;
+using nucleus::ReadStruct;
 using nucleus::genomics::v1::CigarUnit;
 using nucleus::genomics::v1::Position;
 using nucleus::genomics::v1::Range;
@@ -215,34 +217,162 @@ void AddProgramToHeader(const string& line,
 // If you're modifying this function, please make sure any fields here have
 // been previously filled.
 bool PartialReadSatisfiesRequirements(
-    const Read& read,
+    const nucleus::ReadStruct& read,
     const nucleus::genomics::v1::ReadRequirements& requirements) {
-  // Using the fields that have been filled so far to check a subset of the
-  // requirement in ReadSatisfiesRequirements function in utils.cc.
-  // This helps us to abort earlier as needed.
-  return (requirements.keep_duplicates() || !read.duplicate_fragment()) &&
+  return (requirements.keep_duplicates() || !read.duplicate_fragment) &&
          (requirements.keep_failed_vendor_quality_checks() ||
-          !read.failed_vendor_quality_checks()) &&
+          !read.failed_vendor_quality_checks) &&
          (requirements.keep_secondary_alignments() ||
-          !read.secondary_alignment()) &&
+          !read.secondary_alignment) &&
          (requirements.keep_supplementary_alignments() ||
-          !read.supplementary_alignment());
+          !read.supplementary_alignment);
 }
 
+bool IsReadProperlyPlaced(const nucleus::ReadStruct& read) {
+  return (read.number_reads < 2 || read.proper_placement ||
+          !read.has_next_mate_position ||
+          read.next_mate_position.reference_name.empty() ||
+          !read.has_alignment ||
+          read.alignment.position.reference_name ==
+              read.next_mate_position.reference_name);
+}
+
+nucleus::genomics::v1::SamHeader ParseSamHeader(const bam_hdr_t* header) {
+  nucleus::genomics::v1::SamHeader sam_header;
+  if (header == nullptr) return sam_header;
+
+  if (header->text != nullptr) {
+    const std::vector<string> header_lines_split =
+        absl::StrSplit(header->text, '\n');
+
+    for (const string& header_line : header_lines_split) {
+      if (header_line.length() < 3) continue;
+      const string& header_tag = header_line.substr(0, 3);
+      if (header_tag == kSamHeaderTag) {
+        AddHeaderLineToHeader(header_line, sam_header);
+      } else if (header_tag == kSamReferenceSequenceTag) {
+        // We parse contigs separately below since they are structured by SAM
+        // already.
+      } else if (header_tag == kSamReadGroupTag) {
+        AddReadGroupToHeader(header_line,
+                             sam_header.mutable_read_groups()->Add());
+      } else if (header_tag == kSamProgramTag) {
+        AddProgramToHeader(header_line, sam_header.mutable_programs()->Add());
+      } else if (header_tag == kSamCommentTag) {
+        // Start at pos 4 to exclude the tab character after the tag.
+        sam_header.add_comments(header_line.length() > 4 ? header_line.substr(4) : "");
+      } else if (header_tag.empty()) {
+        // Allow blank header lines
+      } else {
+        LOG(WARNING) << "Unrecognized SAM header type, ignoring: " << header_line;
+      }
+    }
+  }
+  for (int i = 0; i < header->n_targets; ++i) {
+    nucleus::genomics::v1::ContigInfo* contig =
+        sam_header.mutable_contigs()->Add();
+    contig->set_name(header->target_name[i]);
+    contig->set_n_bases(header->target_len[i]);
+    contig->set_pos_in_fasta(i);
+  }
+  return sam_header;
+}
+
+// Checks all ReadRequirements directly from the raw htslib bam1_t record,
+// avoiding the expensive ConvertToPb conversion. This function replicates the
+// combined logic of PartialReadSatisfiesRequirements (duplicate, QC fail,
+// secondary, supplementary checks) and the full ReadSatisfiesRequirements
+// (alignment, proper placement, mapping quality checks) but operates on the
+// bam1_core_t flags and fields instead of converting to ReadStruct.
+//
+// Parameters:
+//   b: Raw htslib BAM record containing core flags, tid, mtid, etc.
+//   requirements: The ReadRequirements proto specifying which reads to keep.
+//
+// Returns true if the raw read satisfies all requirements.
+bool RawReadSatisfiesRequirements(
+    const bam1_t* b,
+    const nucleus::genomics::v1::ReadRequirements& requirements) {
+  const bam1_core_t* c = &b->core;
+
+  // Partial requirements: duplicate, vendor QC fail, secondary, supplementary.
+  if (!requirements.keep_duplicates() && (c->flag & BAM_FDUP)) return false;
+  if (!requirements.keep_failed_vendor_quality_checks() &&
+      (c->flag & BAM_FQCFAIL))
+    return false;
+  if (!requirements.keep_secondary_alignments() && (c->flag & BAM_FSECONDARY))
+    return false;
+  if (!requirements.keep_supplementary_alignments() &&
+      (c->flag & BAM_FSUPPLEMENTARY))
+    return false;
+
+  // Full requirements: alignment status.
+  bool is_mapped = !(c->flag & BAM_FUNMAP);
+  if (!requirements.keep_unaligned() && !is_mapped) return false;
+
+  // Mapping quality check (only for mapped reads).
+  if (is_mapped && c->qual < requirements.min_mapping_quality()) return false;
+
+  // Proper placement check.
+  if (!requirements.keep_improperly_placed()) {
+    bool paired = c->flag & BAM_FPAIRED;
+    int number_reads = paired ? 2 : 1;
+    bool proper_placement = c->flag & BAM_FPROPER_PAIR;
+    bool mate_is_mapped = paired && !(c->flag & BAM_FMUNMAP) && c->mtid >= 0;
+
+    // Mirror IsReadProperlyPlaced logic on raw fields.
+    bool is_properly_placed =
+        (number_reads < 2 || proper_placement || !mate_is_mapped ||
+         !is_mapped || (c->tid >= 0 && c->tid == c->mtid));
+    if (!is_properly_placed) return false;
+  }
+
+  return true;
+}
 }  // namespace
 
 namespace sam_reader_internal {
+
+// Validates that a BAM record's tid and mtid fall within [-1, h->n_targets)
+// and have non-null target_name entries when >= 0. htslib's sam_read1_bam only
+// checks tid and mtid when passed a non-null header, and older htslib versions
+// leave fp->bam_header null on BAM files during Query().
+::nucleus::Status ValidateRecordContigIds(const bam_hdr_t* h, const bam1_t* b) {
+  if (h == nullptr) {
+    return ::nucleus::InvalidArgument("BAM header cannot be null");
+  }
+  if (b == nullptr) {
+    return ::nucleus::InvalidArgument("BAM record cannot be null");
+  }
+  const bam1_core_t* c = &b->core;
+  if (h->n_targets < 0 || c->tid < -1 || c->tid >= h->n_targets ||
+      (c->tid >= 0 &&
+       (h->target_name == nullptr || h->target_name[c->tid] == nullptr))) {
+    return ::nucleus::DataLoss(absl::StrCat(
+        "BAM record tid (", c->tid, ") out of range [-1, ", h->n_targets, ")"));
+  }
+  if (c->mtid < -1 || c->mtid >= h->n_targets ||
+      (c->mtid >= 0 &&
+       (h->target_name == nullptr || h->target_name[c->mtid] == nullptr))) {
+    return ::nucleus::DataLoss(absl::StrCat("BAM record mtid (", c->mtid,
+                                            ") out of range [-1, ",
+                                            h->n_targets, ")"));
+  }
+  return ::nucleus::Status();
+}
+
 // Returns false if Read does not satisfy all of the ReadRequirements.
 bool ReadSatisfiesRequirements(
-    const Read& read,
+    const nucleus::ReadStruct& read,
     const nucleus::genomics::v1::ReadRequirements& requirements) {
   return PartialReadSatisfiesRequirements(read, requirements) &&
-         (requirements.keep_unaligned() || read.has_alignment()) &&
+         (requirements.keep_unaligned() || read.has_alignment) &&
          (requirements.keep_improperly_placed() ||
           IsReadProperlyPlaced(read)) &&
-         (!read.has_alignment() || read.alignment().mapping_quality() >=
-                                       requirements.min_mapping_quality());
+         (!read.has_alignment ||
+          read.alignment.mapping_quality >= requirements.min_mapping_quality());
 }
+
 }  // namespace sam_reader_internal
 
 // -----------------------------------------------------------------------------
@@ -293,7 +423,7 @@ static inline bool StartsWith(const string& query, const char prefix[],
 //   otherwise will contain an error_message describing the problem.
 ::nucleus::Status ParseAuxFields(const bam1_t* b,
                                  const SamReaderOptions& options,
-                                 Read* read_message) {
+                                 nucleus::ReadStruct* read_message) {
   if (options.aux_field_handling() != SamReaderOptions::PARSE_ALL_AUX_FIELDS) {
     return ::nucleus::Status();
   }
@@ -318,7 +448,7 @@ static inline bool StartsWith(const string& query, const char prefix[],
         if (include_tag) {
           // Safe since we know s is at least 4 bytes from the end.
           const string value = string(reinterpret_cast<char*>(s), 1);
-          SetInfoField(tag, value, read_message);
+          nucleus::SetReadStructInfoField(tag, value, read_message);
         }
         s += 1;
       } break;
@@ -336,14 +466,16 @@ static inline bool StartsWith(const string& query, const char prefix[],
         const int value = bam_aux2i(s - 1);
         if (value == 0 && errno == EINVAL)
           return ::nucleus::DataLoss("Malformed tag " + tag);
-        if (include_tag) SetInfoField(tag, value, read_message);
+        if (include_tag)
+          nucleus::SetReadStructInfoField(tag, value, read_message);
         s += size;
       } break;
       // A 4-byte floating point.
       case 'f': {
         if (end - s < 4) return ::nucleus::DataLoss("Malformed tag " + tag);
         const float value = le_to_float(s);
-        if (include_tag) SetInfoField(tag, value, read_message);
+        if (include_tag)
+          nucleus::SetReadStructInfoField(tag, value, read_message);
         s += 4;
       } break;
       // Z and H are null-terminated strings.
@@ -357,14 +489,15 @@ static inline bool StartsWith(const string& query, const char prefix[],
         // The H hex tag is not really used and likely deprecated (see:
         // https://sourceforge.net/p/samtools/mailman/message/28274509/
         // so we are explicitly skipping them here.
-        if (type == 'Z' && include_tag) SetInfoField(tag, value, read_message);
+        if (type == 'Z' && include_tag)
+          nucleus::SetReadStructInfoField(tag, value, read_message);
       } break;
       // B is an array of atomic types (strings, ints, floats).
       case 'B': {
         const uint8_t sub_type = *s++;
         const int element_size = HtslibAuxSize(sub_type);
         if (element_size < 0)
-          return ::nucleus::DataLoss("element_size == 0 for tag " + tag);
+          return ::nucleus::DataLoss("invalid element_size for tag " + tag);
         // Prevents us from reading off the end of our buffer with le_to_u32.
         if (end - s < 4)
           return ::nucleus::DataLoss("data too short for tag " + tag);
@@ -372,6 +505,15 @@ static inline bool StartsWith(const string& query, const char prefix[],
         // We need to skip 4 bytes for n_elements int that occurs before the
         // array.
         s += 4;
+        // Reject an element count that would walk past the end of the
+        // record. Every scalar aux branch above already bounds-checks; the
+        // 'B' array branch must too. Compute in 64-bit: n_elements is read as
+        // a uint32 into an int, so a value >= 2^31 is itself negative.
+        if (n_elements < 0 ||
+            static_cast<int64_t>(n_elements) * element_size > (end - s)) {
+          return ::nucleus::DataLoss("B-array length exceeds record for tag " +
+                                     tag);
+        }
         if (sub_type == 'c') {
           std::vector<int8_t> all_values;
           for (int i = 0; i < n_elements; i++) {
@@ -382,8 +524,8 @@ static inline bool StartsWith(const string& query, const char prefix[],
             s += element_size;
           }
           if (include_tag) {
-            SetInfoField(tag, all_values, read_message);
-            SetInfoFieldType(tag, sub_type, read_message);
+            nucleus::SetReadStructInfoField(tag, all_values, read_message);
+            nucleus::SetReadStructInfoFieldType(tag, sub_type, read_message);
           }
         } else if (sub_type == 'C') {
           std::vector<uint8_t> all_values;
@@ -395,8 +537,8 @@ static inline bool StartsWith(const string& query, const char prefix[],
             s += element_size;
           }
           if (include_tag && n_elements > 0) {
-            SetInfoField(tag, all_values, read_message);
-            SetInfoFieldType(tag, sub_type, read_message);
+            nucleus::SetReadStructInfoField(tag, all_values, read_message);
+            nucleus::SetReadStructInfoFieldType(tag, sub_type, read_message);
           }
         } else if (sub_type == 's') {
           std::vector<int16_t> all_values;
@@ -408,8 +550,8 @@ static inline bool StartsWith(const string& query, const char prefix[],
             s += element_size;
           }
           if (include_tag) {
-            SetInfoField(tag, all_values, read_message);
-            SetInfoFieldType(tag, sub_type, read_message);
+            nucleus::SetReadStructInfoField(tag, all_values, read_message);
+            nucleus::SetReadStructInfoFieldType(tag, sub_type, read_message);
           }
         } else if (sub_type == 'S') {
           std::vector<uint16_t> all_values;
@@ -421,8 +563,8 @@ static inline bool StartsWith(const string& query, const char prefix[],
             s += element_size;
           }
           if (include_tag) {
-            SetInfoField(tag, all_values, read_message);
-            SetInfoFieldType(tag, sub_type, read_message);
+            nucleus::SetReadStructInfoField(tag, all_values, read_message);
+            nucleus::SetReadStructInfoFieldType(tag, sub_type, read_message);
           }
         } else if (sub_type == 'i') {
           std::vector<int32_t> all_values;
@@ -434,8 +576,8 @@ static inline bool StartsWith(const string& query, const char prefix[],
             s += element_size;
           }
           if (include_tag) {
-            SetInfoField(tag, all_values, read_message);
-            SetInfoFieldType(tag, sub_type, read_message);
+            nucleus::SetReadStructInfoField(tag, all_values, read_message);
+            nucleus::SetReadStructInfoFieldType(tag, sub_type, read_message);
           }
         } else if (sub_type == 'I') {
           std::vector<uint32_t> all_values;
@@ -447,8 +589,8 @@ static inline bool StartsWith(const string& query, const char prefix[],
             s += element_size;
           }
           if (include_tag) {
-            SetInfoField(tag, all_values, read_message);
-            SetInfoFieldType(tag, sub_type, read_message);
+            nucleus::SetReadStructInfoField(tag, all_values, read_message);
+            nucleus::SetReadStructInfoFieldType(tag, sub_type, read_message);
           }
         } else if (sub_type == 'f') {
           std::vector<float> all_values;
@@ -460,8 +602,8 @@ static inline bool StartsWith(const string& query, const char prefix[],
             s += element_size;
           }
           if (include_tag) {
-            SetInfoField(tag, all_values, read_message);
-            SetInfoFieldType(tag, sub_type, read_message);
+            nucleus::SetReadStructInfoField(tag, all_values, read_message);
+            nucleus::SetReadStructInfoFieldType(tag, sub_type, read_message);
           }
         } else {
           return ::nucleus::DataLoss("Unknown subtype " +
@@ -477,7 +619,6 @@ static inline bool StartsWith(const string& query, const char prefix[],
   // Everything parsed correctly, so we return OK.
   return ::nucleus::Status();
 }
-
 
 template <class T>
 std::vector<T> AsVector(const google::protobuf::RepeatedPtrField<T>& container) {
@@ -519,7 +660,7 @@ constexpr LazyRE2 kBaseModificationRegexp = {
     R"(([ACGTUN])([-+])([a-z]+|[0-9]+)([.?]?))"};
 
 std::map<string, string> ParseBaseModifications(
-    const Read& read) {
+    const nucleus::ReadStruct& read) {
   /*
   Parse MM (base modifications) and ML (modification probabilities) AUX tags
   and construct a map of base modification values.
@@ -565,8 +706,8 @@ std::map<string, string> ParseBaseModifications(
   */
   std::map<string, string> result = {};
 
-  if (!read.info().contains("MM") || !read.info().contains("ML") ||
-      read.info().at("MM").values_size() == 0) {
+  if (read.info.count("MM") == 0 || read.info.count("ML") == 0 ||
+      read.info.at("MM").size() == 0) {
     return result;
   }
 
@@ -575,13 +716,13 @@ std::map<string, string> ParseBaseModifications(
   // then hard-clipping was performed and we cannot reliably
   // use base modification information.
   int32_t mn_size;
-  if (read.info().contains("MN")) {
-    mn_size = read.info().at("MN").values()[0].int_value();
+  if (read.info.count("MN") > 0) {
+    mn_size = read.info.at("MN")[0].int_value;
   } else {
-    mn_size = read.aligned_sequence().size();
+    mn_size = read.aligned_sequence.size();
   }
 
-  if (mn_size != read.aligned_sequence().size()) {
+  if (mn_size != read.aligned_sequence.size()) {
     LOG_FIRST_N(WARNING, 1) << "MN tag does not match sequence length. "
                                "base-modification information will be "
                                "ignored.";
@@ -589,31 +730,28 @@ std::map<string, string> ParseBaseModifications(
   }
 
   string seq;
-  if (read.alignment().position().reverse_strand()) {
-    seq = GetReverseComplement(read.aligned_sequence());
+  if (read.alignment.position.reverse_strand) {
+    seq = GetReverseComplement(read.aligned_sequence);
   } else {
-    seq = read.aligned_sequence();
+    seq = read.aligned_sequence;
   }
 
-  auto ml_values = AsVector(read.info().at("ML").values());
+  auto ml_values = read.info.at("ML");
 
   const auto mm_base_mods = absl::StrSplit(
-      absl::StripSuffix(read.info().at("MM").values(0).string_value(), ";"),
-      ';'
-  );
+      absl::StripSuffix(read.info.at("MM")[0].string_value, ";"), ';');
 
   // Wheras MM tag separates base modifications with a semicolon, the ML tag
   // concatenates the probabilities for each modification.
   int ml_offset = 0;
 
   string modification_spec;
-  std::vector<uint8_t> base_modifications = std::vector<uint8_t>(
-      read.aligned_sequence().size(), 0);
+  std::vector<uint8_t> base_modifications =
+      std::vector<uint8_t>(read.aligned_sequence.size(), 0);
 
-  for (const auto &mm_base_mod : mm_base_mods) {
+  for (const auto& mm_base_mod : mm_base_mods) {
     int mm_split_idx = 0;
-    std::vector<string> mm_base_mod_split =
-        absl::StrSplit(mm_base_mod, ',');
+    std::vector<string> mm_base_mod_split = absl::StrSplit(mm_base_mod, ',');
     // Continue if no bases are modified.
     if (mm_base_mod_split.size() <= 1) continue;
 
@@ -621,12 +759,9 @@ std::map<string, string> ParseBaseModifications(
     // Currently we only support 5mC methylation.
     const int num_captures = 5;
     std::vector<absl::string_view> captures(num_captures);
-    kBaseModificationRegexp->Match(mm_base_mod_split[0],
-                                   0,
-                                   mm_base_mod_split[0].size(),
-                                   RE2::Anchor::ANCHOR_BOTH,
-                                   captures.data(),
-                                   num_captures);
+    kBaseModificationRegexp->Match(
+        mm_base_mod_split[0], 0, mm_base_mod_split[0].size(),
+        RE2::Anchor::ANCHOR_BOTH, captures.data(), num_captures);
     char base = captures.at(1)[0];
     char strand = captures.at(2)[0];
     absl::string_view modification = captures.at(3);
@@ -645,13 +780,11 @@ std::map<string, string> ParseBaseModifications(
       continue;
     }
 
-    base_modifications = std::vector<unsigned char>(
-        read.aligned_sequence().size(), 0);
+    base_modifications =
+        std::vector<unsigned char>(read.aligned_sequence.size(), 0);
     // Remove the first element which defines the type of base modification.
-    mm_base_mod_split.erase(
-        mm_base_mod_split.begin(),
-        mm_base_mod_split.begin() + 1
-    );
+    mm_base_mod_split.erase(mm_base_mod_split.begin(),
+                            mm_base_mod_split.begin() + 1);
 
     int base_count = 0;
     int mm_delta = std::stoi(mm_base_mod_split[mm_split_idx]);
@@ -669,7 +802,7 @@ std::map<string, string> ParseBaseModifications(
           }
           // Convert int32 to uint8_t:
           base_modifications[pos] =
-              ml_values[mm_split_idx + ml_offset].int_value();
+              ml_values[mm_split_idx + ml_offset].int_value;
           base_count = 0;
           mm_split_idx++;
           if (mm_split_idx >= mm_base_mod_split.size()) {
@@ -683,7 +816,7 @@ std::map<string, string> ParseBaseModifications(
                 base_modifications.size());
             // Reverse base modifications if they were aligned to the reverse
             // strand.
-            if (read.alignment().position().reverse_strand()) {
+            if (read.alignment.position.reverse_strand) {
               std::reverse(base_modification_str.begin(),
                            base_modification_str.end());
             }
@@ -696,16 +829,13 @@ std::map<string, string> ParseBaseModifications(
                   base_modification_str.size(), 0);
               for (size_t i = 0; i < base_modification_str.size(); ++i) {
                 merged_base_modifications[i] = std::max(
-                    result[modification_spec][i],
-                    base_modification_str[i]);
+                    result[modification_spec][i], base_modification_str[i]);
               }
               result[modification_spec] = merged_base_modifications;
               break;
             } else {
-              result.insert(std::make_pair(
-                  modification_spec,
-                  std::move(base_modification_str)
-                  ));
+              result.insert(std::make_pair(modification_spec,
+                                           std::move(base_modification_str)));
               break;
             }
           }
@@ -723,17 +853,16 @@ std::map<string, string> ParseBaseModifications(
 // aligned_quality is read either from "QUAL" field or from "OQ" tag in SAM/BAM.
 ::nucleus::Status AssignAlignedQuality(const bam1_t* b,
                                        const SamReaderOptions& options,
-                                       Read* read_message) {
+                                       nucleus::ReadStruct* read_message) {
   const bam1_core_t* c = &b->core;
   // Use optional "OQ" tag.
   if (options.use_original_base_quality_scores()) {
-    const auto& info = read_message->info();
+    const auto& info = read_message->info;
     auto info_it = info.find(kOQ);
-    if (info_it != read_message->info().end() &&
-        !info_it->second.values().empty()) {
-      string* quality = read_message->mutable_aligned_quality();
-      const auto& oq_tag_value = *(info_it->second.values().begin());
-      for (char c : oq_tag_value.string_value()) {
+    if (info_it != read_message->info.end() && !info_it->second.empty()) {
+      string* quality = &read_message->aligned_quality;
+      const auto& oq_tag_value = *(info_it->second.begin());
+      for (char c : oq_tag_value.string_value) {
         quality->push_back(static_cast<char>(c - 33));
       }
       return ::nucleus::Status();
@@ -742,7 +871,7 @@ std::map<string, string> ParseBaseModifications(
     if (c->l_qseq) {
       uint8_t* quals = bam_get_qual(b);
       if (quals[0] != 0xff) {  // Not missing
-        string* quality = read_message->mutable_aligned_quality();
+        string* quality = &read_message->aligned_quality;
         quality->reserve(c->l_qseq);
         quality->assign(reinterpret_cast<char*>(quals), c->l_qseq);
         return ::nucleus::Status();
@@ -753,37 +882,41 @@ std::map<string, string> ParseBaseModifications(
                            "Could not read base quality scores");
 }
 
+namespace sam_reader_internal {
+
 // Returns with tensorflow::error::Code::ABORTED if the read doesn't
 // satisfy read requirements. When that happens, the function aborts early and
 // doesn't fill the other fields such as aligned_sequence, which can be
 // expensive in long reads.
 ::nucleus::Status ConvertToPb(const bam_hdr_t* h, const bam1_t* b,
                               const SamReaderOptions& options,
-                              Read* read_message) {
+                              nucleus::ReadStruct* read_message) {
   CHECK(h != nullptr) << "BAM header cannot be null";
   CHECK(b != nullptr) << "BAM record cannot be null";
   CHECK(read_message != nullptr) << "Read record cannot be null";
 
-  read_message->Clear();
+  *read_message = nucleus::ReadStruct();
+
+  NUCLEUS_RETURN_IF_ERROR(ValidateRecordContigIds(h, b));
 
   const bam1_core_t* c = &b->core;
 
   // Grab a bunch of basic information from the bam1_t record and put it into
   // our protobuf.
-  read_message->set_fragment_name(bam_get_qname(b));
-  read_message->set_fragment_length(c->isize);
-  read_message->set_proper_placement(c->flag & BAM_FPROPER_PAIR);
-  read_message->set_duplicate_fragment(c->flag & BAM_FDUP);
-  read_message->set_failed_vendor_quality_checks(c->flag & BAM_FQCFAIL);
-  read_message->set_secondary_alignment(c->flag & BAM_FSECONDARY);
-  read_message->set_supplementary_alignment(c->flag & BAM_FSUPPLEMENTARY);
+  read_message->fragment_name = bam_get_qname(b);
+  read_message->fragment_length = c->isize;
+  read_message->proper_placement = c->flag & BAM_FPROPER_PAIR;
+  read_message->duplicate_fragment = c->flag & BAM_FDUP;
+  read_message->failed_vendor_quality_checks = c->flag & BAM_FQCFAIL;
+  read_message->secondary_alignment = c->flag & BAM_FSECONDARY;
+  read_message->supplementary_alignment = c->flag & BAM_FSUPPLEMENTARY;
 
   // Set the pairing information, which has a bit of complex logic to it. The
   // read number and number_reads per fragment depends on whether the read is
   // paired and, if so, whether it's the first or second read.
   bool paired = c->flag & BAM_FPAIRED;
-  read_message->set_read_number(c->flag & BAM_FREAD1 || !paired ? 0 : 1);
-  read_message->set_number_reads(paired ? 2 : 1);
+  read_message->read_number = c->flag & BAM_FREAD1 || !paired ? 0 : 1;
+  read_message->number_reads = paired ? 2 : 1;
 
   if (options.has_read_requirements() &&
       !PartialReadSatisfiesRequirements(*read_message,
@@ -794,7 +927,7 @@ std::map<string, string> ParseBaseModifications(
 
   if (c->l_qseq) {
     // Convert the seq if it is present.
-    string* read_seq = read_message->mutable_aligned_sequence();
+    string* read_seq = &read_message->aligned_sequence;
     read_seq->reserve(c->l_qseq);
     uint8_t* seq = bam_get_seq(b);  // seq is stored as 8-bit offsets.
     for (int i = 0; i < c->l_qseq; ++i) {
@@ -806,24 +939,27 @@ std::map<string, string> ParseBaseModifications(
 
   if (!(c->flag & BAM_FUNMAP)) {
     // If the read is mapped, set the mapping information in read_message.
-    auto* linear_alignment = read_message->mutable_alignment();
-    linear_alignment->set_mapping_quality(c->qual);
+    read_message->has_alignment = true;
+    auto* linear_alignment = &read_message->alignment;
+    linear_alignment->mapping_quality = c->qual;
 
     if (c->n_cigar) {  // Convert our Cigar.
       uint32* cigar = bam_get_cigar(b);
       for (uint32 i = 0; i < c->n_cigar; ++i) {
-        CigarUnit* cigar_unit = linear_alignment->add_cigar();
-        cigar_unit->set_operation(kHtslibCigarToProto[bam_cigar_op(cigar[i])]);
-        cigar_unit->set_operation_length(bam_cigar_oplen(cigar[i]));
+        linear_alignment->cigar.push_back(nucleus::CigarOp());
+        nucleus::CigarOp* cigar_unit = &linear_alignment->cigar.back();
+        cigar_unit->operation = static_cast<nucleus::CigarOpType>(
+            kHtslibCigarToProto[bam_cigar_op(cigar[i])]);
+        cigar_unit->operation_length = bam_cigar_oplen(cigar[i]);
       }
     }
 
-    if (c->tid >= 0) {
+    if (c->tid >= 0 && c->tid < h->n_targets) {
       // tid >= 0 implies that the read is mapped and so has position info.
-      Position* position = linear_alignment->mutable_position();
-      position->set_reference_name(h->target_name[c->tid]);
-      position->set_position(c->pos);
-      position->set_reverse_strand(bam_is_rev(b));
+      auto* position = &linear_alignment->position;
+      position->reference_name = h->target_name[c->tid];
+      position->position = c->pos;
+      position->reverse_strand = bam_is_rev(b);
     }
   }
 
@@ -832,12 +968,14 @@ std::map<string, string> ParseBaseModifications(
   // field is set as '*' when the information is unavailable. htslib will
   // populate c->mtid with -1 if '*' is detected. Treat the mate as unmapped
   // even though the c->flag says otherwise.
-  if (paired && !(c->flag & BAM_FMUNMAP) && c->mtid >= 0) {
-    Position* mate_position = read_message->mutable_next_mate_position();
+  if (paired && !(c->flag & BAM_FMUNMAP) && c->mtid >= 0 &&
+      c->mtid < h->n_targets) {
+    read_message->has_next_mate_position = true;
+    auto* mate_position = &read_message->next_mate_position;
 
-    mate_position->set_reference_name(h->target_name[c->mtid]);
-    mate_position->set_position(c->mpos);
-    mate_position->set_reverse_strand(bam_is_mrev(b));
+    mate_position->reference_name = h->target_name[c->mtid];
+    mate_position->position = c->mpos;
+    mate_position->reverse_strand = bam_is_mrev(b);
   }
 
   // Parse out our read aux fields.
@@ -856,20 +994,31 @@ std::map<string, string> ParseBaseModifications(
 
   for (const auto& [modification_spec, base_modification] :
        base_modifications) {
-    (*read_message->mutable_base_modifications())[modification_spec] = {
+    read_message->base_modifications[modification_spec] = {
         base_modification.begin(), base_modification.end()};
   }
 
   // aligned_quality may be read from aux field "OQ", therefore
   // AssignAlignedQuality function should be called after ParseAuxFields.
-  status = AssignAlignedQuality(b, options, read_message);
-  if (!status.ok()) {
-    LOG(WARNING) << "Could not read base quality scores " << bam_get_qname(b)
-                 << ": " << status;
+  // If strip_base_quality_scores is set, fill aligned_quality with zeros (same
+  // length as aligned_sequence) instead of reading real quality scores. This
+  // maintains the size invariant that downstream code relies on, while
+  // providing no quality information -- functionally equivalent to a BAM/CRAM
+  // where QUAL is set to '*'.
+  if (options.strip_base_quality_scores()) {
+    read_message->aligned_quality.assign(b->core.l_qseq, '\0');
+  } else {
+    status = AssignAlignedQuality(b, options, read_message);
+    if (!status.ok()) {
+      LOG(WARNING) << "Could not read base quality scores " << bam_get_qname(b)
+                   << ": " << status;
+    }
   }
 
   return ::nucleus::Status();
 }
+
+}  // namespace sam_reader_internal
 
 // Base class for SamFullFileIterable and SamQueryIterable.
 // This class implements common functionality.
@@ -879,7 +1028,7 @@ class SamIterableBase : public SamIterable {
 
  public:
   // Advance to the next record.
-  StatusOr<bool> Next(nucleus::genomics::v1::Read* out) override;
+  StatusOr<bool> Next(nucleus::ReadStruct* out) override;
 
   // Base class constructor. Initializes common attrubutes.
   SamIterableBase(const SamReader* reader, htsFile* fp, bam_hdr_t* header);
@@ -938,40 +1087,7 @@ SamReader::SamReader(const string& reads_path, const SamReaderOptions& options,
       << "aux_fields_to_keep must contain OQ or be empty (which means "
       << "including everything) if use_original_quality_scores is set to true.";
 
-  const std::vector<string> header_lines_split =
-      absl::StrSplit(header_->text, '\n');
-
-  for (const string& header_line : header_lines_split) {
-    const string& header_tag = header_line.substr(0, 3);
-    if (header_tag == kSamHeaderTag) {
-      AddHeaderLineToHeader(header_line, sam_header_);
-    } else if (header_tag == kSamReferenceSequenceTag) {
-      // We parse contigs separately below since they are structured by SAM
-      // already.
-    } else if (header_tag == kSamReadGroupTag) {
-      AddReadGroupToHeader(header_line,
-                           sam_header_.mutable_read_groups()->Add());
-    } else if (header_tag == kSamProgramTag) {
-      AddProgramToHeader(header_line, sam_header_.mutable_programs()->Add());
-    } else if (header_tag == kSamCommentTag) {
-      // Start at pos 4 to exclude the tab character after the tag.
-      sam_header_.add_comments(header_line.substr(4));
-    } else if (header_tag.empty()) {
-      // Allow blank header lines
-    } else {
-      LOG(WARNING) << "Unrecognized SAM header type, ignoring: " << header_line;
-    }
-  }
-  // Fill in the contig info for each contig in the sam header. Directly
-  // accesses the low-level C struct because there are no indirection
-  // macros/functions by htslib API.
-  for (int i = 0; i < header_->n_targets; ++i) {
-    nucleus::genomics::v1::ContigInfo* contig =
-        sam_header_.mutable_contigs()->Add();
-    contig->set_name(header_->target_name[i]);
-    contig->set_n_bases(header_->target_len[i]);
-    contig->set_pos_in_fasta(i);
-  }
+  sam_header_ = ParseSamHeader(header_);
 }
 
 StatusOr<std::unique_ptr<SamReader>> SamReader::FromFile(
@@ -1014,9 +1130,9 @@ StatusOr<std::unique_ptr<SamReader>> SamReader::FromFile(
 
   hts_idx_t* idx = nullptr;
   if (FileTypeIsIndexable(fp->format)) {
-    // TODO: use hts_idx_load after htslib upgrade.
-    // This call may return null, which we will look for at Query time.
-    idx = sam_index_load(fp, fp->fn);
+    if (idx == nullptr) {
+      idx = sam_index_load(fp, fp->fn);
+    }
   }
 
   // If we are decoding a CRAM file and the user wants to override the path to
@@ -1040,6 +1156,38 @@ StatusOr<std::unique_ptr<SamReader>> SamReader::FromFile(
       new SamReader(reads_path, options, fp, header, idx));
 }
 
+StatusOr<nucleus::genomics::v1::SamHeader> SamReader::ParseHeader(
+    const string& reads_path) {
+  htsFile* fp = hts_open_x(reads_path, "r");
+  if (!fp) {
+    return ::nucleus::NotFound(absl::StrCat("Could not open ", reads_path));
+  }
+
+  bam_hdr_t* header = sam_hdr_read(fp);
+  if (header == nullptr) {
+    string errmsg = absl::StrCat("bad SAM header: ", fp->fn);
+    int retval = hts_close(fp);
+    if (retval < 0) {
+      return ::nucleus::Internal(
+          absl::StrCat("hts_close() failed on file with ", errmsg));
+    }
+    return ::nucleus::Unknown(
+        absl::StrCat("Could not parse file with ", errmsg));
+  }
+
+  nucleus::genomics::v1::SamHeader sam_header = ParseSamHeader(header);
+
+  bam_hdr_destroy(header);
+  hts_close(fp);
+
+  return sam_header;
+}
+
+StatusOr<nucleus::genomics::v1::SamHeader> ParseSamHeader(
+    const string& reads_path) {
+  return SamReader::ParseHeader(reads_path);
+}
+
 SamReader::~SamReader() {
   if (fp_) {
     // We cannot return a value from the destructor, so the best we can do is
@@ -1049,17 +1197,23 @@ SamReader::~SamReader() {
 }
 
 // Returns true if read should be returned to the client, or false otherwise.
-bool SamReader::KeepRead(const nucleus::genomics::v1::Read& read) const {
+bool SamReader::KeepRead(const nucleus::ReadStruct& read) const {
   return (!options_.has_read_requirements() ||
           sam_reader_internal::ReadSatisfiesRequirements(
               read, options_.read_requirements())) &&
          // Downsample if the downsampling fraction is set.
-         // Note that this can in be moved into the lower-level reader loops for
-         // a slight efficiency gain (don't have to convert from bam_t to Read
-         // proto but the logic to do so is much more complex than just eating
-         // that cost and putting the sampling code here where it naturally fits
-         // and is shared across all iteration methods.
+         // Note: The hot path in SamIterableBase::Next now calls
+         // KeepDownsampled() before ConvertToPb for efficiency when
+         // downsampling large BAMs. This function is retained for
+         // compatibility and for callers outside the main iteration loop.
          (options_.downsample_fraction() == 0.0 || sampler_.Keep());
+}
+
+// Checks only the downsampling decision, advancing the RNG state. This is
+// separated from KeepRead so the sampler can be evaluated before the expensive
+// ConvertToPb call in the iteration hot path.
+bool SamReader::KeepDownsampled() const {
+  return options_.downsample_fraction() == 0.0 || sampler_.Keep();
 }
 
 StatusOr<std::shared_ptr<SamIterable>> SamReader::Iterate() const {
@@ -1070,31 +1224,36 @@ StatusOr<std::shared_ptr<SamIterable>> SamReader::Iterate() const {
 }
 
 StatusOr<std::shared_ptr<SamIterable>> SamReader::Query(
-    const Range& region) const {
+    const RangeStruct& region) const {
   if (fp_ == nullptr)
     return ::nucleus::FailedPrecondition("Cannot Query a closed SamReader.");
   if (!HasIndex()) {
     return ::nucleus::FailedPrecondition("Cannot query without an index");
   }
 
-  const int tid = bam_name2id(header_, region.reference_name().c_str());
+  const int tid = bam_name2id(header_, region.reference_name.c_str());
   if (tid < 0) {
     return ::nucleus::NotFound(
-        absl::StrCat("Unknown reference_name ", region.ShortDebugString()));
+        absl::StrCat("Unknown reference_name '", region.reference_name, "'"));
   }
 
   // Note that query is 0-based inclusive on start and exclusive on end,
   // matching exactly the logic of our Range.
-  hts_itr_t* iter = sam_itr_queryi(idx_, tid, region.start(), region.end());
+  hts_itr_t* iter = sam_itr_queryi(idx_, tid, region.start, region.end);
   if (iter == nullptr) {
     // The region isn't valid according to sam_itr_query(), blow up.
     return ::nucleus::NotFound(
-        absl::StrCat("region '", region.ShortDebugString(),
-                     "' specifies an unknown reference interval"));
+        absl::StrCat("region '", region.reference_name, ":", region.start, "-",
+                     region.end, "' specifies an unknown reference interval"));
   }
 
   return StatusOr<std::shared_ptr<SamIterable>>(
       MakeIterable<SamQueryIterable>(this, fp_, header_, iter));
+}
+
+StatusOr<std::shared_ptr<SamIterable>> SamReader::Query(
+    const Range& region) const {
+  return Query(ProtoToRangeStruct(region));
 }
 
 ::nucleus::Status SamReader::Close() {
@@ -1115,10 +1274,62 @@ StatusOr<std::shared_ptr<SamIterable>> SamReader::Query(
 
 // Iterable class definitions.
 
-StatusOr<bool> SamIterableBase::Next(Read* out) {
+StatusOr<bool> SamIterableBase::Next(nucleus::ReadStruct* out) {
   NUCLEUS_RETURN_IF_ERROR(CheckIsAlive());
-  // Keep reading until "reader_->KeepRead(.)"
   const SamReader* sam_reader = static_cast<const SamReader*>(reader_);
+  const auto& options = sam_reader->options();
+  const bool has_requirements = options.has_read_requirements();
+  const bool has_downsampling = options.downsample_fraction() != 0.0;
+
+  // Fast path: when downsampling is active, check requirements and the sampler
+  // on the raw bam1_t record BEFORE the expensive ConvertToPb conversion.
+  // This avoids protobuf construction, CIGAR parsing, aux field parsing,
+  // base modification parsing, and string allocations for dropped reads.
+  // The RNG call order is preserved: sampler_.Keep() is called for exactly the
+  // reads that pass requirements, in the same order as the original code path.
+  if (has_downsampling) {
+    while (true) {
+      int code = next_sam_record();
+      if (code == -1) {
+        return false;
+      } else if (code < -1) {
+        return ::nucleus::DataLoss("Failed to parse SAM record");
+      }
+      NUCLEUS_RETURN_IF_ERROR(
+          sam_reader_internal::ValidateRecordContigIds(header_, bam1_));
+
+      // Check requirements directly on the raw bam1_t fields (flags, mapq,
+      // tid/mtid). This mirrors the combined checks of
+      // PartialReadSatisfiesRequirements and ReadSatisfiesRequirements.
+      if (has_requirements &&
+          !RawReadSatisfiesRequirements(bam1_,
+                                        options.read_requirements())) {
+        continue;
+      }
+
+      // Advance the RNG and skip if downsampled out. This is the key
+      // optimization: we avoid ConvertToPb for all rejected reads.
+      if (!sam_reader->KeepDownsampled()) {
+        continue;
+      }
+
+      // Read passed both requirements and downsampling; do the full
+      // conversion. ConvertToPb will re-check PartialReadSatisfiesRequirements
+      // internally (redundant but harmless and keeps ConvertToPb self-contained
+      // for other callers).
+      ::nucleus::Status status =
+          sam_reader_internal::ConvertToPb(header_, bam1_, options, out);
+      if (status.code() == absl::StatusCode::kAborted) {
+        // Should not happen since we pre-checked, but handle defensively.
+        continue;
+      }
+      NUCLEUS_RETURN_IF_ERROR(status);
+      return true;
+    }
+  }
+
+  // Original path: no downsampling active. Requirements are checked via
+  // ConvertToPb (partial) and KeepRead (full).
   do {
     int code = next_sam_record();
     if (code == -1) {
@@ -1126,11 +1337,11 @@ StatusOr<bool> SamIterableBase::Next(Read* out) {
     } else if (code < -1) {
       return ::nucleus::DataLoss("Failed to parse SAM record");
     }
-    // Convert to proto.
+    NUCLEUS_RETURN_IF_ERROR(
+        sam_reader_internal::ValidateRecordContigIds(header_, bam1_));
     ::nucleus::Status status =
-        ConvertToPb(header_, bam1_, sam_reader->options(), out);
+        sam_reader_internal::ConvertToPb(header_, bam1_, options, out);
     if (status.code() == absl::StatusCode::kAborted) {
-      // "ABORT" from ConvertToPb means requirements were not met.
       continue;
     }
     NUCLEUS_RETURN_IF_ERROR(status);

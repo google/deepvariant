@@ -36,7 +36,7 @@
 
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "tensorflow/core/platform/test.h"
-#include "third_party/nucleus/protos/reads.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 
 namespace learning {
@@ -136,9 +136,9 @@ TEST(MethylationAwarePhasingTest, GetMethylationLevelAtSiteReturnsMinusOne) {
 }
 
 TEST(MethylationAwarePhasingTest, ReadKeyMatchesExpectedFormat) {
-  nucleus::genomics::v1::Read read;
-  read.set_fragment_name("frag");
-  read.set_read_number(1);
+  nucleus::ReadStruct read;
+  read.fragment_name = "frag";
+  read.read_number = 1;
   EXPECT_EQ(ReadKeyForMethylationAwarePhasing(read), "frag/1");
 }
 

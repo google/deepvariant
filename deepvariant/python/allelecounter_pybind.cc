@@ -35,8 +35,8 @@
 
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/strings/string_view.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/reference.h"
-#include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/util/proto_ptr.h"
 #if true  // Trick to stop tooling from moving the #include around.
@@ -64,26 +64,21 @@ PYBIND11_MODULE(allelecounter, m) {
       .def_static(
           "Default",
           [](const nucleus::GenomeReference* arg0,
-             const nucleus::genomics::v1::Range arg1,
-             const nucleus::genomics::v1::Range arg2,
+             const nucleus::RangeStruct& arg1, const nucleus::RangeStruct& arg2,
              const std::vector<int>& arg3, const AlleleCounterOptions& arg4) {
-            return std::make_unique<AlleleCounter>(
-                arg0, std::move(arg1), std::move(arg2), std::move(arg3),
-                std::move(arg4));
+            return std::make_unique<AlleleCounter>(arg0, arg1, arg2, arg3,
+                                                   arg4);
           })
-      .def(py::init<const nucleus::GenomeReference*,
-                    const nucleus::genomics::v1::Range&,
-                    const std::vector<int>&, const AlleleCounterOptions&>())
+      .def(
+          py::init<const nucleus::GenomeReference*, const nucleus::RangeStruct&,
+                   const std::vector<int>&, const AlleleCounterOptions&>())
       .def("add", &AlleleCounter::AddPython, py::arg("read"), py::arg("sample"))
       .def("normalize_and_add",
-           [](AlleleCounter* self,
-              ::nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Read>
-                  wrapped,
+           [](AlleleCounter* self, const nucleus::ReadStruct& wrapped,
               absl::string_view sample) {
              int read_shift;
-             std::unique_ptr<std::vector<nucleus::genomics::v1::CigarUnit>>
-                 cpp_result =
-                     self->NormalizeAndAddPython(wrapped, sample, &read_shift);
+             std::unique_ptr<std::vector<nucleus::CigarOp>> cpp_result =
+                 self->NormalizeAndAddPython(wrapped, sample, &read_shift);
              py::object ret0 = py::cast(std::move(*cpp_result));
              py::object ret1 = py::cast(std::move(read_shift));
              return py::make_tuple(ret0, ret1);

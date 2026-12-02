@@ -34,9 +34,11 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
-#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -46,18 +48,26 @@
 #include <vector>
 
 #include "deepvariant/allelecounter.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "deepvariant/utils.h"
+#include "deepvariant/variant_calling_utils.h"
+#include "absl/algorithm/container.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/variant_struct.h"
 #include "third_party/nucleus/protos/variants.pb.h"
+#include "third_party/nucleus/util/math.h"
 #include "third_party/nucleus/util/utils.h"
 
 namespace learning {
@@ -65,34 +75,14 @@ namespace genomics {
 namespace deepvariant {
 namespace multi_sample {
 
-using nucleus::genomics::v1::Variant;
-using nucleus::genomics::v1::VariantCall;
-
-// Declared in .h.
-const char* const kGVCFAltAllele = "<*>";
-const char* const kSupportingUncalledAllele = "UNCALLED_ALLELE";
-const char* const kDPFormatField = "DP";
-const char* const kADFormatField = "AD";
-const char* const kVAFFormatField = "VAF";
-const char* const kMFFormatField = "MF";
-const char* const kMDFormatField = "MD";
+// Constants imported via using declarations in the header from
+// variant_calling_utils. Only normal-sample-specific constants are defined
+// here.
 
 // Paired Normal Sample fields
 const char* const kDPNormalFormatField = "NDP";
 const char* const kADNormalFormatField = "NAD";
 const char* const kVAFNormalFormatField = "NAF";
-
-// The VCF/Variant allele string to use when you don't have any alt alleles.
-const char* const kNoAltAllele = ".";
-
-namespace {
-// Used for sorting RepeatedPtrField below.
-struct StringPtrLessThan {
-  bool operator()(const std::string* x, const std::string* y) const {
-    return *x < *y;
-  }
-};
-}  // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 //
@@ -100,58 +90,11 @@ struct StringPtrLessThan {
 //
 ////////////////////////////////////////////////////////////////////////////////
 
-// Get the 'deletion' size of allele, which is the length of the
-// bases if allele is a deletion, or -1 otherwise.  A helper
-// function for CalcRefBases.
-int DeletionSize(const Allele& allele) {
-  return allele.type() == AlleleType::DELETION ? allele.bases().length() : -1;
-}
+// DeletionSize is now in variant_calling_utils.
+using variant_calling_utils::DeletionSize;
 
-// Get the bases to use as the reference bases in a Variant proto.
-//
-// The reference bases in a variant proto represent the longest substitution
-// of bases on the reference genome needed to describe a substitution by
-// one of alt_alleles in a sample. What this means is that if alt_alleles
-// doesn't include any deletions, this is simply the reference bases of our
-// AlleleCount. But if one of the alt_alleles is a deletion, we need to
-// use those bases as our reference.  And if there are multiple deletions
-// at a site, we need to use the longest deletion allele.
-std::string CalcRefBases(absl::string_view ref_bases,
-                         absl::Span<const Allele> alt_alleles,
-                         absl::Span<const Allele> rejected_alleles) {
-  if (alt_alleles.empty()) {
-    // We don't have any alternate alleles, so used the provided ref_bases.
-    return std::string(ref_bases);
-  }
-
-  const auto max_elt_main =
-      std::max_element(alt_alleles.cbegin(), alt_alleles.cend(),
-                       [](const Allele& allele1, const Allele& allele2) {
-                         return DeletionSize(allele1) < DeletionSize(allele2);
-                       });
-  const auto max_elt_rejected =
-      std::max_element(rejected_alleles.cbegin(), rejected_alleles.cend(),
-                    [](const Allele& allele1, const Allele& allele2) {
-                      return DeletionSize(allele1) < DeletionSize(allele2);
-                    });
-  // rejected_alleles may be empty, so we need to check for that.
-  auto max_elt = (max_elt_rejected == rejected_alleles.cend()
-            || DeletionSize(*max_elt_main) > DeletionSize(*max_elt_rejected)) ?
-      max_elt_main : max_elt_rejected;
-
-  if (max_elt->type() != AlleleType::DELETION) {
-    return std::string(ref_bases);
-  } else {
-    // Deletion alleles may have an anchor base that is the reference or some
-    // other base, but a Variant must have a reference sequence that starts with
-    // the reference base. The index 1 skips the first base of the deletion,
-    // which is the anchor base of the deletion.
-    CHECK(max_elt->bases().size() > 1)
-        << "Saw invalid deletion allele with too few bases"
-        << max_elt->ShortDebugString();
-    return absl::StrCat(ref_bases, max_elt->bases().substr(1));
-  }
-}
+// CalcRefBases is now in variant_calling_utils.
+using variant_calling_utils::CalcRefBases;
 
 bool CanKeepRejectedDeletion(absl::string_view ref_bases,
                              absl::Span<const Allele> alt_alleles,
@@ -192,40 +135,6 @@ bool CanKeepRejectedDeletion(absl::string_view ref_bases,
   return true;
 }
 
-// Constructs an alt allele from the prefix bases and the reference bases.
-//
-// This function helps create alt alleles for a variant proto. The complex logic
-// here is to deal with the fact that the variant_ref bases aren't the simple
-// single reference base context that the Allele objects are in but rather the
-// actual reference bases of the variant, which could include a long series of
-// bases if there's a deletion allele.
-//
-// This function takes a prefix of bases and concatenates those bases onto the
-// appropriate substring of variant_ref. The substring starts at the from
-// argument and runs to the end of variant_ref string, provided from isn't
-// beyond the end of variant_ref.
-//
-// Suppose that we have variant_ref == "ACGT" due to a deletion, and our alleles
-// are "C" [SNP] and "ATTT" [INSERTION] along with our "ACGT" [DELETION]. Each
-// allele comes into this function with the following arguments:
-//
-//   "C" [SNP]    : prefix="C" and from=1
-//   "ATTT" [INS] : prefix="ATTT" and from=1
-//   "ACGT" [DEL] : prefix="A" (original ref base) and from=4
-//
-// This function will produce appropriate alleles that correct for the new
-// reference bases due to the deletion as:
-//
-//   "C" [SNP]    => "C" + "CGT" => "CCGT", putting back deleted bases
-//   "ATTT" [INS] => "ATTT" + "CGT" => "ATTTCGT", putting back deleted bases
-//   "ACGT" [DEL] => "A" + "" (from >= "ACGT".length()) => "A"
-//
-std::string MakeAltAllele(const std::string_view prefix,
-                          absl::string_view variant_ref, const uint32_t from) {
-  const auto postfix =
-      from >= variant_ref.length() ? "" : variant_ref.substr(from);
-  return absl::StrCat(prefix, postfix);
-}
 
 // Is allele a good alternative allele for a Variant proto?
 //
@@ -269,18 +178,22 @@ bool VariantCaller::AlleleFilter(
     absl::Span<const Allele> all_sample_alleles
     ) const {
   bool skip_high_af_allele_for_non_target = false;
+  bool has_non_target_support = false;
   // Having a double for-loop seems inefficient. Can be room for improvement.
   for (const auto& non_target_sample_allele : non_target_sample_alleles) {
     if (!IsAllelesTheSame(allele, non_target_sample_allele)) continue;
+    if (non_target_sample_allele.count() > 0) {
+      has_non_target_support = true;
+    }
     int non_target_total_count =
         all_samples_total_count - target_samples_total_count;
     float max_fraction_for_non_target_sample =
         non_target_sample_allele.type() == AlleleType::SUBSTITUTION
         ? options_.max_fraction_snps_for_non_target_sample()
         : options_.max_fraction_indels_for_non_target_sample();
-    if (max_fraction_for_non_target_sample > 0 &&
+    if (max_fraction_for_non_target_sample > 0 && non_target_total_count > 0 &&
         (1.0 * non_target_sample_allele.count() / non_target_total_count) >
-        max_fraction_for_non_target_sample) {
+            max_fraction_for_non_target_sample) {
       skip_high_af_allele_for_non_target = true;
       break;
     }
@@ -294,6 +207,10 @@ bool VariantCaller::AlleleFilter(
   }
   if (allele_acceptance == AlleleRejectionAcceptance::REJECTED_LOW_RATIO ||
       allele_acceptance == AlleleRejectionAcceptance::REJECTED_LOW_SUPPORT) {
+    if (options_.require_non_target_allele_for_multiplier() &&
+        !has_non_target_support) {
+      return false;
+    }
     for (const auto& all_samples_allele : all_sample_alleles) {
       if (IsAllelesTheSame(allele, all_samples_allele) &&
           AlleleRejectionAcceptance::ACCEPTED ==
@@ -327,7 +244,26 @@ CreateCombinedAllelesSupport(
     if (allele_pos >= del_start + del_len) {
       break;
     }
+    // Iterate proto-map in deterministic sorted-by-read-id order.
+    // Proto map iteration order is unspecified; the internal hashing may
+    // differ across platforms and produces the SAME entries but in
+    // different ORDER. Most downstream code is order-invariant, but the
+    // `overlapping_del_found` early break is order-sensitive: if a
+    // deletion read appears FIRST in iteration, the function returns no
+    // support map; if it appears LATER (after some pushes), partial
+    // pushes have already happened. Sorting by read_id removes this
+    // platform-dependent variability.
+    // Based on https://github.com/google/deepvariant/pull/1085
+    // Credit: GitHub user @BenjaminDEMAILLE
+    std::vector<std::pair<absl::string_view, const Allele*>> sorted_reads;
+    sorted_reads.reserve(allele_count.read_alleles_size());
     for (const auto& [read_id, read_allele] : allele_count.read_alleles()) {
+      sorted_reads.emplace_back(read_id, &read_allele);
+    }
+    std::sort(sorted_reads.begin(), sorted_reads.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [read_id, read_allele_ptr] : sorted_reads) {
+      const Allele& read_allele = *read_allele_ptr;
       // Skip alleles for the deletion itself.
       if (allele_pos == del_start &&
           read_allele.type() == AlleleType::DELETION &&
@@ -351,7 +287,7 @@ CreateCombinedAllelesSupport(
       read_to_alt_alleles[read_id].push_back({.alt_bases = read_allele.bases(),
                                               .type = read_allele.type(),
                                               .position = allele_pos});
-    }  // for (read_id, read_allele)
+    }  // for sorted (read_id, read_allele)
   }  // for (allele_counts_context)
   if (found_alt_allele_overlapped_by_deletion < 1 || overlapping_del_found) {
     read_to_alt_alleles.clear();
@@ -586,45 +522,43 @@ SelectAltAllelesResult
 // IsGoodAltAllele().
 SelectAltAllelesResult VariantCaller::SelectAltAlleles(
     const SelectAltAllelesInputOptions& options) const {
-  SelectAltAllelesResult output_options;
-  // allele_counts_mod is initialized to be the same as allele_counts. If
-  // complex variants are enabled then allele_counts_mod will be modified.
-  for (const auto& [sample_name, allele_count] :
-           options.allele_counts_by_sample) {
-      output_options.allele_counts_mod.insert({sample_name, allele_count});
-  }
-
   // allele_counts.at will throw an exception if key is not found.
   // Absent target_sample is a critical error.
   auto it = options.allele_counts_by_sample.find(target_sample_);
   CHECK(it != options.allele_counts_by_sample.end());
   const AlleleCount& target_sample_allele_count = it->second;
-  std::vector<AlleleCount> all_samples_allele_counts;
-  all_samples_allele_counts.reserve(options.allele_counts_by_sample.size());
+
+  const std::vector<Allele> target_sample_alleles =
+      SumAlleleCounts(target_sample_allele_count);
+  const int target_samples_total_count =
+      TotalAlleleCounts(target_sample_allele_count);
+
   // "Non-target" samples are referring to all the samples that are providing
   // supportive information. For example, in DeepTrio, they correspond to the
   // parent samples. In DeepSomatic tumor-normal calling, it would refer to the
   // normal sample.
   std::vector<AlleleCount> non_target_allele_counts;
-  non_target_allele_counts.reserve(options.allele_counts_by_sample.size());
-  for (const auto& allele_counts_entry : options.allele_counts_by_sample) {
-    all_samples_allele_counts.push_back(allele_counts_entry.second);
-    if (allele_counts_entry.first != target_sample_) {
-      non_target_allele_counts.push_back(allele_counts_entry.second);
+  std::vector<Allele> all_sample_alleles_storage;
+  std::vector<Allele> non_target_sample_alleles;
+  int all_samples_total_count = target_samples_total_count;
+  if (options.allele_counts_by_sample.size() > 1) {
+    std::vector<AlleleCount> all_samples_allele_counts;
+    all_samples_allele_counts.reserve(options.allele_counts_by_sample.size());
+    non_target_allele_counts.reserve(options.allele_counts_by_sample.size() -
+                                     1);
+    for (const auto& allele_counts_entry : options.allele_counts_by_sample) {
+      all_samples_allele_counts.push_back(allele_counts_entry.second);
+      if (allele_counts_entry.first != target_sample_) {
+        non_target_allele_counts.push_back(allele_counts_entry.second);
+      }
     }
+    all_sample_alleles_storage = SumAlleleCounts(all_samples_allele_counts);
+    non_target_sample_alleles = SumAlleleCounts(non_target_allele_counts);
+    all_samples_total_count = TotalAlleleCounts(all_samples_allele_counts);
   }
-
-  const std::vector<Allele> target_sample_alleles =
-      SumAlleleCounts(target_sample_allele_count);
-  const std::vector<Allele> all_sample_alleles =
-      SumAlleleCounts(all_samples_allele_counts);
-  const std::vector<Allele> non_target_sample_alleles =
-      SumAlleleCounts(non_target_allele_counts);
-
-  const int target_samples_total_count =
-      TotalAlleleCounts(target_sample_allele_count);
-  const int all_samples_total_count =
-      TotalAlleleCounts(all_samples_allele_counts);
+  absl::Span<const Allele> all_sample_alleles =
+      options.allele_counts_by_sample.size() > 1 ? all_sample_alleles_storage
+                                                 : target_sample_alleles;
 
   std::vector<Allele> target_sample_alt_alleles;
   std::vector<Allele> rejected_alleles;
@@ -655,125 +589,34 @@ SelectAltAllelesResult VariantCaller::SelectAltAlleles(
         });
   } else {
     return {
-      .alt_alleles = target_sample_alt_alleles,
-      .complex_variant_created = false,
-      .ref_bases = "",
-      .non_target_sample_alleles = non_target_sample_alleles,
-      .non_target_allele_counts = std::move(non_target_allele_counts),
-      .rejected_alleles = std::move(rejected_alleles),
+        .alt_alleles = std::move(target_sample_alt_alleles),
+        .complex_variant_created = false,
+        .ref_bases = "",
+        .non_target_sample_alleles = std::move(non_target_sample_alleles),
+        .non_target_allele_counts = std::move(non_target_allele_counts),
+        .rejected_alleles = std::move(rejected_alleles),
     };
   }
 }
 
-// Adds a single VariantCall with sample_name, genotypes, and gq (bound to the
-// "GQ" key of info with a numerical value of gq, if provided) to variant.
-void AddGenotypes(const std::string& sample_name,
-                  absl::Span<const int> genotypes, Variant* variant) {
-  CHECK(variant != nullptr);
+// AddGenotypes is now in variant_calling_utils.
+using variant_calling_utils::AddGenotypes;
 
-  VariantCall* call = variant->add_calls();
-  call->set_call_set_name(sample_name);
-  for (const auto genotype : genotypes) {
-    call->add_genotype(genotype);
-  }
-}
+// BuildAlleleMap is now in variant_calling_utils.
+using variant_calling_utils::BuildAlleleMap;
 
-AlleleMap BuildAlleleMap(absl::Span<const Allele> alt_alleles,
-                         absl::string_view ref_bases,
-                         bool skip_ref_allele = false) {
-  AlleleMap allele_map;
-
-  // Compute the alt alleles, recording the mapping from each Allele to its
-  // corresponding allele in the Variant format.
-  for (const auto& alt_allele : alt_alleles) {
-    const std::string_view alt_bases = alt_allele.bases();
-    switch (alt_allele.type()) {
-      case AlleleType::SUBSTITUTION:
-        if (alt_bases.size() > 1 && ref_bases.size() > 1) {
-          allele_map[alt_allele] = alt_bases;
-        } else {
-          allele_map[alt_allele] = MakeAltAllele(alt_bases, ref_bases, 1);
-        }
-        break;
-      case AlleleType::INSERTION:
-        allele_map[alt_allele] = MakeAltAllele(alt_bases, ref_bases, 1);
-        break;
-      case AlleleType::DELETION: {
-        // The prefix base for a deletion should be the first base of the
-        // deletion allele, which can be reference but might not be.
-        CHECK(alt_bases.size() > 1)
-            << "Saw invalid deletion allele with too few bases"
-            << alt_allele.ShortDebugString();
-        // The prefix base here is the anchor base of the deletion allele, which
-        // is the first base of the alt_bases string.
-        allele_map[alt_allele] =
-            MakeAltAllele(alt_bases.substr(0, 1), ref_bases, alt_bases.size());
-        break;
-      }
-      case AlleleType::SOFT_CLIP:
-        // We don't want to add SOFT_CLIP alleles to our map.
-        break;
-      default:
-        // this includes AlleleType::REFERENCE which should have been removed
-        if (skip_ref_allele) {
-          break;
-        }
-        LOG(FATAL) << "Unexpected alt allele " << alt_allele.DebugString();
-    }
-  }
-  return allele_map;
-}
-
-// Adds the DP, AD, and VAF VCF fields to the first VariantCall of Variant.
-// DP: the total number of observed reads at the site.
-// AD: the number of reads supporting each of our ref and alt alleles.
-// VAF: the allele fraction of the variants (only including alt alleles).
-// These are calculated from the provided allele_count information. The
-// allele_map is needed to map between the Variant reference and alternate_bases
-// and the Alleles used in allele_count.
-void AddReadDepths(const AlleleCount& allele_count, const AlleleMap& allele_map,
-                   Variant* variant) {
-  // Set the DP to the total good reads seen at this position.
-  VariantCall* call = variant->mutable_calls(0);
-  nucleus::SetInfoField(kDPFormatField, TotalAlleleCounts(allele_count), call);
-
-  if (variant->alternate_bases_size() == 1 &&
-      (variant->alternate_bases(0) == kNoAltAllele ||
-       variant->alternate_bases(0) == kGVCFAltAllele)) {
-    // Variant has no alts or is a a gVCF record so only DP is meaningful.
-    return;
-  } else {
-    int dp = TotalAlleleCounts(allele_count);
-    // Build up AD and VAF.
-    std::vector<int> ad;
-    std::vector<double> vaf;
-    ad.push_back(allele_count.ref_supporting_read_count());
-
-    absl::btree_map<absl::string_view, const Allele*> alt_to_alleles;
-    for (const auto& [allele, alt_bases] : allele_map) {
-      alt_to_alleles[alt_bases] = &allele;
-    }
-    CHECK(alt_to_alleles.size() == allele_map.size())
-        << "Non-unique alternative alleles!";
-    for (const std::string& alt : variant->alternate_bases()) {
-      const Allele& allele = *alt_to_alleles.find(alt)->second;
-      ad.push_back(allele.count());
-      vaf.push_back(1.0 * allele.count() / dp);
-    }
-
-    nucleus::SetInfoField(kADFormatField, ad, call);
-    nucleus::SetInfoField(kVAFFormatField, vaf, call);
-  }
-}
+// AddReadDepths is now in variant_calling_utils.
+using variant_calling_utils::AddReadDepths;
+using variant_calling_utils::SetStructInfoField;
 
 // Constructs an allele map with alleles that are ordered using a matched
 // tumor allele map. Only alleles found in the matched tumor will be output.
 AlleleMap BuildMatchedNormalAlleleMap(
-  const std::vector<Allele>& normal_allele_count,
-  absl::string_view ref_bases,
-  const AlleleMap& allele_map) {
+    absl::Span<const Allele> normal_allele_count, absl::string_view ref_bases,
+    const AlleleMap& allele_map) {
   const AlleleMap normal_allele_map =
-      BuildAlleleMap(normal_allele_count, ref_bases, true);
+      BuildAlleleMap(normal_allele_count, ref_bases, /*skip_ref_allele=*/true,
+                     /*use_raw_multibase_subs=*/true);
 
   AlleleMap normal_allele_map_ordered;
   bool found_normal_match;
@@ -808,14 +651,14 @@ AlleleMap BuildMatchedNormalAlleleMap(
 // allele_map is needed to map between the Variant reference and alternate_bases
 // and the Alleles used in allele_count.
 void AddNormalReadDepths(const AlleleCount& allele_count,
-                         const AlleleMap& allele_map, Variant* variant) {
+                         const AlleleMap& allele_map,
+                         nucleus::VariantStruct* variant) {
   // Set the NDP to the total good reads seen at this position.
-  VariantCall* call = variant->mutable_calls(0);
-
-  nucleus::SetInfoField(kDPNormalFormatField, TotalAlleleCounts(allele_count),
-                        call);
+  nucleus::VariantCallStruct* call = &variant->calls[0];
 
   int dp = TotalAlleleCounts(allele_count);
+  SetStructInfoField(kDPNormalFormatField, dp, call);
+
   // Build up AD and VAF.
   std::vector<int> ad;
   std::vector<double> vaf;
@@ -826,7 +669,7 @@ void AddNormalReadDepths(const AlleleCount& allele_count,
     alt_to_alleles[alt_bases] = &allele;
   }
 
-  for (const std::string& alt : variant->alternate_bases()) {
+  for (const std::string& alt : variant->alternate_bases) {
     const auto it = alt_to_alleles.find(alt);
     CHECK(it != alt_to_alleles.end())
         << "Internal error: could not find alt " << alt
@@ -839,8 +682,8 @@ void AddNormalReadDepths(const AlleleCount& allele_count,
       vaf.push_back(0.0);
     }
   }
-  nucleus::SetInfoField(kADNormalFormatField, ad, call);
-  nucleus::SetInfoField(kVAFNormalFormatField, vaf, call);
+  SetStructInfoField(kADNormalFormatField, ad, call);
+  SetStructInfoField(kVAFNormalFormatField, vaf, call);
 }
 
 // Returns true if the current site should be emitted, even if it's a reference
@@ -862,12 +705,27 @@ std::vector<T> VariantCaller::AlleleCountsGenerator(
   // Initialize a vector of iterators - one iterator per sample.
   absl::node_hash_map<std::string, std::vector<AlleleCount>::const_iterator>
       allele_counter_iterators;
+  absl::node_hash_map<std::string, AlleleCount> allele_counts_per_sample;
+  struct SampleCursor {
+    const std::string* sample_name;
+    std::vector<AlleleCount>::const_iterator* it_ptr;
+    std::vector<AlleleCount>::const_iterator end_it;
+    AlleleCount* count_ptr;
+  };
+  std::vector<SampleCursor> cursors;
+  cursors.reserve(allele_counters_per_sample_.size());
   for (const auto& [sample, allele_counter] : allele_counters_per_sample_) {
-    allele_counter_iterators[sample] =
-        allele_counter->Counts().begin();
+    auto& it = allele_counter_iterators[sample];
+    it = allele_counter->Counts().begin();
+    cursors.push_back({.sample_name = &sample,
+                       .it_ptr = &it,
+                       .end_it = allele_counter->Counts().end(),
+                       .count_ptr = &allele_counts_per_sample[sample]});
   }
   const std::vector<AlleleCount>& target_sample_allele_counts =
       allele_counters_per_sample_.at(target_sample_)->Counts();
+  auto& target_it = allele_counter_iterators[target_sample_];
+  const auto target_end = target_sample_allele_counts.end();
 
   std::vector<T> items;
 
@@ -875,55 +733,51 @@ std::vector<T> VariantCaller::AlleleCountsGenerator(
   // for each sample simultaneously.
   int skip_next_count = 0;
   int prev_deletion_end = 0;
-  while (allele_counter_iterators[target_sample_] !=
-         target_sample_allele_counts.end()) {
-    absl::node_hash_map<std::string, AlleleCount> allele_counts_per_sample;
-    for (const auto& sample_counter : allele_counters_per_sample_) {
-      if (allele_counter_iterators[sample_counter.first] !=
-          allele_counters_per_sample_.at(
-              sample_counter.first)->Counts().end()) {
-        // allele_counts_per_sample contain AlleleCount for each sample for one
-        // position.
-        allele_counts_per_sample[sample_counter.first] =
-            *(allele_counter_iterators[sample_counter.first]);
-      }
-    }
+  while (target_it != target_end) {
     // Calling CallVariant for one position. allele_counts_per_sample contains
     // AlleleCount object for this position for each sample.
     if (skip_next_count > 0) {
       skip_next_count--;
     } else {
-      std::optional<T> item = (this->*F)(
-          allele_counts_per_sample,
-          &allele_counter_iterators[target_sample_],
-          skip_next_count,
-          prev_deletion_end);
-      if (item) {
-        items.push_back(*item);
+      const AlleleCount& target_ac = *target_it;
+      if (nucleus::AreCanonicalBases(target_ac.ref_base()) &&
+          (!target_ac.read_alleles().empty() ||
+           options_.fraction_reference_sites_to_emit() > 0.0)) {
+        for (SampleCursor& cursor : cursors) {
+          if (*cursor.it_ptr != cursor.end_it) {
+            *cursor.count_ptr = **cursor.it_ptr;
+          } else if (cursor.count_ptr != nullptr) {
+            allele_counts_per_sample.erase(*cursor.sample_name);
+            cursor.count_ptr = nullptr;
+          }
+        }
+        std::optional<T> item = (this->*F)(allele_counts_per_sample, &target_it,
+                                           skip_next_count, prev_deletion_end);
+        if (item) {
+          items.push_back(std::move(*item));
+        }
       }
     }
 
     // Increment all iterators.
-    for (auto& it : allele_counter_iterators) {
-      if (it.second !=
-          allele_counters_per_sample_.at(it.first)->Counts().end()) {
-        it.second++;
+    for (const SampleCursor& cursor : cursors) {
+      if (*cursor.it_ptr != cursor.end_it) {
+        ++(*cursor.it_ptr);
       }
     }
   }
   return items;
 }
 
-std::vector<DeepVariantCall> VariantCaller::CallsFromAlleleCounts(
+std::vector<DeepVariantCallStruct> VariantCaller::CallsFromAlleleCounts(
     const std::unordered_map<std::string, AlleleCounter*>& allele_counters,
-    const std::string& target_sample,
-    const std::string& target_role) {
+    std::string target_sample, std::string target_role) {
   this->allele_counters_per_sample_ = allele_counters;
-  this->target_sample_ = target_sample;
-  this->target_role_ = target_role;
+  this->target_sample_ = std::move(target_sample);
+  this->target_role_ = std::move(target_role);
 
   // Get Allele counts for the target sample
-  auto it = allele_counters.find(target_sample);
+  auto it = allele_counters.find(this->target_sample_);
   if (it == allele_counters.end()) {
     LOG(FATAL)
         << "allele_counters collection does not contain target sample!";
@@ -934,18 +788,18 @@ std::vector<DeepVariantCall> VariantCaller::CallsFromAlleleCounts(
       options_.enable_methylation_aware_phasing()) {
     MergeMethylatedAlleleCounts(allele_counters_per_sample_);
   }
-  return AlleleCountsGenerator<DeepVariantCall>(&VariantCaller::CallVariant);
+  return AlleleCountsGenerator<DeepVariantCallStruct>(
+      &VariantCaller::CallVariant);
 }
 
 std::vector<int> VariantCaller::CallPositionsFromAlleleCounts(
     const std::unordered_map<std::string, AlleleCounter*>& allele_counters,
-    const std::string& target_sample,
-    const std::string& target_role) {
+    std::string target_sample, std::string target_role) {
   this->allele_counters_per_sample_ = allele_counters;
-  this->target_sample_ = target_sample;
-  this->target_role_ = target_role;
+  this->target_sample_ = std::move(target_sample);
+  this->target_role_ = std::move(target_role);
   // Get Allele counts for the target sample
-  auto it = allele_counters.find(target_sample);
+  auto it = allele_counters.find(this->target_sample_);
   if (it == allele_counters.end()) {
     LOG(FATAL)
         << "allele_counters collection does not contain target sample!";
@@ -981,7 +835,7 @@ std::optional<int> VariantCaller::CallVariantPosition(
   // However, if the methylated reference site is in X or Y chromosome,
   // we do not include it as a candidate.
   bool has_methylation = false;
-  std::string chrom = target_sample_allele_count.position().reference_name();
+  std::string chrom(target_sample_allele_count.position().reference_name());
   if (options_.enable_methylation_aware_phasing() &&
       IsReferenceSite(target_sample_allele_count) &&
       !IsExcludedMethylationContig(chrom)) {
@@ -1003,13 +857,12 @@ std::optional<int> VariantCaller::CallVariantPosition(
   return target_sample_allele_count.position().position();
 }
 
-std::optional<DeepVariantCall> VariantCaller::CallVariant(
+std::optional<DeepVariantCallStruct> VariantCaller::CallVariant(
     const absl::node_hash_map<std::string, AlleleCount>&
         allele_counts_per_sample,
     std::vector<AlleleCount>::const_iterator*
         target_sample_allele_count_iterator,
-    int& skip_next_count,
-    int& prev_deletion_end) const {
+    int& skip_next_count, int& prev_deletion_end) const {
   // allele_counts.at will throw an exception if key is not found.
   // Absent target_sample is a critical error.
   const AlleleCount& target_sample_allele_count =
@@ -1036,7 +889,7 @@ std::optional<DeepVariantCall> VariantCaller::CallVariant(
   bool has_methylation = false;
   bool ref_only_site = false;
   int total_reads = target_sample_allele_count.ref_supporting_read_count();
-  std::string chrom = target_sample_allele_count.position().reference_name();
+  std::string chrom(target_sample_allele_count.position().reference_name());
   if (output_options.alt_alleles.empty() &&
       !IsExcludedMethylationContig(chrom)) {
     ref_only_site = true;
@@ -1061,18 +914,19 @@ std::optional<DeepVariantCall> VariantCaller::CallVariant(
     return std::nullopt;
   }
 
-  // Creates a non-reference Variant proto based on the information in
+  // Creates a non-reference VariantStruct based on the information in
   // allele_count and alt_alleles. This variant starts at the position of
   // allele_count with the same reference_name. The reference_bases are
   // calculated based on the alt_alleles, which are also set appropriately for
   // the variant. For convenience, the alt_alleles are sorted. Also adds a
-  // single VariantCall to the Variant, with sample_name and uncalled diploid
-  // genotypes.
-  DeepVariantCall call;
-  Variant* variant = call.mutable_variant();
-  variant->set_reference_name(
-      target_sample_allele_count.position().reference_name());
-  variant->set_start(target_sample_allele_count.position().position());
+  // single VariantCallStruct to the VariantStruct, with sample_name and
+  // uncalled diploid genotypes.
+  DeepVariantCallStruct call;
+  nucleus::VariantStruct& variant = call.variant;
+  variant.quality = 0.0;
+  variant.reference_name =
+      target_sample_allele_count.position().reference_name();
+  variant.start = target_sample_allele_count.position().position();
   if (!CanKeepRejectedDeletion(target_sample_allele_count.ref_base(),
                               output_options.alt_alleles,
                               output_options.rejected_alleles)) {
@@ -1086,24 +940,27 @@ std::optional<DeepVariantCall> VariantCaller::CallVariant(
                      output_options.alt_alleles,
                      output_options.rejected_alleles);
   }
-  variant->set_reference_bases(ref_bases);
-  variant->set_end(variant->start() + ref_bases.size());
+  variant.reference_bases = ref_bases;
+  variant.end = variant.start + ref_bases.size();
   // Change the end position of the variant if there is a deletion allele.
   for (const auto& allele : output_options.alt_alleles) {
     if (allele.type() == AlleleType::DELETION) {
-      prev_deletion_end = variant->start() + ref_bases.size();
+      prev_deletion_end = variant.start + ref_bases.size();
       break;
     }
   }
-  AddGenotypes(options_.sample_name(), {-1, -1}, variant);
+  AddGenotypes(options_.sample_name(), {-1, -1}, &variant);
 
   // Compute the map from read alleles to the alleles we'll use in our Variant.
   // Add the alternate alleles from our allele_map to the variant.
   const AlleleMap allele_map =
-      BuildAlleleMap(output_options.alt_alleles, ref_bases);
+      BuildAlleleMap(output_options.alt_alleles, ref_bases,
+                     /*skip_ref_allele=*/false,
+                     /*use_raw_multibase_subs=*/true);
   const AlleleMap allele_map_rejected =
-    BuildAlleleMap(output_options.rejected_alleles, ref_bases,
-                   /*skip_ref_allele=*/true);
+      BuildAlleleMap(output_options.rejected_alleles, ref_bases,
+                     /*skip_ref_allele=*/true,
+                     /*use_raw_multibase_subs=*/true);
 
   // Skip next skip_next_count allele counts if comexple variant was processed.
   if (ref_bases.size() > 1 && allele_map.size() > 1 &&
@@ -1112,22 +969,20 @@ std::optional<DeepVariantCall> VariantCaller::CallVariant(
   }
 
   for (const auto& elt : allele_map) {
-    variant->add_alternate_bases(elt.second);
+    variant.alternate_bases.push_back(elt.second);
   }
   for (const auto& elt : allele_map_rejected) {
-    variant->add_alternate_bases_rejected(elt.second);
+    variant.alternate_bases_rejected.push_back(elt.second);
   }
 
   // If we don't have any alt_alleles, we are generating a reference site so
   // add in the kNoAltAllele.
   if (output_options.alt_alleles.empty()) {
-    variant->add_alternate_bases(kNoAltAllele);
+    variant.alternate_bases.push_back(kNoAltAllele);
   }
-  std::sort(variant->mutable_alternate_bases()->pointer_begin(),
-            variant->mutable_alternate_bases()->pointer_end(),
-            StringPtrLessThan());
+  std::sort(variant.alternate_bases.begin(), variant.alternate_bases.end());
 
-  AddReadDepths(target_sample_allele_count, allele_map, variant);
+  AddReadDepths(target_sample_allele_count, allele_map, ref_bases, &variant);
   if (target_role_ == "tumor" &&
       !output_options.non_target_allele_counts.empty()) {
     // This logic handles adding NDP, NAD, and NAF to the tumor variant.
@@ -1140,10 +995,14 @@ std::optional<DeepVariantCall> VariantCaller::CallVariant(
     // Filter and reorder the normal allele map to only contain the same
     // alleles as the tumor allele map.
     AddNormalReadDepths(output_options.non_target_allele_counts.at(0),
-                        matched_normal_allele_map,
-                        variant);
+                        matched_normal_allele_map, &variant);
     }
   }
+
+  // Add methylation information ( methylation fraction (MF) and methylation
+  // depth (MD) ) to the INFO field of each call.
+  ComputeMethylationStats(target_sample_allele_count, allele_map, &variant);
+
   if (output_options.complex_variant_created) {
     // TODO: Add logic to add supporting reads for rejected alleles
     // for complex variants.
@@ -1164,11 +1023,7 @@ std::optional<DeepVariantCall> VariantCaller::CallVariant(
         &call);
   }
 
-  // Add methylation information ( methylation fraction (MF) and methylation
-  // depth (MD) ) to the INFO field of each call.
-  ComputeMethylationStats(target_sample_allele_count, allele_map, variant);
-
-  return std::make_optional(call);
+  return std::make_optional(std::move(call));
 }
 
 AlleleMap::const_iterator FindAllele(const Allele& allele,
@@ -1184,13 +1039,13 @@ AlleleMap::const_iterator FindAllele(const Allele& allele,
 void VariantCaller::AddSupportingReads(
     const absl::node_hash_map<std::string, AlleleCount>& allele_counts,
     const AlleleMap& allele_map, absl::string_view target_sample,
-    DeepVariantCall* call) const {
+    DeepVariantCallStruct* call) const {
   // Iterate over each read in the allele_count, and add its name to the
   // supporting reads of for the Variant allele it supports.
   const std::string unknown_allele = kSupportingUncalledAllele;
-  absl::flat_hash_map<std::string, absl::flat_hash_set<std::string>>
+  absl::flat_hash_map<std::string, absl::flat_hash_set<absl::string_view>>
       alt_allele_support;
-  absl::flat_hash_set<std::string> ref_support;
+  absl::flat_hash_set<absl::string_view> ref_support;
   for (const auto& allele_counts_entry : allele_counts) {
     const std::string& sample_name = allele_counts_entry.first;
     const AlleleCount& allele_count = allele_counts_entry.second;
@@ -1204,57 +1059,52 @@ void VariantCaller::AddSupportingReads(
         auto it = FindAllele(allele, allele_map);
         const std::string& supported_allele =
             it == allele_map.end() ? unknown_allele : it->second;
-        DeepVariantCall::SupportingReads& supports =
-            (*call->mutable_allele_support())[supported_allele];
-        // Check that this read does not exist in supports already. It may
-        // happen if candidate is created from multiple samples and read with
-        // the same id exists in multiple samples. Multiple problems may arise
-        // from this: number of supporting reads is calculated incorrectly,
-        // phasing may not work due to loops in the graph caused by multiple
-        // reads with the same id supporting the same allele.
-        auto [new_item, is_inserted] =
-            alt_allele_support[supported_allele].insert(read_name);
-        if (!is_inserted) continue;
+        // allele_support stays deduplicated by read_name across samples, so
+        // phasing and read-name-only consumers never see a read ID twice.
+        // allele_support_ext gets one entry per (sample_name, read_name), which
+        // is unique by construction, so per-sample consumers (such as the small
+        // model) keep full support when samples share QNAMEs.
+        if (alt_allele_support[supported_allele].insert(read_name).second) {
+          call->allele_support[supported_allele].push_back(read_name);
+        }
 
-        supports.add_read_names(read_name);
-        DeepVariantCall_SupportingReadsExt& support_infos =
-            (*call->mutable_allele_support_ext())[supported_allele];
-        DeepVariantCall_ReadSupport* read_info = support_infos.add_read_infos();
-        read_info->set_read_name(read_name);
-        read_info->set_is_low_quality(allele.is_low_quality());
-        read_info->set_mapping_quality(allele.mapping_quality());
-        read_info->set_average_base_quality(allele.avg_base_quality());
-        read_info->set_is_reverse_strand(allele.is_reverse_strand());
-        read_info->set_sample_name(sample_name);
-        read_info->set_is_methylated(allele.is_methylated());
-        read_info->set_methylation_level(allele.methylation_level());
+        ReadSupportStruct read_info;
+        read_info.read_name = read_name;
+        read_info.is_low_quality = allele.is_low_quality();
+        read_info.mapping_quality = allele.mapping_quality();
+        read_info.average_base_quality = allele.avg_base_quality();
+        read_info.is_reverse_strand = allele.is_reverse_strand();
+        read_info.sample_name = sample_name;
+        read_info.is_methylated = allele.is_methylated();
+        read_info.methylation_level = allele.methylation_level();
+        call->allele_support_ext[supported_allele].push_back(
+            std::move(read_info));
       } else {
-        call->add_ref_support(read_name);
-        DeepVariantCall_SupportingReadsExt& support_infos =
-            (*call->mutable_ref_support_ext());
-        DeepVariantCall_ReadSupport* read_info = support_infos.add_read_infos();
-        auto [new_element, is_inserted] = ref_support.insert(read_name);
-        if (!is_inserted) continue;
+        if (ref_support.insert(read_name).second) {
+          call->ref_support.push_back(read_name);
+        }
 
-        read_info->set_read_name(read_name);
-        read_info->set_is_low_quality(allele.is_low_quality());
-        read_info->set_mapping_quality(allele.mapping_quality());
-        read_info->set_average_base_quality(allele.avg_base_quality());
-        read_info->set_is_reverse_strand(allele.is_reverse_strand());
-        read_info->set_sample_name(sample_name);
-        read_info->set_is_methylated(allele.is_methylated());
-        read_info->set_methylation_level(allele.methylation_level());
+        ReadSupportStruct read_info;
+        read_info.read_name = read_name;
+        read_info.is_low_quality = allele.is_low_quality();
+        read_info.mapping_quality = allele.mapping_quality();
+        read_info.average_base_quality = allele.avg_base_quality();
+        read_info.is_reverse_strand = allele.is_reverse_strand();
+        read_info.sample_name = sample_name;
+        read_info.is_methylated = allele.is_methylated();
+        read_info.methylation_level = allele.methylation_level();
+        call->ref_support_ext.push_back(std::move(read_info));
       }
     }
   }
 }
 
 // This function is almost exact copy of AddSupportingReads, but it adds
-// rejected alleles to a different proto field in DeepVariantCall.
+// rejected alleles to a different field in DeepVariantCallStruct.
 void VariantCaller::AddSupportingReadsForRejectedAlleles(
-  const absl::node_hash_map<std::string, AlleleCount>& allele_counts,
-  const AlleleMap& allele_map, absl::string_view target_sample,
-  DeepVariantCall* call) const {
+    const absl::node_hash_map<std::string, AlleleCount>& allele_counts,
+    const AlleleMap& allele_map, absl::string_view target_sample,
+    DeepVariantCallStruct* call) const {
   // Iterate over each read in the allele_count, and add its name to the
   // supporting reads of for the Variant allele it supports.
   const std::string unknown_allele = kSupportingUncalledAllele;
@@ -1268,8 +1118,6 @@ void VariantCaller::AddSupportingReadsForRejectedAlleles(
         auto it = FindAllele(allele, allele_map);
         const std::string& supported_allele =
             it == allele_map.end() ? unknown_allele : it->second;
-        DeepVariantCall::SupportingReads& supports =
-            (*call->mutable_rejected_allele_support())[supported_allele];
         // Check that this read does not exist in supports already. It may
         // happen if candidate is created from multiple samples and read with
         // the same id exists in multiple samples. Multiple problems may arise
@@ -1279,7 +1127,7 @@ void VariantCaller::AddSupportingReadsForRejectedAlleles(
         auto [new_item, is_inserted] =
             alt_allele_support[supported_allele].insert(read_name);
         if (!is_inserted) continue;
-        supports.add_read_names(read_name);
+        call->rejected_allele_support[supported_allele].push_back(read_name);
       }
     }
   }
@@ -1289,7 +1137,7 @@ void VariantCaller::AddAdjacentAlleleFractionsAtPosition(
     const int window_size,
     std::vector<AlleleCount>::const_iterator
         target_sample_allele_count_iterator,
-    DeepVariantCall* call) const {
+    DeepVariantCallStruct* call) const {
   const std::vector<AlleleCount>& target_sample_allele_counts =
       allele_counters_per_sample_.at(target_sample_)->Counts();
   int index = std::distance(target_sample_allele_counts.begin(),
@@ -1298,18 +1146,17 @@ void VariantCaller::AddAdjacentAlleleFractionsAtPosition(
   int start = std::min(index, half_window_size);
   int end = std::min((int)target_sample_allele_counts.size() - index,
                      half_window_size + 1);
-  const std::vector<AlleleCount>& context_allele_counts = {
-      target_sample_allele_count_iterator - start,
-      target_sample_allele_count_iterator + end};
-  for (const auto& context_allele_count : context_allele_counts) {
+  for (auto it = target_sample_allele_count_iterator - start;
+       it != target_sample_allele_count_iterator + end; ++it) {
+    const AlleleCount& context_allele_count = *it;
     int depth = context_allele_count.ref_supporting_read_count() +
                 context_allele_count.read_alleles_size();
     int vaf = 0;
     if (depth > 0) {
       vaf = (100 * context_allele_count.read_alleles_size()) / depth;
     }
-    (*call->mutable_allele_frequency_at_position())
-        [context_allele_count.position().position()] = vaf;
+    call->allele_frequency_at_position[context_allele_count.position()
+                                           .position()] = vaf;
   }
 }
 
@@ -1452,8 +1299,8 @@ VariantCaller::ExtractAndClearGSiteMethylation(AlleleCount& g_site) const {
 //   whether the read was marked as methylated.
 void VariantCaller::TransferMethylationToPrevC(
     AlleleCount& prev_allele_count,
-    const std::vector<std::tuple<std::string, int32_t, bool>>& methylated_reads)
-        const {
+    absl::Span<const std::tuple<std::string, int32_t, bool>> methylated_reads)
+    const {
   for (const auto& [read_key, methylation_level, was_methylated] :
        methylated_reads) {
     auto it = prev_allele_count.mutable_read_alleles()->find(read_key);
@@ -1469,7 +1316,7 @@ void VariantCaller::TransferMethylationToPrevC(
 }
 
 bool VariantCaller::IsReferenceSite(const AlleleCount& allele_count) const {
-  const std::string& ref_base = allele_count.ref_base();
+  const absl::string_view ref_base = allele_count.ref_base();
 
   for (const auto& sample_entry : allele_count.sample_alleles()) {
     for (const auto& allele : sample_entry.second.alleles()) {
@@ -1483,8 +1330,7 @@ bool VariantCaller::IsReferenceSite(const AlleleCount& allele_count) const {
 
 // Helper function to check if the chromosome is X or Y to exclude from
 // methylation-aware phasing. Remove chr prefix if present.
-bool VariantCaller::IsExcludedMethylationContig(const std::string& chrom)
-    const {
+bool VariantCaller::IsExcludedMethylationContig(absl::string_view chrom) const {
   // Check if this chromosome is in the excluded list
   return std::find(options_.exclude_contigs_for_methylation_phasing().begin(),
                    options_.exclude_contigs_for_methylation_phasing().end(),
@@ -1517,24 +1363,33 @@ bool VariantCaller::IsExcludedMethylationContig(const std::string& chrom)
 // to the INFO field of the variant for a single target sample.
 void VariantCaller::ComputeMethylationStats(
     const AlleleCount& target_sample_allele_count, const AlleleMap& allele_map,
-    Variant* variant) const {
+    nucleus::VariantStruct* variant) const {
   // Ensure variant is not null
   CHECK(variant != nullptr);
 
-  std::vector<double> mf_values;
-  std::vector<int> md_values;
-
-  // Compute statistics for REF allele
+  // Compute statistics for REF allele and check if any read is methylated.
+  bool any_methylated = false;
   int ref_methylated_count = 0, ref_total_count = 0;
   for (const auto& [read_name, allele] :
        target_sample_allele_count.read_alleles()) {
-    if (allele.type() == AlleleType::REFERENCE && !allele.is_low_quality()) {
-      ++ref_total_count;
+    if (!allele.is_low_quality()) {
       if (allele.is_methylated()) {
-        ++ref_methylated_count;
+        any_methylated = true;
+      }
+      if (allele.type() == AlleleType::REFERENCE) {
+        ++ref_total_count;
+        if (allele.is_methylated()) {
+          ++ref_methylated_count;
+        }
       }
     }
   }
+  if (!any_methylated) {
+    return;
+  }
+
+  std::vector<double> mf_values;
+  std::vector<int> md_values;
 
   mf_values.push_back(
       ref_total_count > 0
@@ -1570,9 +1425,456 @@ void VariantCaller::ComputeMethylationStats(
       mf_values.begin(), mf_values.end(), [](double mf) { return mf > 0.0; });
 
   if (has_nonzero_mf) {
-    nucleus::SetInfoField(kMFFormatField, mf_values, variant->mutable_calls(0));
-    nucleus::SetInfoField(kMDFormatField, md_values, variant->mutable_calls(0));
+    SetStructInfoField(kMFFormatField, mf_values, &variant->calls[0]);
+    SetStructInfoField(kMDFormatField, md_values, &variant->calls[0]);
   }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+//
+// Code for creating gVCF reference blocks directly from AlleleCounter.
+//
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+// Heuristic parameters for pre-sizing the output gVCF block vector.
+constexpr size_t kMinInitialGvcfCapacity = 16;
+constexpr size_t kEstimatedBasesPerGvcfBlock = 32;
+
+// Classification of single-byte reference bases during gVCF computation.
+enum class RefBaseClass : uint8_t {
+  kInvalid = 0,
+  kCanonical = 1,
+  kAmbiguousIupac = 2,
+};
+
+constexpr std::array<RefBaseClass, 256> MakeRefBaseLookup() {
+  std::array<RefBaseClass, 256> table{};
+  for (unsigned char c : {'A', 'C', 'G', 'T'}) {
+    table[c] = RefBaseClass::kCanonical;
+  }
+  for (unsigned char c :
+       {'R', 'Y', 'S', 'W', 'K', 'M', 'B', 'D', 'H', 'V', 'N'}) {
+    table[c] = RefBaseClass::kAmbiguousIupac;
+  }
+  return table;
+}
+
+// Computes the truncated integer median of non-empty non-negative `depths`,
+// reordering elements in place in O(n) average time.
+int ComputeMedianDepth(std::vector<int>& depths) {
+  DCHECK(!depths.empty());
+  const size_t n = depths.size();
+  if (n == 1) {
+    return depths[0];
+  }
+  const auto mid = depths.begin() + n / 2;
+  std::nth_element(depths.begin(), mid, depths.end());
+  if (n % 2 == 1) {
+    return *mid;
+  }
+  const int hi = *mid;
+  const int lo = *std::max_element(depths.begin(), mid);
+  return lo + (hi - lo) / 2;
+}
+
+struct GvcfRecordSpec {
+  absl::string_view reference_name;
+  absl::string_view reference_bases;
+  int64_t start = 0;
+  int64_t end = 0;
+  absl::string_view sample_name;
+  int genotype_allele = 0;
+  std::array<double, 3> likelihoods = {0.0, 0.0, 0.0};
+  int gq = 0;
+  int min_dp = 0;
+  std::optional<int> med_dp;
+};
+
+void AppendGvcfVariant(const GvcfRecordSpec& spec,
+                       std::vector<Variant>& gvcfs) {
+  Variant& variant = gvcfs.emplace_back();
+  variant.set_reference_name(spec.reference_name.data(),
+                             spec.reference_name.size());
+  variant.set_reference_bases(spec.reference_bases.data(),
+                              spec.reference_bases.size());
+  variant.add_alternate_bases(kGVCFAltAllele);
+  variant.set_start(spec.start);
+  variant.set_end(spec.end);
+  nucleus::genomics::v1::VariantCall* call = variant.add_calls();
+  call->set_call_set_name(spec.sample_name.data(), spec.sample_name.size());
+  call->add_genotype(spec.genotype_allele);
+  call->add_genotype(spec.genotype_allele);
+  for (double gl : spec.likelihoods) {
+    call->add_genotype_likelihood(gl);
+  }
+  (*call->mutable_info())["GQ"].add_values()->set_int_value(spec.gq);
+  (*call->mutable_info())["MIN_DP"].add_values()->set_int_value(spec.min_dp);
+  if (spec.med_dp.has_value()) {
+    (*call->mutable_info())["MED_DP"].add_values()->set_int_value(*spec.med_dp);
+  }
+}
+
+}  // namespace
+
+void VariantCaller::SetParRegions(
+    absl::Span<const nucleus::RangeStruct> par_regions) {
+  par_regions_.clear();
+  for (const nucleus::RangeStruct& region : par_regions) {
+    if (region.is_empty()) {
+      continue;
+    }
+    par_regions_[region.reference_name].push_back(
+        ParInterval{.start = region.start, .end = region.end});
+  }
+  for (auto& [chrom, intervals] : par_regions_) {
+    absl::c_sort(intervals, [](const ParInterval& a, const ParInterval& b) {
+      return std::tie(a.start, a.end) < std::tie(b.start, b.end);
+    });
+    std::vector<ParInterval> merged;
+    merged.reserve(intervals.size());
+    for (const ParInterval& interval : intervals) {
+      if (!merged.empty() && interval.start <= merged.back().end) {
+        merged.back().end = std::max(merged.back().end, interval.end);
+      } else {
+        merged.push_back(interval);
+      }
+    }
+    intervals = std::move(merged);
+  }
+}
+
+absl::StatusOr<VariantCaller::GvcfRefConf>
+VariantCaller::CalcReferenceConfidence(int n_ref, int n_total,
+                                       bool is_haploid) const {
+  if (n_ref < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("n_ref=", n_ref, " must be >= 0"));
+  }
+  if (n_total < n_ref) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("n_total=", n_total, " must be >= n_ref=", n_ref));
+  }
+  if (options_.ploidy() != 2) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "ploidy=", options_.ploidy(), " but we only support ploidy=2"));
+  }
+  if (options_.gq_resolution() < 1) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "gq_resolution=", options_.gq_resolution(), " must be >= 1"));
+  }
+
+  static constexpr double kImpossibleProbabilityLog10 = 999.0;
+  // Scale natural logs by std::log(10.0) to preserve exact parity with the
+  // reference confidence model's floating-point rounding.
+  static const double kLog10 = std::log(10.0);
+
+  std::array<double, 3> log10_probs;
+  if (n_total == 0) {
+    if (is_haploid) {
+      log10_probs = {-1.0, -kImpossibleProbabilityLog10, -1.0};
+    } else {
+      log10_probs = {-1.0, -1.0, -1.0};
+    }
+  } else {
+    const double p_error = static_cast<double>(options_.p_error());
+    if (p_error <= 0.0 || p_error >= 1.0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("p_error=", p_error, " must be strictly in (0, 1)"));
+    }
+    const int n_alts = n_total - n_ref;
+    const double logp = std::log(p_error) / kLog10;
+    const double log1p = std::log1p(-p_error) / kLog10;
+    const double log10_p_ref = n_ref * log1p + n_alts * logp;
+    const double log10_p_het =
+        is_haploid
+            ? -kImpossibleProbabilityLog10
+            : -n_total * std::log(static_cast<double>(options_.ploidy())) /
+                  kLog10;
+    const double log10_p_hom_alt = n_ref * logp + n_alts * log1p;
+    log10_probs = {log10_p_ref, log10_p_het, log10_p_hom_alt};
+  }
+
+  const double max_p =
+      std::max({log10_probs[0], log10_probs[1], log10_probs[2]});
+  if (max_p > 0.0) {
+    return absl::InvalidArgumentError("log10_probs all must be <= 0");
+  }
+  const double lse = max_p + std::log10(std::pow(10.0, log10_probs[0] - max_p) +
+                                        std::pow(10.0, log10_probs[1] - max_p) +
+                                        std::pow(10.0, log10_probs[2] - max_p));
+  for (double& p : log10_probs) {
+    p = std::min(p - lse, 0.0);
+  }
+
+  const double gq_val =
+      nucleus::Log10PTrueToPhred(log10_probs[0], options_.max_gq());
+  const int raw_gq = static_cast<int>(
+      std::min(std::floor(gq_val), static_cast<double>(options_.max_gq())));
+  const int binsize = options_.gq_resolution();
+  const int quantized_gq =
+      raw_gq < 1 ? 0 : ((raw_gq - 1) / binsize) * binsize + 1;
+  const bool has_valid_gl = std::max({log10_probs[0], log10_probs[1],
+                                      log10_probs[2]}) == log10_probs[0];
+
+  return GvcfRefConf{
+      .raw_gq = raw_gq,
+      .quantized_gq = quantized_gq,
+      .likelihoods = log10_probs,
+      .has_valid_gl = has_valid_gl,
+  };
+}
+
+absl::Status VariantCaller::EnsureGvcfCacheTable(int max_cache_coverage) {
+  if (max_cache_coverage < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "max_cache_coverage=", max_cache_coverage, " must be >= 0"));
+  }
+  if (gvcf_cache_max_coverage_ == max_cache_coverage) {
+    return absl::OkStatus();
+  }
+  const size_t num_levels = static_cast<size_t>(max_cache_coverage) + 1;
+  const size_t table_size = num_levels * (num_levels + 1) / 2;
+  std::array<std::vector<GvcfRefConf>, 2> new_table;
+  for (int h = 0; h < 2; ++h) {
+    new_table[h].resize(table_size);
+    const bool is_haploid = (h == 1);
+    size_t idx = 0;
+    for (int n_total = 0; n_total <= max_cache_coverage; ++n_total) {
+      for (int n_ref = 0; n_ref <= n_total; ++n_ref) {
+        absl::StatusOr<GvcfRefConf> ref_conf =
+            CalcReferenceConfidence(n_ref, n_total, is_haploid);
+        if (!ref_conf.ok()) {
+          return ref_conf.status();
+        }
+        new_table[h][idx++] = *ref_conf;
+      }
+    }
+  }
+  gvcf_cache_table_ = std::move(new_table);
+  gvcf_cache_max_coverage_ = max_cache_coverage;
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::vector<Variant>> VariantCaller::MakeGvcfs(
+    const AlleleCounter& allele_counter, const MakeGvcfsOptions& gvcf_options) {
+  if (gvcf_options.left_padding < 0 || gvcf_options.right_padding < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "left_padding=", gvcf_options.left_padding,
+        " and right_padding=", gvcf_options.right_padding, " must be >= 0"));
+  }
+  const std::vector<AlleleCount>& counts = allele_counter.Counts();
+  const size_t total_padding = static_cast<size_t>(gvcf_options.left_padding) +
+                               static_cast<size_t>(gvcf_options.right_padding);
+  if (total_padding > counts.size()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("left_padding + right_padding (", total_padding,
+                     ") exceeds allele count size (", counts.size(), ")"));
+  }
+  if (total_padding == counts.size()) {
+    return std::vector<Variant>();
+  }
+
+  if (gvcf_options.use_cache_table) {
+    absl::Status status = EnsureGvcfCacheTable(gvcf_options.max_cache_coverage);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  static constexpr std::array<RefBaseClass, 256> kRefBaseClass =
+      MakeRefBaseLookup();
+
+  const size_t begin_idx = static_cast<size_t>(gvcf_options.left_padding);
+  const size_t end_idx =
+      counts.size() - static_cast<size_t>(gvcf_options.right_padding);
+
+  std::vector<Variant> gvcfs;
+  gvcfs.reserve(std::max(kMinInitialGvcfCapacity,
+                         (end_idx - begin_idx) / kEstimatedBasesPerGvcfBlock));
+
+  // State for the active combinable hom-ref gVCF block. String views borrow
+  // from elements of the immutable `counts` vector for the duration of the
+  // loop.
+  bool in_block = false;
+  int block_quantized_gq = -1;
+  int block_min_gq = 0;
+  int block_min_dp = 0;
+  std::array<double, 3> block_min_gq_gl = {0.0, 0.0, 0.0};
+  absl::string_view block_chrom;
+  absl::string_view block_ref_base;
+  int64_t block_start = 0;
+  int64_t block_end = 0;
+  std::vector<int> block_depths;
+
+  auto flush_block = [&]() {
+    if (!in_block) {
+      return;
+    }
+    std::optional<int> med_dp;
+    if (gvcf_options.include_med_dp) {
+      med_dp = ComputeMedianDepth(block_depths);
+      block_depths.clear();
+    }
+    AppendGvcfVariant(
+        GvcfRecordSpec{
+            .reference_name = block_chrom,
+            .reference_bases = block_ref_base,
+            .start = block_start,
+            .end = block_end,
+            .sample_name = options_.sample_name(),
+            .genotype_allele = 0,
+            .likelihoods = block_min_gq_gl,
+            .gq = block_min_gq,
+            .min_dp = block_min_dp,
+            .med_dp = med_dp,
+        },
+        gvcfs);
+    in_block = false;
+  };
+
+  absl::string_view last_chrom;
+  bool last_chrom_set = false;
+  bool chrom_is_haploid = false;
+  const std::vector<ParInterval>* chrom_par_intervals = nullptr;
+
+  for (size_t i = begin_idx; i < end_idx; ++i) {
+    const AlleleCount& ac = counts[i];
+    const std::string& ref_base = ac.ref_base();
+    const RefBaseClass base_cls =
+        ref_base.size() == 1
+            ? kRefBaseClass[static_cast<unsigned char>(ref_base[0])]
+            : RefBaseClass::kInvalid;
+    if (base_cls == RefBaseClass::kInvalid) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid reference base=", ref_base,
+                       " found during gvcf calculation"));
+    }
+    if (base_cls == RefBaseClass::kAmbiguousIupac) {
+      // Non-canonical IUPAC base (e.g. 'N'): close any active block and skip.
+      flush_block();
+      continue;
+    }
+
+    const int n_ref = ac.ref_supporting_read_count();
+    const int n_total =
+        ac.read_alleles().empty() ? n_ref : TotalAlleleCounts(ac);
+    if (n_ref < 0 || n_total < n_ref) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Invalid allele counts: n_ref=", n_ref, ", n_total=", n_total));
+    }
+    const absl::string_view chrom = ac.position().reference_name();
+    const int64_t pos = ac.position().position();
+
+    if (!last_chrom_set || chrom != last_chrom) {
+      last_chrom = chrom;
+      last_chrom_set = true;
+      chrom_is_haploid = haploid_contigs_.contains(chrom);
+      chrom_par_intervals = nullptr;
+      if (chrom_is_haploid && !par_regions_.empty()) {
+        const auto par_it = par_regions_.find(chrom);
+        if (par_it != par_regions_.end()) {
+          chrom_par_intervals = &par_it->second;
+        }
+      }
+    }
+
+    bool is_haploid = chrom_is_haploid;
+    if (is_haploid && chrom_par_intervals != nullptr) {
+      // Binary search sorted disjoint [start, end) intervals for `pos`.
+      auto par_it = std::upper_bound(
+          chrom_par_intervals->begin(), chrom_par_intervals->end(), pos,
+          [](int64_t p, const ParInterval& interval) {
+            return p < interval.start;
+          });
+      if (par_it != chrom_par_intervals->begin()) {
+        --par_it;
+        if (par_it->start <= pos && pos < par_it->end) {
+          is_haploid = false;
+        }
+      }
+    }
+
+    GvcfRefConf computed_conf;
+    const GvcfRefConf* conf_ptr = nullptr;
+    if (gvcf_options.use_cache_table) {
+      int ref_idx = n_ref;
+      int total_idx = n_total;
+      if (n_total > gvcf_options.max_cache_coverage) {
+        const double ratio =
+            static_cast<double>(n_ref) / static_cast<double>(n_total);
+        total_idx = gvcf_options.max_cache_coverage;
+        ref_idx = std::clamp(static_cast<int>(std::ceil(ratio * total_idx)), 0,
+                             total_idx);
+      }
+      const size_t flat_idx =
+          static_cast<size_t>(total_idx) * (total_idx + 1) / 2 +
+          static_cast<size_t>(ref_idx);
+      conf_ptr = &gvcf_cache_table_[is_haploid ? 1 : 0][flat_idx];
+    } else {
+      absl::StatusOr<GvcfRefConf> ref_conf =
+          CalcReferenceConfidence(n_ref, n_total, is_haploid);
+      if (!ref_conf.ok()) {
+        return ref_conf.status();
+      }
+      computed_conf = *ref_conf;
+      conf_ptr = &computed_conf;
+    }
+    const GvcfRefConf& conf = *conf_ptr;
+
+    if (conf.has_valid_gl) {
+      if (in_block && chrom == block_chrom && pos == block_end &&
+          conf.quantized_gq == block_quantized_gq) {
+        if (conf.raw_gq < block_min_gq) {
+          block_min_gq = conf.raw_gq;
+          block_min_gq_gl = conf.likelihoods;
+        }
+        block_min_dp = std::min(block_min_dp, n_total);
+        block_end = pos + 1;
+        if (gvcf_options.include_med_dp) {
+          block_depths.push_back(n_total);
+        }
+      } else {
+        flush_block();
+        in_block = true;
+        block_quantized_gq = conf.quantized_gq;
+        block_min_gq = conf.raw_gq;
+        block_min_dp = n_total;
+        block_min_gq_gl = conf.likelihoods;
+        block_chrom = chrom;
+        block_ref_base = ref_base;
+        block_start = pos;
+        block_end = pos + 1;
+        if (gvcf_options.include_med_dp) {
+          block_depths.clear();
+          block_depths.push_back(n_total);
+        }
+      }
+    } else {
+      // Contradictory GL (hom_ref is not maximal): flush active block and emit
+      // a 1-bp uncalled "./." record (see internal).
+      flush_block();
+      AppendGvcfVariant(
+          GvcfRecordSpec{
+              .reference_name = chrom,
+              .reference_bases = ref_base,
+              .start = pos,
+              .end = pos + 1,
+              .sample_name = options_.sample_name(),
+              .genotype_allele = -1,
+              .likelihoods = conf.likelihoods,
+              .gq = conf.raw_gq,
+              .min_dp = n_total,
+              .med_dp = gvcf_options.include_med_dp
+                            ? std::optional<int>(n_total)
+                            : std::nullopt,
+          },
+          gvcfs);
+    }
+  }
+  flush_block();
+  return gvcfs;
 }
 
 }  // namespace multi_sample

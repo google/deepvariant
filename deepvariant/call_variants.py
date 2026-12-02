@@ -31,22 +31,17 @@
 import copy
 import itertools
 import json
-import multiprocessing
+import multiprocessing  # pylint: disable=unused-import
 import os
 import time
 from typing import Any, Sequence
 
 from absl import flags
 from absl import logging
+import ml_collections
 import numpy as np
 import tensorflow as tf
 
-
-# pylint: disable=C0301
-from bazel_tools.tools.python.runfiles import runfiles
-r = runfiles.Create()
-filename = os.path.join(r.Rlocation('com_google_deepvariant/deepvariant/examples_from_stream.so'))
-dv_stream_dataset = tf.load_op_library(filename)
 from deepvariant import dv_utils
 from deepvariant import keras_modeling as modeling
 from deepvariant import logging_level
@@ -124,6 +119,12 @@ _BATCH_SIZE = flags.DEFINE_integer(
 _MAX_BATCHES = flags.DEFINE_integer(
     'max_batches', None, 'Max. batches to evaluate. Defaults to all.'
 )
+_TASK_ID = flags.DEFINE_integer(
+    'task_id', 0, 'The index of the current task (0 to num_tasks - 1).'
+)
+_NUM_TASKS = flags.DEFINE_integer(
+    'num_tasks', 1, 'The total number of parallel tasks/processes running.'
+)
 _NUM_READERS = flags.DEFINE_integer(
     'num_readers', 8, 'Number of parallel readers to create for examples.'
 )
@@ -199,28 +200,18 @@ _WRITER_THREADS = flags.DEFINE_integer(
 _LIMIT = flags.DEFINE_integer(
     'limit', 0, 'If set to > 0, limit processing to <= limit examples.'
 )
-_NUM_INPUT_SHARDS = flags.DEFINE_integer(
-    'num_input_shards',
-    None,
-    'Number of input shards. This flag is required when examples are'
-    ' streammed.',
-)
-_SHM_PREFIX = flags.DEFINE_string(
-    'shm_prefix',
-    'deepvariant',
-    'Shared memory files prefix.',
-)
-_STREAM_EXAMPLES = flags.DEFINE_boolean(
-    'stream_examples',
-    False,
-    'If true, examples are streammed from make_example processes.',
-)
 _ALLOW_EMPTY_EXAMPLES = flags.DEFINE_boolean(
     'allow_empty_examples',
     True,
     'If true, call_variants will not crash if the examples are empty. This may'
     ' reasonably happen when the small model is used, or when processing a'
     ' small region.',
+)
+_ENABLE_ACTIVE_ROW_SKIPPING = flags.DEFINE_boolean(
+    'enable_active_row_skipping',
+    False,
+    'If true, skip unoccupied bottom pileup rows during InceptionV3 inference'
+    ' using exact receptive-field bounds and precomputed empty-row templates.',
 )
 
 
@@ -379,14 +370,14 @@ def _create_cvo_proto(
         has_insertion=variant_utils.has_insertion(variant),
         has_deletion=variant_utils.has_deletion(variant),
         is_snp=variant_utils.is_snp(variant),
-        predicted_label=np.argmax(gls),
+        predicted_label=np.argmax(gls),  # pyrefly: ignore[bad-argument-type]
         true_label=true_labels,
         logits=logits,
         prelogits=prelogits,
         image_encoded=image_encoded,
         layer_output_encoded=layer_outputs_encoded,
     )
-    debug_info = add_pileup_curation_to_debug_info(debug_info, pileup_curation)
+    debug_info = add_pileup_curation_to_debug_info(debug_info, pileup_curation)  # pyrefly: ignore[bad-argument-type]
 
   call_variants_output = deepvariant_pb2.CallVariantsOutput(
       variant=variant,
@@ -399,51 +390,6 @@ def _create_cvo_proto(
   return call_variants_output
 
 
-# This class implements the stream dataset.
-class FromStreamDataset(tf.data.Dataset):
-  """Dataset implementation for streaming examples from shared memory."""
-
-  def __init__(self, shm_prefix, num_shards):
-    resource = dv_stream_dataset.stream_examples_init(shm_prefix, num_shards)
-    self._resource = resource
-    self.num_empty = tf.Variable(0)
-    self.num_examples = tf.Variable(0, dtype=tf.int64)
-    self.num_shards = tf.Variable(num_shards)
-
-    # Generates consecutive numbers.
-    dataset = tf.data.Dataset.counter()
-    # Stream is stopped once all make_examples shards are processed.
-    dataset = dataset.take_while(
-        lambda v: tf.less(self.num_empty, self.num_shards)
-    )
-    # Retrieving examples from the stream.
-    dataset = dataset.map(
-        lambda i: dv_stream_dataset.stream_examples_next(self._resource, i),
-        num_parallel_calls=tf.data.AUTOTUNE,
-    )
-    # Filter operation keeps the counter of completed shards.
-    dataset = dataset.filter(self.filter_fn)
-    # Unbatching is needed because examples are streammed in a variable size
-    # batches.
-    dataset = dataset.unbatch()
-
-    self._dataset = dataset
-    super().__init__(self._dataset._variant_tensor)
-
-  def filter_fn(self, x):
-    if tf.equal(tf.shape(x.image)[0], 0):
-      self.num_empty.assign_add(1)
-      return False
-    return True
-
-  def _inputs(self):
-    return []
-
-  @property
-  def element_spec(self):
-    return self._dataset.element_spec
-
-
 # TODO: Consider creating one data loading function to re-use simliar
 #                code with training in train_inceptionv3.py.
 def get_dataset(
@@ -453,9 +399,8 @@ def get_dataset(
     global_batch_size,
     include_debug_info,
     debugging_true_label_mode,
-    use_data_from_stream=False,
-    shm_prefix=None,
-    num_shards=None,
+    skip_preprocessing=False,
+    enable_active_row_skipping=False,
 ):
   """Parse TFRecords, do image preprocessing, and return the image dataset for inference and the variant/alt-allele dataset for writing the variant calls."""
 
@@ -477,65 +422,96 @@ def get_dataset(
     )
     image = tf.io.decode_raw(parsed_features['image/encoded'], tf.uint8)
     image = tf.reshape(image, example_shape)
+    bucket_id = tf.constant(0, dtype=tf.int64)
+    if enable_active_row_skipping:
+      active_check_image = (
+          tf.gather(image, channel_indices, axis=2)
+          if channel_indices and len(channel_indices) < example_shape[2]
+          else image
+      )
+      bucket_id, h1 = modeling.get_active_row_bucket_and_height(
+          active_check_image
+      )
+      image = image[:h1, :, :]
     image = tf.cast(image, tf.float32)
-    image = dv_utils.preprocess_images(image, channel_indices)
+    if not skip_preprocessing:
+      image = dv_utils.preprocess_images(image, channel_indices)
     variant = parsed_features['variant/encoded']
     alt_allele_indices = parsed_features['alt_allele_indices/encoded']
     optional_label = tf.constant([-1], dtype=tf.int64)
     if debugging_true_label_mode:
       optional_label = parsed_features['label']
+    if enable_active_row_skipping:
+      return (
+          image_encoded,
+          image,
+          variant,
+          alt_allele_indices,
+          optional_label,
+          bucket_id,
+      )
     return image_encoded, image, variant, alt_allele_indices, optional_label
 
-  def _parse_example_from_stream(blob):
-    """Parses a data from shared memory buffer."""
-    image = tf.io.decode_raw(blob.image, tf.uint8)
-    image = tf.reshape(image, example_shape)
-    image = dv_utils.preprocess_images(image, channel_indices)
-    variant = blob.variant
-    alt_allele_indices = blob.alt_allele_idx
-    return b'', image, variant, alt_allele_indices, None
-
-  # Dataset from stream.
-  if use_data_from_stream:
-    ds = FromStreamDataset(shm_prefix, num_shards)
-    enc_image_variant_alt_allele_ds = ds.map(
-        map_func=_parse_example_from_stream, num_parallel_calls=tf.data.AUTOTUNE
-    )
-    enc_image_variant_alt_allele_ds = enc_image_variant_alt_allele_ds.batch(
-        batch_size=global_batch_size
-    ).prefetch(tf.data.AUTOTUNE)
-    return enc_image_variant_alt_allele_ds
-  # Dataset from TFRecord files.
+  if sharded_file_utils.is_sharded_file_spec(path):
+    all_files = sharded_file_utils.generate_sharded_filenames(path)
   else:
-    ds = tf.data.TFRecordDataset.list_files(
-        sharded_file_utils.normalize_to_sharded_file_pattern(path),
-        shuffle=False,
+    normalized_pattern = sharded_file_utils.normalize_to_sharded_file_pattern(
+        path
+    )
+    all_files = sorted(tf.io.gfile.glob(normalized_pattern)) or [path]
+
+  files_for_this_task = [
+      f
+      for i, f in enumerate(all_files)
+      if i % _NUM_TASKS.value == _TASK_ID.value
+  ]
+  if not files_for_this_task:
+    logging.warning(
+        'No input files assigned to task %d of %d (total files: %d).',
+        _TASK_ID.value,
+        _NUM_TASKS.value,
+        len(all_files),
     )
 
-    def load_dataset(filename):
-      dataset = tf.data.TFRecordDataset(
-          filename,
-          buffer_size=_DEFAULT_PREFETCH_BUFFER_BYTES,
-          compression_type='GZIP',
-      )
-      return dataset
+  ds = tf.data.Dataset.from_tensor_slices(
+      tf.constant(files_for_this_task, dtype=tf.string)
+  )
 
-    ds = ds.interleave(
-        load_dataset,
-        cycle_length=_DEFAULT_INPUT_READ_THREADS,
-        num_parallel_calls=tf.data.AUTOTUNE,
+  def load_dataset(filename):
+    dataset = tf.data.TFRecordDataset(
+        filename,
+        buffer_size=_DEFAULT_PREFETCH_BUFFER_BYTES,
+        compression_type='GZIP',
     )
-    if _LIMIT.value > 0:
-      ds = ds.take(_LIMIT.value)
+    return dataset
 
-    enc_image_variant_alt_allele_ds = ds.map(
-        map_func=_parse_example, num_parallel_calls=tf.data.AUTOTUNE
+  ds = ds.interleave(
+      load_dataset,
+      cycle_length=_DEFAULT_INPUT_READ_THREADS,
+      num_parallel_calls=tf.data.AUTOTUNE,
+  )
+  if _LIMIT.value > 0:
+    ds = ds.take(_LIMIT.value)
+
+  enc_image_variant_alt_allele_ds = ds.map(
+      map_func=_parse_example, num_parallel_calls=tf.data.AUTOTUNE
+  )
+
+  if enable_active_row_skipping:
+    enc_image_variant_alt_allele_ds = (
+        enc_image_variant_alt_allele_ds.group_by_window(
+            key_func=lambda _enc, _img, _var, _alt, _lbl, b_id: b_id,
+            reduce_func=lambda _b_id, window: window.batch(global_batch_size),
+            window_size=global_batch_size,
+        )
+        .map(lambda enc, img, var, alt, lbl, _b: (enc, img, var, alt, lbl))
+        .prefetch(tf.data.AUTOTUNE)
     )
-
+  else:
     enc_image_variant_alt_allele_ds = enc_image_variant_alt_allele_ds.batch(
         batch_size=global_batch_size
     ).prefetch(tf.data.AUTOTUNE)
-    return enc_image_variant_alt_allele_ds
+  return enc_image_variant_alt_allele_ds
 
 
 def post_processing(
@@ -610,10 +586,13 @@ def write_empty_output_file(examples_filename: str, output_file: str) -> None:
       examples_filename,
   )
   # Write empty shards
-  total_writer_process = 1
-  output_file = output_file.replace(
-      '.tfrecord.gz', '@' + str(total_writer_process) + '.tfrecord.gz'
-  )
+  if not sharded_file_utils.is_sharded_filename(
+      output_file
+  ) and not sharded_file_utils.is_sharded_file_spec(output_file):
+    total_writer_process = 1
+    output_file = output_file.replace(
+        '.tfrecord.gz', '@' + str(total_writer_process) + '.tfrecord.gz'
+    )
   paths = sharded_file_utils.maybe_generate_sharded_filenames(output_file)
   for path in paths:
     tfrecord.write_tfrecords([], path, compression_type='GZIP')
@@ -650,96 +629,168 @@ def load_model_and_check_shape(
     examples_filename: str,
     first_example: Any,
     use_saved_model: bool,
-    use_examples_from_stream: bool,
+    include_debug_info: bool = False,
+    debugging_true_label_mode: bool = False,
 ) -> tuple[Any, Any]:
   """Ensure that the example shape matches the model shape."""
 
-  example_shape = []
-  example_info_json: str = ''
-  if not use_examples_from_stream:
-    example_info_json = dv_utils.get_example_info_json_filename(
-        examples_filename, 0
-    )
-    example_shape, _, _ = dv_utils.get_shape_and_channels_from_json(
-        example_info_json
-    )
+  example_info_json = dv_utils.get_example_info_json_filename(
+      examples_filename, 0
+  )
+  example_shape, _, _ = dv_utils.get_shape_and_channels_from_json(
+      example_info_json
+  )
 
-    if example_shape is None:
-      logging.info(
-          (
-              'Unable to read shape information from %s. Directly read from '
-              'examples instead.'
-          ),
-          example_info_json,
-      )
-      example_shape = dv_utils.example_image_shape(first_example)
-  # end of (if not use_examples_from_stream)
+  if example_shape is None and first_example is not None:
+    logging.info(
+        (
+            'Unable to read shape information from %s. Directly read from '
+            'examples instead.'
+        ),
+        example_info_json,
+    )
+    example_shape = dv_utils.example_image_shape(first_example)
 
   if use_saved_model:
-    model = tf.saved_model.load(checkpoint_path)
     model_example_info_json = get_model_example_info_json(checkpoint_path)
+    with tf.io.gfile.GFile(model_example_info_json) as f:
+      model_info = json.load(f)
     model_example_shape, _, channel_indices = (
         dv_utils.get_shape_and_channels_from_json(model_example_info_json)
     )
     if channel_indices:
       raise ValueError('Channel ablation is not supported for saved model.')
-    # This usually happens in multi-sample cases where the sample_name
-    # is added to the prefix, so we remove it.
-    if use_examples_from_stream:
-      example_shape = model_example_shape
-    else:
-      if not tf.io.gfile.exists(example_info_json):
-        # Find the sample name by finding file prefix and then the last bit
-        # would be the sample name.
-        filename_prefix = os.path.basename(example_info_json).split('.')[0]
-        sample_name = filename_prefix.split('_')[-1]
-        expected_filename = example_info_json.replace('_' + sample_name, '')
-        if not tf.io.gfile.exists(expected_filename):
-          raise ValueError(
-              f'File {example_info_json} or {expected_filename} not found.'
-              'Please check make_examples output.'
-          )
+    if not tf.io.gfile.exists(example_info_json):
+      # Find the sample name by finding file prefix and then the last bit
+      # would be the sample name.
+      filename_prefix = os.path.basename(example_info_json).split('.')[0]
+      sample_name = filename_prefix.split('_')[-1]
+      expected_filename = example_info_json.replace('_' + sample_name, '')
+      if not tf.io.gfile.exists(expected_filename):
+        raise ValueError(
+            f'File {example_info_json} or {expected_filename} not found.'
+            'Please check make_examples output.'
+        )
 
     # These checks make sure we are using the right model with right input.
-    if not use_examples_from_stream:
-      if model_example_shape[0] != example_shape[0]:
-        # The following has been changed from ValueError to Warning because of
-        # internal
+    if model_example_shape[0] != example_shape[0]:
+      # The following has been changed from ValueError to Warning because of
+      # internal
+      logging.warning(
+          'Input shape %s and model shape %s does not match.',
+          str(example_shape[0]),
+          str(model_example_shape[0]),
+      )
+    if model_example_shape[1] != example_shape[1]:
+      # The following has been changed from ValueError to Warning because of
+      # internal
+      logging.warning(
+          'Input channels %s and model channels %s do not match.',
+          str(example_shape[1]),
+          str(model_example_shape[1]),
+      )
+
+    model = None
+    saved_model_variables_prefix = os.path.join(
+        checkpoint_path, 'variables', 'variables'
+    )
+    if (
+        _ENABLE_ACTIVE_ROW_SKIPPING.value
+        and not (include_debug_info or _INCLUDE_DEBUG_INFO.value)
+        and not (debugging_true_label_mode or _DEBUGGING_TRUE_LABEL_MODE.value)
+        and not model_info.get('model_performs_preprocessing', False)
+        and model_example_shape
+        and example_shape is not None
+        and tuple(model_example_shape) == tuple(example_shape)
+        and model_example_shape[0] == 100
+        and tf.io.gfile.exists(saved_model_variables_prefix + '.index')
+    ):
+      try:
+        var_map = tf.train.load_checkpoint(
+            saved_model_variables_prefix
+        ).get_variable_to_shape_map()
+        if (
+            'layer_with_weights-0/kernel/.ATTRIBUTES/VARIABLE_VALUE' in var_map
+            and 'model_performs_preprocessing/.ATTRIBUTES/VARIABLE_VALUE'
+            not in var_map
+        ):
+          candidate_model = modeling.inceptionv3(
+              model_example_shape,
+              init_backbone_with_imagenet=False,
+          )
+          candidate_model.load_weights(
+              saved_model_variables_prefix
+          ).assert_existing_objects_matched().expect_partial()
+          if modeling.can_use_active_row_skipping(
+              candidate_model, model_example_shape
+          ):
+            saved_model = tf.saved_model.load(checkpoint_path)
+            model = saved_model
+            x = tf.random.uniform([2, *model_example_shape], -1.0, 1.0)
+            strategy = tf.distribute.get_strategy()
+            expected_per_replica, actual_per_replica = strategy.run(
+                lambda images: (
+                    saved_model.signatures['serving_default'](images)[
+                        'classification'
+                    ],
+                    candidate_model(images, training=False),
+                ),
+                args=(x,),
+            )
+            expected = strategy.experimental_local_results(
+                expected_per_replica
+            )[0]
+            actual = strategy.experimental_local_results(actual_per_replica)[0]
+            if np.allclose(actual, expected, atol=1e-5):
+              model = candidate_model
+            else:
+              logging.warning(
+                  'SavedModel parity check failed for %s; falling back to'
+                  ' tf.saved_model.load.',
+                  checkpoint_path,
+              )
+      except Exception as e:  # pylint: disable=broad-exception-caught
         logging.warning(
-            'Input shape %s and model shape %s does not match.',
-            str(example_shape[0]),
-            str(model_example_shape[0]),
+            'Falling back to tf.saved_model.load for %s: %s',
+            checkpoint_path,
+            e,
         )
-      if model_example_shape[1] != example_shape[1]:
-        # The following has been changed from ValueError to Warning because of
-        # internal
-        logging.warning(
-            'Input channels %s and model channels %s do not match.',
-            str(example_shape[1]),
-            str(model_example_shape[1]),
-        )
+        model = None
+
+    if model is None:
+      model = tf.saved_model.load(checkpoint_path)
   else:
     model_example_info_json = None
     # If example_shape could not be inferred from the examples, then we try to
-    # infer it from the model directory. This is the case when examples from
-    # stream is used.
-    model_dir = os.path.dirname(checkpoint_path)
-    for dirname, _, fnames in gfile.Walk(model_dir):
-      for fname in fnames:
-        if fname.endswith('example_info.json'):
-          model_example_info_json = f'{dirname}/{fname}'
+    # infer it from the model directory.
+    model_dir = (
+        checkpoint_path
+        if tf.io.gfile.isdir(checkpoint_path)
+        else os.path.dirname(checkpoint_path)
+    )
+    try:
+      model_example_info_json = get_model_example_info_json(model_dir)
+    except ValueError:
+      for dirname, _, fnames in gfile.Walk(model_dir):
+        for fname in fnames:
+          if fname.endswith('example_info.json'):
+            model_example_info_json = f'{dirname}/{fname}'
+            break
+        if model_example_info_json:
           break
-    if model_example_info_json:
-      example_shape, _, channel_indices = (
-          dv_utils.get_shape_and_channels_from_json(
-              f'{model_example_info_json}'
-          )
-      )
-    else:
+
+    if not model_example_info_json:
       raise ValueError(
           'Could not infer example shape from examples or model directory. '
           'model.example_info.json was not found in the model directory.'
       )
+
+    with tf.io.gfile.GFile(model_example_info_json) as f:
+      model_info = json.load(f)
+
+    example_shape, _, channel_indices = (
+        dv_utils.get_shape_and_channels_from_json(f'{model_example_info_json}')
+    )
 
     # If we are using channel ablation, the example shape of incoming
     # data remains the same, but the model example shape needs to be
@@ -756,10 +807,14 @@ def load_model_and_check_shape(
       model_example_shape = example_shape
 
     logging.info('model_example_shape: %s', model_example_shape)
+
     model = modeling.inceptionv3(
-        model_example_shape, init_backbone_with_imagenet=False
+        model_example_shape,
+        init_backbone_with_imagenet=False,
     )
-    model.load_weights(checkpoint_path).expect_partial()
+    model.load_weights(
+        checkpoint_path
+    ).assert_existing_objects_matched().expect_partial()
   return example_shape, model
 
 
@@ -773,33 +828,37 @@ def call_variants(
     include_debug_info: bool,
     debugging_true_label_mode: bool,
     activation_layers: Sequence[str],
-    use_dataset_from_stream: bool,
-    shm_prefix: str,
-    num_shards: int,
     allow_empty_examples: bool,
 ):
   """Main driver of call_variants."""
-  strategy = tf.distribute.MirroredStrategy()
+  is_gpu_available = bool(tf.config.list_physical_devices('GPU'))
+  if is_gpu_available:
+    strategy = tf.distribute.MirroredStrategy()
+  else:
+    strategy = tf.distribute.get_strategy()
   logging.info('Number of devices: %d', strategy.num_replicas_in_sync)
 
-  first_example = None
-  if not use_dataset_from_stream:
-    first_example = dv_utils.get_one_example_from_examples_path(
-        examples_filename
+  if _NUM_TASKS.value > 1:
+    if not sharded_file_utils.is_sharded_file_spec(output_file):
+      raise ValueError(
+          'When num_tasks > 1, output_file must be a sharded file spec'
+          f' (@N), got: {output_file}'
+      )
+    _, output_file = sharded_file_utils.resolve_filespecs(
+        _TASK_ID.value, output_file
     )
-    if first_example is None:
-      write_empty_output_file(examples_filename, output_file)
-      if allow_empty_examples:
-        logging.info('Allowing empty examples. Exiting.')
-        return
-      else:
-        raise ValueError(
-            'Examples file is empty. If you want to allow empty examples,'
-            ' please set --allow_empty_examples to True.'
-        )
 
-  # See if GPU is available
-  is_gpu_available = True if tf.config.list_physical_devices('GPU') else False
+  first_example = dv_utils.get_one_example_from_examples_path(examples_filename)
+  if first_example is None:
+    write_empty_output_file(examples_filename, output_file)
+    if allow_empty_examples:
+      logging.info('Allowing empty examples. Exiting.')
+      return
+    else:
+      raise ValueError(
+          'Examples file is empty. If you want to allow empty examples,'
+          ' please set --allow_empty_examples to True.'
+      )
 
   # This means we are in autodetect mode.
   if writer_threads == 0:
@@ -810,7 +869,6 @@ def call_variants(
   else:
     total_writer_process = writer_threads
 
-  # If output file is already sharded then don't dynamically shard.
   if sharded_file_utils.is_sharded_filename(output_file):
     logging.info('Output is already sharded, so dynamic sharding is disabled.')
     total_writer_process = 1
@@ -869,8 +927,23 @@ def call_variants(
         examples_filename,
         first_example,
         use_saved_model,
-        _STREAM_EXAMPLES.value,
+        include_debug_info=include_debug_info,
+        debugging_true_label_mode=debugging_true_label_mode,
     )
+
+    skip_preprocessing = False
+    if use_saved_model:
+      # Jax/Flax based saved-models may integrate preprocessing into the
+      # model itself.
+      if (
+          hasattr(model, 'model_performs_preprocessing')
+          and model.model_performs_preprocessing.numpy()
+      ):
+        skip_preprocessing = True
+        logging.info(
+            'Model handles preprocessing itself. Skipping preprocessing in'
+            ' call_variants.'
+        )
 
     if not example_shape:
       raise ValueError(
@@ -884,6 +957,43 @@ def call_variants(
             model, activation_layers
         )
 
+    model_num_channels = (
+        len(channel_indices) if channel_indices else example_shape[2]
+    )
+    model_input_shape = [
+        example_shape[0],
+        example_shape[1],
+        model_num_channels,
+    ]
+    use_active_row_skipping = (
+        _ENABLE_ACTIVE_ROW_SKIPPING.value
+        and not include_debug_info
+        and not debugging_true_label_mode
+        and not skip_preprocessing
+    )
+    skip_forward_fns = {}
+    if use_active_row_skipping:
+      try:
+        use_active_row_skipping = modeling.can_use_active_row_skipping(
+            model, model_input_shape
+        )
+        if use_active_row_skipping:
+          skip_forward_fns = modeling.build_active_row_skip_fns(
+              model, model_input_shape
+          )
+          logging.info(
+              'Enabling 3-stage active-row skipping for InceptionV3 inference.'
+          )
+        else:
+          logging.warning(
+              'Disabling active-row skipping: model or input shape %s is not'
+              ' compatible.',
+              model_input_shape,
+          )
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.warning('Disabling active-row skipping: %s', e)
+        use_active_row_skipping = False
+
   logging.info('example_shape: %s', example_shape)
   enc_image_variant_alt_allele_ds = get_dataset(
       examples_filename,
@@ -892,14 +1002,18 @@ def call_variants(
       global_batch_size,
       include_debug_info,
       debugging_true_label_mode,
-      use_dataset_from_stream,
-      shm_prefix,
-      num_shards,
+      skip_preprocessing=skip_preprocessing,
+      enable_active_row_skipping=use_active_row_skipping,
   )
 
-  dist_dataset = strategy.experimental_distribute_dataset(
-      enc_image_variant_alt_allele_ds
-  )
+  if (
+      use_active_row_skipping and strategy.num_replicas_in_sync == 1
+  ):  # NOMUTANTS
+    dist_dataset = enc_image_variant_alt_allele_ds
+  else:
+    dist_dataset = strategy.experimental_distribute_dataset(
+        enc_image_variant_alt_allele_ds
+    )
 
   @tf.function
   def predict_step(inputs):
@@ -910,7 +1024,7 @@ def call_variants(
         alt_allele_indices_list,
         optional_label_list,
     ) = inputs
-    if use_saved_model:
+    if use_saved_model and not isinstance(model, tf.keras.Model):
       predictions = model.signatures['serving_default'](images_in_batch)[
           'classification'
       ]
@@ -930,6 +1044,14 @@ def call_variants(
         optional_label_list,
         layer_outputs,
     )
+
+  traced_heights = set()
+
+  def _eager_tail_fn(inputs):
+    x_img = inputs['image'] if isinstance(inputs, dict) else inputs
+    if x_img.shape[0] == 0:
+      return tf.zeros([0, model.output_shape[-1]], dtype=tf.float32)
+    return model(inputs, training=False)
 
   writer_queues = []
   for _ in range(total_writer_process):
@@ -958,15 +1080,98 @@ def call_variants(
   start_time = time.time()
 
   for distributed_inputs in dist_dataset:
-    (
-        predictions_per_replica,
-        image_encodes_per_replica,
-        images_in_batch_per_replica,
-        variants_per_replica,
-        alt_allele_indices_list_per_replica,
-        optional_label_list_per_replica,
-        layer_outputs_per_replica,
-    ) = strategy.run(predict_step, args=(distributed_inputs,))
+    if use_active_row_skipping:
+      (
+          image_encodes_per_replica,
+          images_in_batch_per_replica,
+          variants_per_replica,
+          alt_allele_indices_list_per_replica,
+          optional_label_list_per_replica,
+      ) = distributed_inputs
+      layer_outputs_per_replica = {}
+      if strategy.num_replicas_in_sync == 1:
+        first_replica_img = images_in_batch_per_replica
+        last_replica_img = images_in_batch_per_replica
+      else:
+        local_results = strategy.experimental_local_results(
+            images_in_batch_per_replica
+        )
+        first_replica_img = local_results[0]
+        last_replica_img = local_results[-1]
+      raw_first_img = (
+          first_replica_img['image']
+          if isinstance(first_replica_img, dict)
+          else first_replica_img
+      )
+      raw_last_img = (
+          last_replica_img['image']
+          if isinstance(last_replica_img, dict)
+          else last_replica_img
+      )
+      batch_b = int(raw_last_img.shape[0])
+      batch_h1 = int(raw_first_img.shape[1])
+
+      run_eager_tail = False
+      if (
+          traced_heights
+          and batch_h1 not in traced_heights
+          and batch_b < batch_size
+      ):
+        candidates = [h for h in traced_heights if h >= batch_h1]
+        if candidates:
+          target_h = min(candidates)
+        else:
+          target_h = model_input_shape[0]
+          run_eager_tail = True
+        if target_h > batch_h1:
+          pad_rows = target_h - batch_h1
+          paddings = ((0, 0), (0, pad_rows), (0, 0), (0, 0))
+
+          def _pad_height(x, paddings=paddings):
+            if isinstance(x, dict):
+              padded = dict(x)
+              padded['image'] = tf.pad(
+                  x['image'], paddings, constant_values=-1.0
+              )
+              return padded
+            return tf.pad(x, paddings, constant_values=-1.0)
+
+          if strategy.num_replicas_in_sync == 1:
+            images_in_batch_per_replica = _pad_height(
+                images_in_batch_per_replica
+            )
+          else:
+            images_in_batch_per_replica = strategy.run(
+                _pad_height, args=(images_in_batch_per_replica,)
+            )
+          batch_h1 = target_h
+
+      if run_eager_tail:
+        if strategy.num_replicas_in_sync == 1:
+          predictions_per_replica = _eager_tail_fn(images_in_batch_per_replica)
+        else:
+          predictions_per_replica = strategy.run(
+              _eager_tail_fn, args=(images_in_batch_per_replica,)
+          )
+      else:
+        traced_heights.add(batch_h1)
+        forward_fn = skip_forward_fns[batch_h1]
+        if strategy.num_replicas_in_sync == 1:
+          predictions_per_replica = forward_fn(images_in_batch_per_replica)
+        else:
+          predictions_per_replica = strategy.run(
+              forward_fn, args=(images_in_batch_per_replica,)
+          )
+    else:
+      (
+          predictions_per_replica,
+          image_encodes_per_replica,
+          images_in_batch_per_replica,
+          variants_per_replica,
+          alt_allele_indices_list_per_replica,
+          optional_label_list_per_replica,
+          layer_outputs_per_replica,
+      ) = strategy.run(predict_step, args=(distributed_inputs,))
 
     for i in range(strategy.num_replicas_in_sync):
       local_predictions = strategy.experimental_local_results(
@@ -1016,13 +1221,18 @@ def call_variants(
 
       pileup_curation_in_batch = None
       if include_debug_info:
+        raw_images = (
+            images_in_batch['image']
+            if isinstance(images_in_batch, dict)
+            else images_in_batch
+        )
         pileup_curation_in_batch = [
             vis.curate_pileup(
                 vis.split_3d_array_into_channels(
                     dv_utils.unpreprocess_images(image.numpy())
                 )
             )
-            for image in images_in_batch
+            for image in raw_images
         ]
       batch_no += 1
       duration = time.time() - start_time
@@ -1089,19 +1299,40 @@ def main(argv=()):
             ','.join(_ACTIVATION_LAYERS.value),
         )
 
+    if hasattr(os, 'sched_getaffinity'):
+      num_allocated_cores = len(os.sched_getaffinity(0))
+    else:
+      num_allocated_cores = os.cpu_count() or 1
+
+    num_available_cores = max(
+        1, num_allocated_cores // max(1, _NUM_TASKS.value)
+    )
+    logging.info(
+        'call_variants: allocated cores = %d, num_tasks = %d,'
+        ' threads_per_task = %d',
+        num_allocated_cores,
+        _NUM_TASKS.value,
+        num_available_cores,
+    )
+    try:
+      tf.config.threading.set_intra_op_parallelism_threads(num_available_cores)
+      tf.config.threading.set_inter_op_parallelism_threads(1)
+    except RuntimeError:
+      logging.warning(
+          'Could not set intra/inter op parallelism threads (already'
+          ' initialized).'
+      )
+
     call_variants(
-        examples_filename=_EXAMPLES.value,
+        examples_filename=_EXAMPLES.value,  # pyrefly: ignore[bad-argument-type]
         checkpoint_path=_CHECKPOINT.value,
-        output_file=_OUTFILE.value,
+        output_file=_OUTFILE.value,  # pyrefly: ignore[bad-argument-type]
         writer_threads=_WRITER_THREADS.value,
         kmp_blocktime=_KMP_BLOCKTIME.value,
         batch_size=_BATCH_SIZE.value,
         include_debug_info=_INCLUDE_DEBUG_INFO.value,
         debugging_true_label_mode=_DEBUGGING_TRUE_LABEL_MODE.value,
         activation_layers=_ACTIVATION_LAYERS.value,
-        use_dataset_from_stream=_STREAM_EXAMPLES.value,
-        shm_prefix=_SHM_PREFIX.value,
-        num_shards=_NUM_INPUT_SHARDS.value,
         allow_empty_examples=_ALLOW_EMPTY_EXAMPLES.value,
     )
     logging.info('Complete: call_variants.')

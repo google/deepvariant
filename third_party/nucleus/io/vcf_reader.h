@@ -38,17 +38,17 @@
 
 #include "absl/strings/string_view.h"
 #include "htslib/hts.h"
-#include "htslib/sam.h"
 #include "htslib/tbx.h"
 #include "htslib/vcf.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/reader_base.h"
 #include "third_party/nucleus/io/vcf_conversion.h"
 #include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
-#include "third_party/nucleus/core/statusor.h"
-#include "third_party/nucleus/core/status.h"
 
 namespace nucleus {
 
@@ -136,13 +136,14 @@ class VcfReader : public Reader {
   StatusOr<std::shared_ptr<VariantIterable>> Query(
       const nucleus::genomics::v1::Range& region);
 
+  // Overload of Query accepting RangeStruct to avoid protobuf conversion
+  // overhead.
+  StatusOr<std::shared_ptr<VariantIterable>> Query(const RangeStruct& region);
+
   // Parses vcf_line and puts the result into v.
   ::nucleus::Status FromString(const absl::string_view& vcf_line,
                                nucleus::genomics::v1::Variant* v);
-  // Same as FromString, but we have CLIF converters to deal with
-  // StatusOr<...> objects, so return one of those instead of a Status.
-  StatusOr<bool> FromStringPython(const absl::string_view& vcf_line,
-                                  nucleus::genomics::v1::Variant* v);
+
 
   // Returns True if this VcfReader loaded an index file.
   bool HasIndex() const { return idx_ != nullptr; }

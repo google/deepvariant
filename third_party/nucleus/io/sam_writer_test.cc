@@ -34,6 +34,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -47,13 +48,38 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "third_party/nucleus/core/status_matchers.h"
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/io/sam_reader.h"
 #include "third_party/nucleus/testing/protocol-buffer-matchers.h"
 #include "third_party/nucleus/testing/test_utils.h"
 #include "third_party/nucleus/util/utils.h"
-#include "third_party/nucleus/core/status_matchers.h"
 
 namespace nucleus {
+
+std::vector<nucleus::genomics::v1::Read> GetProtos(
+    const std::unique_ptr<SamReader>& reader) {
+  std::vector<nucleus::genomics::v1::Read> protos;
+  auto iter = reader->Iterate();
+  if (iter.ok()) {
+    for (const auto& rs : as_vector(iter.ValueOrDie())) {
+      protos.push_back(ReadStructToProto(rs));
+    }
+  }
+  return protos;
+}
+
+std::vector<nucleus::genomics::v1::Read> GetProtos(
+    const StatusOr<std::shared_ptr<SamIterable>>& status_or_iter) {
+  std::vector<nucleus::genomics::v1::Read> protos;
+  if (status_or_iter.ok()) {
+    for (const auto& rs : as_vector(status_or_iter.ValueOrDie())) {
+      protos.push_back(ReadStructToProto(rs));
+    }
+  }
+  return protos;
+}
 
 using nucleus::genomics::v1::Read;
 using nucleus::genomics::v1::SamReaderOptions;
@@ -182,7 +208,7 @@ TEST_F(SamWriterTest, WriteOneBodyLine) {
 
   auto reader = std::move(
       SamReader::FromFile(expected_filename_, SamReaderOptions()).ValueOrDie());
-  std::vector<Read> reads = as_vector(reader->Iterate());
+  std::vector<Read> reads = GetProtos(reader);
 
   std::unique_ptr<SamWriter> writer = std::move(
       SamWriter::ToFile(actual_filename_, reader->Header()).ValueOrDie());
@@ -211,7 +237,7 @@ TEST_F(SamWriterTest, InvalidAuxField) {
       SamReader::FromFile(GetTestData("test.sam"), options).ValueOrDie());
   std::unique_ptr<SamWriter> writer = std::move(
       SamWriter::ToFile(actual_filename_, reader->Header()).ValueOrDie());
-  std::vector<Read> reads = as_vector(reader->Iterate());
+  std::vector<Read> reads = GetProtos(reader);
   ASSERT_LE(3u, reads.size());
   Read copy(reads[0]);
   EXPECT_FALSE(copy.info().empty());
@@ -237,7 +263,7 @@ TEST_F(SamWriterTest, InvalidAuxField) {
   // original file except that their aux info fields will be empty.
   auto reader2 =
       std::move(SamReader::FromFile(actual_filename_, options).ValueOrDie());
-  std::vector<Read> reads2 = as_vector(reader2->Iterate());
+  std::vector<Read> reads2 = GetProtos(reader2);
   ASSERT_THAT(reader2->Close(), IsOK());
 
   ASSERT_EQ(3u, reads2.size());
@@ -265,7 +291,7 @@ TEST_P(SamBamWriterTest, WriteAndThenRead) {
   // Read from the original file.
   auto reader = std::move(
       SamReader::FromFile(GetTestData(GetParam()), options).ValueOrDie());
-  std::vector<Read> reads = as_vector(reader->Iterate());
+  std::vector<Read> reads = GetProtos(reader);
   ASSERT_THAT(reader->Close(), IsOK());
   const string actual_filename = MakeTempFile(GetParam());
   std::unique_ptr<SamWriter> writer = std::move(
@@ -279,7 +305,7 @@ TEST_P(SamBamWriterTest, WriteAndThenRead) {
   // file.
   auto reader2 =
       std::move(SamReader::FromFile(actual_filename, options).ValueOrDie());
-  std::vector<Read> reads2 = as_vector(reader2->Iterate());
+  std::vector<Read> reads2 = GetProtos(reader2);
   ASSERT_THAT(reader2->Close(), IsOK());
 
   ASSERT_EQ(reads.size(), reads2.size());
@@ -308,7 +334,7 @@ TEST_P(CramWriterTest, WriteAndThenRead) {
   auto reader = std::move(
       SamReader::FromFile(GetTestData(filename), reader_ref_path, options)
           .ValueOrDie());
-  std::vector<Read> reads = as_vector(reader->Iterate());
+  std::vector<Read> reads = GetProtos(reader);
   ASSERT_THAT(reader->Close(), IsOK());
   const string output_filename = MakeTempFile(filename);
   // Writing requires |ref_path| regardless becauses Reads proto doesn't have
@@ -327,7 +353,7 @@ TEST_P(CramWriterTest, WriteAndThenRead) {
   auto reader2 =
       std::move(SamReader::FromFile(output_filename, reader_ref_path, options)
                     .ValueOrDie());
-  std::vector<Read> reads2 = as_vector(reader2->Iterate());
+  std::vector<Read> reads2 = GetProtos(reader2);
   ASSERT_THAT(reader2->Close(), IsOK());
 
   ASSERT_EQ(reads.size(), reads2.size());

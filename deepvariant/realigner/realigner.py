@@ -34,19 +34,25 @@ the ploidy).
 """
 
 import csv
+import dataclasses
+import enum
 import os
 import os.path
+from typing import Sequence
 
 from absl import flags
 from etils import epath
+from google.protobuf import text_format
 
 from deepvariant.protos import realigner_pb2
 from deepvariant.realigner import window_selector
 from deepvariant.realigner.python import debruijn_graph
+from deepvariant.realigner.python import debruijn_graph_exp
 from deepvariant.realigner.python import fast_pass_aligner
 from deepvariant.vendor import timer
-from google.protobuf import text_format
 from third_party.nucleus.io import sam
+from third_party.nucleus.io.python import range_struct
+from third_party.nucleus.io.python import read_struct
 from third_party.nucleus.protos import cigar_pb2
 from third_party.nucleus.protos import reads_pb2
 from third_party.nucleus.util import cigar as cigar_utils
@@ -56,6 +62,21 @@ from third_party.nucleus.util.cigar import READ_ADVANCING_OPS
 from third_party.nucleus.util.cigar import REF_ADVANCING_OPS
 
 _UNSET_WS_INT_FLAG = -1
+
+
+@dataclasses.dataclass(frozen=True)
+class CandidateHaplotypes:
+  """Encapsulates a list of candidate haplotype sequences for a genomic region.
+
+  Attributes:
+    span: The genomic region containing the candidate haplotypes.
+    haplotypes: The list of candidate haplotype sequences. Each individual
+      haplotype is represented by its nucleotide sequence.
+  """
+
+  span: range_struct.RangeStruct
+  haplotypes: Sequence[str] = dataclasses.field(default_factory=list)
+
 
 _WS_USE_WINDOW_SELECTOR_MODEL = flags.DEFINE_bool(
     'ws_use_window_selector_model',
@@ -211,11 +232,6 @@ _EMIT_REALIGNED_READS = flags.DEFINE_bool(
         ' also enabled.'
     ),
 )
-_USE_FAST_PASS_ALIGNER = flags.DEFINE_bool(
-    'use_fast_pass_aligner',
-    True,
-    'This flag should always be True. The old implementation is deprecated.',
-)
 _MAX_NUM_MISMATCHES = flags.DEFINE_integer(
     'max_num_mismatches',
     2,
@@ -239,8 +255,29 @@ _KMER_SIZE = flags.DEFINE_integer(
     'kmer_size', 32, 'K-mer size for fast pass alinger reads index.'
 )
 
+_USE_EXP_DEBRUIJN_GRAPH = flags.DEFINE_bool(
+    'use_exp_debruijn_graph',
+    False,
+    'If True, use the experimental de Bruijn graph implementation.',
+)
+
+_MIN_HAPLOTYPE_LEN = flags.DEFINE_integer(
+    'min_haplotype_len',
+    0,
+    'Minimum length of a haplotype to be considered for realignment. Only used'
+    'for the experimental de Bruijn graph implementation.',
+)
+
+
+class RealignmentMode(enum.Enum):
+  """Enum for the realignment mode."""
+
+  DEBRUIJN_GRAPH = 1
+
+
 # Margin added to the reference sequence for the aligner module.
-_REF_ALIGN_MARGIN = 20
+_REF_ALIGN_MARGIN = 200
+_REF_ALIGN_MARGIN_EXP = 200
 
 _DEFAULT_MIN_SUPPORTING_READS = 2
 _DEFAULT_MAX_SUPPORTING_READS = 300
@@ -268,29 +305,37 @@ _MIN_SPLIT_LEN = 15
 # Minimum number of supporting reads to retain an allele for window selection.
 _MIN_ALLELE_SUPPORT = 2
 
+# Padding used when pangenome is trimmed to the realignment window.
+_PANGENOME_TRIM_PADDING_BP = 150
+
 # ---------------------------------------------------------------------------
 # Set configuration settings.
 # ---------------------------------------------------------------------------
 
 
-def window_selector_config(flags_obj):
+def window_selector_config(
+    keep_legacy_allele_counter_behavior=False,
+    enable_strict_insertion_filter=False,
+):
   """Creates a WindowSelectorOptions proto based on input and default settings.
 
   Args:
-    flags_obj: configuration FLAGS.
+    keep_legacy_allele_counter_behavior: bool. If True, keep legacy behavior for
+      window selector.
+    enable_strict_insertion_filter: bool. If True, filter insertion candidates
+      strictly.
 
   Returns:
-    realigner_pb2.WindowSelector protobuf.
+    WindowSelectorOptions proto.
 
   Raises:
-    ValueError: If either ws_{min,max}_supporting_reads are set and
-      ws_use_window_selector_model is True.
-      Or if ws_window_selector_model > ws_max_num_supporting_reads.
+    ValueError: If ws_min_num_supporting_reads or ws_max_num_supporting_reads
+      are specified and ws_use_window_selector_model is True.
       Or if ws_use_window_selector_model is False and
       ws_window_selector_model is not None.
   """
-  if not flags_obj.ws_use_window_selector_model:
-    if flags_obj.ws_window_selector_model is not None:
+  if not _WS_USE_WINDOW_SELECTOR_MODEL.value:
+    if _WS_WINDOW_SELECTOR_MODEL.value is not None:
       raise ValueError(
           'Cannot specify a ws_window_selector_model '
           'if ws_use_window_selector_model is False.'
@@ -298,13 +343,13 @@ def window_selector_config(flags_obj):
 
     min_num_supporting_reads = (
         _DEFAULT_MIN_SUPPORTING_READS
-        if flags_obj.ws_min_num_supporting_reads == _UNSET_WS_INT_FLAG
-        else flags_obj.ws_min_num_supporting_reads
+        if _WS_MIN_NUM_SUPPORTING_READS.value == _UNSET_WS_INT_FLAG
+        else _WS_MIN_NUM_SUPPORTING_READS.value
     )
     max_num_supporting_reads = (
         _DEFAULT_MAX_SUPPORTING_READS
-        if flags_obj.ws_max_num_supporting_reads == _UNSET_WS_INT_FLAG
-        else flags_obj.ws_max_num_supporting_reads
+        if _WS_MAX_NUM_SUPPORTING_READS.value == _UNSET_WS_INT_FLAG
+        else _WS_MAX_NUM_SUPPORTING_READS.value
     )
     window_selector_model = realigner_pb2.WindowSelectorModel(
         model_type=realigner_pb2.WindowSelectorModel.VARIANT_READS,
@@ -314,21 +359,21 @@ def window_selector_config(flags_obj):
         ),
     )
   else:
-    if flags_obj.ws_min_num_supporting_reads != _UNSET_WS_INT_FLAG:
+    if _WS_MIN_NUM_SUPPORTING_READS.value != _UNSET_WS_INT_FLAG:
       raise ValueError(
           'Cannot use both ws_min_num_supporting_reads and '
           'ws_use_window_selector_model flags.'
       )
-    if flags_obj.ws_max_num_supporting_reads != _UNSET_WS_INT_FLAG:
+    if _WS_MAX_NUM_SUPPORTING_READS.value != _UNSET_WS_INT_FLAG:
       raise ValueError(
           'Cannot use both ws_max_num_supporting_reads and '
           'ws_use_window_selector_model flags.'
       )
 
-    if flags_obj.ws_window_selector_model is None:
+    if _WS_WINDOW_SELECTOR_MODEL.value is None:
       window_selector_model = _ALLELE_COUNT_LINEAR_MODEL_DEFAULT
     else:
-      with epath.Path(flags_obj.ws_window_selector_model).open() as f:
+      with epath.Path(_WS_WINDOW_SELECTOR_MODEL.value).open() as f:
         window_selector_model = text_format.Parse(
             f.read(), realigner_pb2.WindowSelectorModel()
         )
@@ -344,21 +389,15 @@ def window_selector_config(flags_obj):
           'ws_max_supporting_reads.'
       )
 
-  keep_legacy_behavior = False
-  if 'keep_legacy_allele_counter_behavior' in flags_obj:
-    keep_legacy_behavior = flags_obj.keep_legacy_allele_counter_behavior
-  enable_strict_insertion_filter = False
-  if 'enable_strict_insertion_filter' in flags_obj:
-    enable_strict_insertion_filter = flags_obj.enable_strict_insertion_filter
   ws_config = realigner_pb2.WindowSelectorOptions(
-      min_mapq=flags_obj.ws_min_mapq,
-      min_base_quality=flags_obj.ws_min_base_quality,
-      min_windows_distance=flags_obj.ws_min_windows_distance,
-      max_window_size=flags_obj.ws_max_window_size,
-      region_expansion_in_bp=flags_obj.ws_region_expansion_in_bp,
+      min_mapq=_WS_MIN_MAPQ.value,
+      min_base_quality=_WS_MIN_BASE_QUALITY.value,
+      min_windows_distance=_WS_MIN_WINDOWS_DISTANCE.value,
+      max_window_size=_WS_MAX_WINDOW_SIZE.value,
+      region_expansion_in_bp=_WS_REGION_EXPANSION_IN_BP.value,
       window_selector_model=window_selector_model,
-      keep_legacy_behavior=keep_legacy_behavior,
-      realign_all=flags_obj.realign_all,
+      keep_legacy_behavior=keep_legacy_allele_counter_behavior,
+      realign_all=_REALIGN_ALL.value,
       min_allele_support=_MIN_ALLELE_SUPPORT,
       enable_strict_insertion_filter=enable_strict_insertion_filter,
   )
@@ -366,66 +405,68 @@ def window_selector_config(flags_obj):
   return ws_config
 
 
-def realigner_config(flags_obj):
+def realigner_config(
+    normalize_reads=False,
+    keep_legacy_allele_counter_behavior=False,
+    enable_strict_insertion_filter=False,
+):
   """Creates a RealignerOptions proto based on input and default settings.
 
   Args:
-    flags_obj: configuration FLAGS.
+    normalize_reads: bool. If True, enable normalize reads for Realigner.
+    keep_legacy_allele_counter_behavior: bool. If True, keep legacy behavior for
+      window selector.
+    enable_strict_insertion_filter: bool. If True, filter insertion candidates
+      strictly.
 
   Returns:
-    realigner_pb2.RealignerOptions protobuf.
-
-  Raises:
-    ValueError: If we observe invalid flag values.
+    RealignerOptions proto.
   """
-  ws_config = window_selector_config(flags_obj)
+  ws_config = window_selector_config(
+      keep_legacy_allele_counter_behavior=keep_legacy_allele_counter_behavior,
+      enable_strict_insertion_filter=enable_strict_insertion_filter,
+  )
 
   dbg_config = realigner_pb2.DeBruijnGraphOptions(
-      min_k=flags_obj.dbg_min_k,
-      max_k=flags_obj.dbg_max_k,
-      step_k=flags_obj.dbg_step_k,
-      min_mapq=flags_obj.dbg_min_mapq,
-      min_base_quality=flags_obj.dbg_min_base_quality,
-      min_edge_weight=flags_obj.dbg_min_edge_weight,
-      max_num_paths=flags_obj.dbg_max_num_paths,
-      disable_graph_pruning=flags_obj.dbg_disable_graph_pruning,
+      min_k=_DBG_MIN_K.value,
+      max_k=_DBG_MAX_K.value,
+      step_k=_DBG_STEP_K.value,
+      min_mapq=_DBG_MIN_MAPQ.value,
+      min_base_quality=_DBG_MIN_BASE_QUALITY.value,
+      min_edge_weight=_DBG_MIN_EDGE_WEIGHT.value,
+      max_num_paths=_DBG_MAX_NUM_PATHS.value,
+      disable_graph_pruning=_DBG_DISABLE_GRAPH_PRUNING.value,
+      use_exp_debruijn_graph=_USE_EXP_DEBRUIJN_GRAPH.value,
+      min_haplotype_len=_MIN_HAPLOTYPE_LEN.value,
   )
 
   aln_config = realigner_pb2.AlignerOptions(
-      match=flags_obj.aln_match,
-      mismatch=flags_obj.aln_mismatch,
-      gap_open=flags_obj.aln_gap_open,
-      gap_extend=flags_obj.aln_gap_extend,
-      k=flags_obj.aln_k,
-      error_rate=flags_obj.aln_error_rate,
-      max_num_of_mismatches=flags_obj.max_num_mismatches,
-      realignment_similarity_threshold=flags_obj.realignment_similarity_threshold,
-      kmer_size=flags_obj.kmer_size,
+      match=_ALN_MATCH.value,
+      mismatch=_ALN_MISMATCH.value,
+      gap_open=_ALN_GAP_OPEN.value,
+      gap_extend=_ALN_GAP_EXTEND.value,
+      k=_ALN_K.value,
+      error_rate=_ALN_ERROR_RATE.value,
+      max_num_of_mismatches=_MAX_NUM_MISMATCHES.value,
+      realignment_similarity_threshold=_REALIGNMENT_SIMILARITY_THRESHOLD.value,
+      kmer_size=_KMER_SIZE.value,
       force_alignment=False,
-      realign_all=flags_obj.realign_all,
+      realign_all=_REALIGN_ALL.value,
+      use_dbg_exp=_USE_EXP_DEBRUIJN_GRAPH.value,
   )
 
   diagnostics = realigner_pb2.Diagnostics(
-      enabled=bool(flags_obj.realigner_diagnostics),
-      output_root=flags_obj.realigner_diagnostics,
-      emit_realigned_reads=flags_obj.emit_realigned_reads,
+      enabled=bool(_REALIGNER_DIAGNOSTICS.value),
+      output_root=_REALIGNER_DIAGNOSTICS.value,
+      emit_realigned_reads=_EMIT_REALIGNED_READS.value,
   )
 
-  # The normalize_reads flag could came from the `flags_obj` arg, passed in
-  # from make_examples_options.py. It is already part of AlleleCounterOptions in
-  # MakeExamplesOptions. Here, we need to set it in RealignerOptions as well
-  # because an if statement in fast_pass_aligner.cc needs it to decide whether
-  # to run a specific logic.
-  # This is not ideal. If there's a way to improve this, please do.
-  normalize_reads = False
-  if 'normalize_reads' in flags_obj:
-    normalize_reads = flags_obj.normalize_reads
   return realigner_pb2.RealignerOptions(
       ws_config=ws_config,
       dbg_config=dbg_config,
       aln_config=aln_config,
       diagnostics=diagnostics,
-      split_skip_reads=flags_obj.split_skip_reads,
+      split_skip_reads=_SPLIT_SKIP_READS.value,
       normalize_reads=normalize_reads,
   )
 
@@ -475,34 +516,47 @@ class DiagnosticLogger(object):
     assert self._csv_writer is not None
     self._csv_writer.writerow(args)
 
-  def _file_for_region(self, region, basename):
+  def _file_for_region(self, region, sample_name, basename):
     """Returns the path to a file in a region-specific subdirectory."""
     assert self.enabled, 'only callable when diagnostics are on'
-    return self._root_join(os.path.join(ranges.to_literal(region), basename))
+    return self._root_join(
+        os.path.join(ranges.to_literal(region), f'{sample_name}_{basename}')
+    )
 
-  def log_realigned_reads(self, region, reads, shared_header=None):
+  def log_realigned_reads(self, region, reads, sample_role, shared_header=None):
     """Logs, if enabled, the realigned reads for region."""
     if (
         self.enabled
         and self.config.emit_realigned_reads
         and shared_header is not None
     ):
-      path = self._file_for_region(region, self.realigned_reads_filename)
+      path = self._file_for_region(
+          region, sample_role, self.realigned_reads_filename
+      )
       with sam.SamWriter(path, header=shared_header) as writer:
         # For realigned reads, sorting by just looking at starting position is
         # enough.
         for read in sorted(
             reads, key=lambda read: read.alignment.position.position
         ):
-          writer.write(read)
+          read_proto = reads_pb2.Read()
+          read_struct.ReadStructToProto(read_proto, read)
+          writer.write(read_proto)
 
   def log_graph_metrics(
-      self, region, graph, candidate_haplotypes, graph_building_time
+      self,
+      region,
+      graph,
+      candidate_haplotypes,
+      graph_building_time,
+      sample_role,
   ):
     """Logs, if enabled, graph construction information for region."""
     if self.enabled:
       if graph:
-        dest_file = self._file_for_region(region, self.graph_filename)
+        dest_file = self._file_for_region(
+            region, sample_role, self.graph_filename
+        )
         with epath.Path(dest_file).open('w') as f:
           f.write(graph.graphviz())
       self._write_csv_line(
@@ -520,19 +574,19 @@ class AssemblyRegion(object):
   functions to add a read to the reads.
 
   Attributes:
-    candidate_haplotypes: realigner.CandidateHaplotypes for this region.
-    reads: list[reads_pb2.Read]. Reads for this region.
-    region: range_pb2.Range. This is the span of the assembled region on the
-      genome.
-    read_span: range_pb2.Range. This is the span of reads added to this region.
-      The read_span in general is expected to be wider than the region itself,
-      since we often include all reads that overlap the region at all. It is
-      possible that read_span will be smaller than region, which can happen, for
-      example, when we only have reads starts in the middle of the region.
-      Here's a picture of when this can happen: ref      : acgtACGTACgtgt region
-      :     ------ read1    :       GGa
+    candidate_haplotypes: CandidateHaplotypes for this region.
+    reads: list[read_struct.ReadStruct]. Reads for this region.
+    region: range_struct.RangeStruct. This is the span of the assembled region
+      on the genome.
+    read_span: range_struct.RangeStruct. This is the span of reads added to this
+      region. The read_span in general is expected to be wider than the region
+      itself, since we often include all reads that overlap the region at all.
+      It is possible that read_span will be smaller than region, which can
+      happen, for example, when we only have reads starts in the middle of the
+      region. Here's a picture of when this can happen: ref : acgtACGTACgtgt
+      region : ------ read1 : GGa
 
-  read_span:       ---
+  read_span: ---
   """
 
   def __init__(self, candidate_haplotypes):
@@ -602,7 +656,7 @@ def assign_reads_to_assembled_regions(assembled_regions, reads):
 
 def copy_read(read, part):
   """Copies a read proto to create a new read part."""
-  new_read = reads_pb2.Read()
+  new_read = read_struct.ReadStruct()
   new_read.CopyFrom(read)
 
   # Reset alignment information.
@@ -618,6 +672,7 @@ def copy_read(read, part):
       read.alignment.position.reverse_strand
   )
   new_read.alignment.mapping_quality = read.alignment.mapping_quality
+  new_read.has_alignment = read.has_alignment
   new_read.fragment_name = f'{new_read.fragment_name}_p{part}'
   return new_read
 
@@ -629,12 +684,14 @@ def split_reads(reads):
   for read in reads:
     # Check for SKIP operations within the Cigar String
     if not any(
-        c.operation == cigar_pb2.CigarUnit.SKIP for c in read.alignment.cigar
+        int(c.operation) == cigar_pb2.CigarUnit.SKIP
+        for c in read.alignment.cigar
     ):
       read_split.append(read)
       continue
     part = 0
     new_read = copy_read(read, part)
+    new_cigar = []
     # Get alignment position
     read_start = 0
     read_offset = 0
@@ -643,7 +700,9 @@ def split_reads(reads):
     for n, cigar in enumerate(read.alignment.cigar):
       on_last_operation = n + 1 == len(read.alignment.cigar)
 
-      if cigar.operation in REF_ADVANCING_OPS:
+      c_op = int(cigar.operation)
+
+      if c_op in REF_ADVANCING_OPS:
         # Set position where the first ref op encountered.
         if not new_read.alignment.position.position:
           new_read.alignment.position.position = (
@@ -651,13 +710,18 @@ def split_reads(reads):
           )
         reference_offset += cigar.operation_length
 
-      if cigar.operation in READ_ADVANCING_OPS:
+      if c_op in READ_ADVANCING_OPS:
         read_offset += cigar.operation_length
 
-      if cigar.operation != cigar_pb2.CigarUnit.SKIP:
-        new_read.alignment.cigar.append(cigar)
+      if c_op != cigar_pb2.CigarUnit.SKIP:
+        # Append a new C++ object so the references are detached
+        new_op = read_struct.CigarOp()
+        new_op.operation = read_struct.CigarOpType(int(cigar.operation))
+        new_op.operation_length = cigar.operation_length
+        new_cigar.append(new_op)
 
-      if cigar.operation == cigar_pb2.CigarUnit.SKIP or on_last_operation:
+      if c_op == cigar_pb2.CigarUnit.SKIP or on_last_operation:
+        new_read.alignment.cigar = new_cigar
         new_read.aligned_sequence = read.aligned_sequence[
             read_start:read_offset
         ]
@@ -668,6 +732,7 @@ def split_reads(reads):
           read_start = read_offset
           part += 1
           new_read = copy_read(read, part)
+          new_cigar = []
 
   return read_split
 
@@ -703,7 +768,9 @@ class Realigner(object):
     self.diagnostic_logger = DiagnosticLogger(self.config.diagnostics)
     self.shared_header = shared_header
 
-  def call_debruijn_graph(self, windows, reads):
+  def call_debruijn_graph(
+      self, windows, reads, sample_role, pangenome_reads=None
+  ):
     """Helper function to call debruijn_graph module."""
     windows_haplotypes = []
     # Build and process de-Bruijn graph for each window.
@@ -718,40 +785,72 @@ class Realigner(object):
       window_reads = list(sam_reader.query(window))
 
       with timer.Timer() as t:
-        graph = debruijn_graph.build(ref, window_reads, self.config.dbg_config)
+        if self.config.dbg_config.use_exp_debruijn_graph:
+
+          if pangenome_reads:
+            pangenome_trim_region = ranges.make_range(
+                window.reference_name,
+                max(0, window.start - _PANGENOME_TRIM_PADDING_BP),
+                window.end + _PANGENOME_TRIM_PADDING_BP,
+            )
+            window_pangenome_reads = [
+                trim_read(r, pangenome_trim_region) for r in pangenome_reads
+            ]
+          else:
+            window_pangenome_reads = []
+          graph = debruijn_graph_exp.build(
+              ref, window_reads, self.config.dbg_config, window_pangenome_reads
+          )
+        else:
+          graph = debruijn_graph.build(
+              ref, window_reads, self.config.dbg_config
+          )
+
       graph_building_time = t.GetDuration()
 
       if not graph:
         candidate_haplotypes = [ref]
       else:
-        candidate_haplotypes = graph.candidate_haplotypes()
+        candidate_haplotypes = graph.candidate_haplotypes(
+            self.config.dbg_config.min_haplotype_len
+        )
       if candidate_haplotypes and candidate_haplotypes != [ref]:
-        candidate_haplotypes_info = realigner_pb2.CandidateHaplotypes(
-            span=window, haplotypes=candidate_haplotypes
+        candidate_haplotypes_info = CandidateHaplotypes(
+            span=window,
+            haplotypes=candidate_haplotypes,
         )
         windows_haplotypes.append(candidate_haplotypes_info)
 
       self.diagnostic_logger.log_graph_metrics(
-          window, graph, candidate_haplotypes, graph_building_time
+          window,
+          graph,
+          candidate_haplotypes,
+          graph_building_time,
+          sample_role,
       )
 
     return windows_haplotypes
 
-  def call_fast_pass_aligner(self, assembled_region):
+  def call_fast_pass_aligner(self, assembled_region, sample_role='main'):
     """Helper function to call fast pass aligner module."""
     if not assembled_region.reads:
       return []
 
     contig = assembled_region.region.reference_name
+    ref_align_margin = (
+        _REF_ALIGN_MARGIN_EXP
+        if self.config.dbg_config.use_exp_debruijn_graph
+        else _REF_ALIGN_MARGIN
+    )
     ref_start = max(
         0,
         min(assembled_region.read_span.start, assembled_region.region.start)
-        - _REF_ALIGN_MARGIN,
+        - ref_align_margin,
     )
     ref_end = min(
         self.ref_reader.contig(contig).n_bases,
         max(assembled_region.read_span.end, assembled_region.region.end)
-        + _REF_ALIGN_MARGIN,
+        + ref_align_margin,
     )
 
     ref_prefix = self.ref_reader.query(
@@ -782,13 +881,34 @@ class Realigner(object):
     fast_pass_realigner.set_ref_start(contig, ref_start)
     fast_pass_realigner.set_ref_prefix_len(len(ref_prefix))
     fast_pass_realigner.set_ref_suffix_len(len(ref_suffix))
-    fast_pass_realigner.set_haplotypes([
-        ref_prefix + target + ref_suffix
-        for target in assembled_region.haplotypes
-    ])
+    if self.config.dbg_config.use_exp_debruijn_graph:
+      fast_pass_realigner.set_haplotypes(assembled_region.haplotypes)
+    else:
+      fast_pass_realigner.set_haplotypes([
+          ref_prefix + target + ref_suffix
+          for target in assembled_region.haplotypes
+      ])
+    fast_pass_realigner.set_contig_length(
+        self.ref_reader.contig(contig).n_bases
+    )
+    if self.config.diagnostics.enabled:
+      region_dir = os.path.join(
+          self.config.diagnostics.output_root,
+          ranges.to_literal(assembled_region.region),
+          sample_role,
+      )
+      epath.Path(region_dir).mkdir(parents=True, exist_ok=True)
+      fast_pass_realigner.set_diagnostics_dir(region_dir)
+
     return fast_pass_realigner.realign_reads(assembled_region.reads)
 
-  def realign_reads(self, reads, region):
+  def realign_reads(
+      self,
+      reads,
+      region,
+      sample_role='main',
+      pangenome_reads=None,
+  ):
     """Run realigner.
 
     This is the main function that
@@ -804,17 +924,18 @@ class Realigner(object):
       - Output all input reads (whether they required realignment or not).
 
     Args:
-      reads: [`third_party.nucleus.protos.Read` protos]. The list of input reads
-        to realign.
-      region: A `third_party.nucleus.protos.Range` proto. Specifies the region
-        on the genome we should process.
+      reads: [read_struct.ReadStruct]. The list of input reads to realign.
+      region: range_struct.RangeStruct. Specifies the region on the genome we
+        should process.
+      sample_role: A string representing the sample role (e.g. 'main', 'joint')
+        used for diagnostic outputs.
+      pangenome_reads: List of reads from the pangenome sample.
 
     Returns:
-      [realigner_pb2.CandidateHaplotypes]. Information on the list of candidate
+      list[CandidateHaplotypes]. Information on the list of candidate
         haplotypes.
-      [`third_party.nucleus.protos.Read` protos]. The realigned
-        reads for the region. NOTE THESE READS MAY NO LONGER BE IN THE SAME
-        ORDER AS BEFORE.
+      list[read_struct.ReadStruct]. The realigned reads for the region. NOTE
+        THESE READS MAY NO LONGER BE IN THE SAME ORDER AS BEFORE.
     """
 
     if not reads:
@@ -830,7 +951,9 @@ class Realigner(object):
     )
 
     # Assemble each of those regions.
-    candidate_haplotypes = self.call_debruijn_graph(candidate_windows, reads)
+    candidate_haplotypes = self.call_debruijn_graph(
+        candidate_windows, reads, sample_role, pangenome_reads
+    )
     # Create our simple container to store candidate / read mappings.
     assembled_regions = [AssemblyRegion(ch) for ch in candidate_haplotypes]
 
@@ -839,19 +962,15 @@ class Realigner(object):
         assembled_regions, reads
     )
 
-    if not _USE_FAST_PASS_ALIGNER.value:
-      raise ValueError(
-          '--use_fast_pass_aligner is always true. '
-          'The older implementation is deprecated and removed.'
-      )
     # Walk over each region and align the reads in that region, adding them to
     # our realigned_reads.
     for assembled_region in assembled_regions:
-      realigned_reads_copy = self.call_fast_pass_aligner(assembled_region)
-      realigned_reads.extend(realigned_reads_copy)
+      realigned_reads.extend(
+          self.call_fast_pass_aligner(assembled_region, sample_role)
+      )
 
     self.diagnostic_logger.log_realigned_reads(
-        region, realigned_reads, self.shared_header
+        region, realigned_reads, sample_role, self.shared_header
     )
 
     return candidate_haplotypes, realigned_reads
@@ -904,6 +1023,67 @@ class Realigner(object):
     return fast_pass_realigner.realign_reads(reads)
 
 
+def _group_cigar_units(cigar):
+  """Groups cigar units into Match blocks, Clip blocks, and Indel blocks."""
+  blocks = []
+  i = 0
+  n = len(cigar)
+  while i < n:
+    unit = cigar[i]
+    op = int(unit.operation)
+    op_len = unit.operation_length
+    advances_ref = op in cigar_utils.REF_ADVANCING_OPS
+    advances_read = op in cigar_utils.READ_ADVANCING_OPS
+
+    if advances_ref and advances_read:
+      # Match / Sequence match / Sequence mismatch (M, =, X)
+      blocks.append({
+          'type': 'match',
+          'op': op,
+          'read_len': op_len,
+          'ref_len': op_len,
+      })
+      i += 1
+    elif not advances_ref and not advances_read:
+      # Hard clip / Pad (H, P)
+      i += 1
+    else:
+      # Indel operation: either read-only (I, S) or ref-only (D, N)
+      # Collect all consecutive indel operations
+      indel_ops = []
+      read_len = 0
+      ref_len = 0
+      while i < n:
+        curr_unit = cigar[i]
+        curr_op = int(curr_unit.operation)
+        curr_adv_ref = curr_op in cigar_utils.REF_ADVANCING_OPS
+        curr_adv_read = curr_op in cigar_utils.READ_ADVANCING_OPS
+        if curr_adv_ref and curr_adv_read:
+          break
+        if not curr_adv_ref and not curr_adv_read:
+          i += 1
+          continue
+        indel_ops.append(curr_unit)
+        if curr_adv_read:
+          read_len += curr_unit.operation_length
+        if curr_adv_ref:
+          ref_len += curr_unit.operation_length
+        i += 1
+
+      blocks.append({
+          'type': 'indel',
+          'ops': indel_ops,
+          'read_len': read_len,
+          'ref_len': ref_len,
+      })
+  return blocks
+
+
+# This implementation addresses an issue in VG mapper that causes large adjacent
+# insertions and deletions in cigar strings. When that happens we can end up
+# with haplotypes trimmed to empty string, or vice versa - haplotypes that are
+# too large to be useful. The algorithm implemented here is aimed to mitigate
+# that issue.
 def trim_cigar(cigar, ref_trim, ref_length):
   """Trim a cigar string to a certain reference length.
 
@@ -929,53 +1109,151 @@ def trim_cigar(cigar, ref_trim, ref_length):
   read_trim = 0
   new_cigar = []
   new_read_length = 0
-  for cigar_unit in cigar:
-    c_operation_length = cigar_unit.operation_length
-    # Each operation moves forward in the ref, the read, or both.
-    advances_ref = cigar_unit.operation in cigar_utils.REF_ADVANCING_OPS
-    advances_read = cigar_unit.operation in cigar_utils.READ_ADVANCING_OPS
-    ref_step = c_operation_length if advances_ref else 0
-    # First, use up each operation until the trimmed area is covered.
-    if trim_remaining > 0:
-      if ref_step <= trim_remaining:
-        # Fully apply to the trim.
-        trim_remaining -= ref_step
-        read_trim += c_operation_length if advances_read else 0
-        continue
-      else:
-        # Partially apply to finish the trim.
-        ref_step -= trim_remaining
-        read_trim += trim_remaining if advances_read else 0
-        # If trim finishes here, the rest of the ref_step can apply to the
-        # next stage and count towards covering the given ref window.
-        c_operation_length = ref_step
-        trim_remaining = 0
 
-    # Once the trim is done, start applying cigar entries to covering the ref
-    # window.
-    if trim_remaining == 0:
-      if ref_step <= ref_to_cover_remaining:
-        # Fully apply to the window.
+  blocks = _group_cigar_units(cigar)
+
+  for block in blocks:
+    if trim_remaining == 0 and ref_to_cover_remaining == 0:
+      break
+
+    b_type = block['type']
+
+    if b_type == 'match':
+      op = block['op']
+      ref_len = block['ref_len']
+      read_len = block['read_len']
+
+      # 1. Trimming phase
+      if trim_remaining > 0:
+        if ref_len <= trim_remaining:
+          trim_remaining -= ref_len
+          read_trim += read_len
+          continue
+        else:
+          ref_trim_here = trim_remaining
+          trim_remaining = 0
+          read_trim += ref_trim_here
+          ref_len -= ref_trim_here
+          read_len -= ref_trim_here
+
+      # 2. Covering phase
+      if trim_remaining == 0 and ref_to_cover_remaining > 0:
+        ref_cover_here = min(ref_to_cover_remaining, ref_len)
         new_cigar.append(
             cigar_pb2.CigarUnit(
-                operation=cigar_unit.operation,
-                operation_length=c_operation_length,
+                operation=op,  # type: ignore[bad-argument-type]
+                operation_length=ref_cover_here,
             )
         )
-        ref_to_cover_remaining -= ref_step
-        new_read_length += c_operation_length if advances_read else 0
+        new_read_length += ref_cover_here
+        ref_to_cover_remaining -= ref_cover_here
+
+    elif b_type == 'indel':
+      ops = block['ops']
+      ref_len = block['ref_len']
+      read_len = block['read_len']
+
+      # Pure insertion (ref_len == 0)
+      if ref_len == 0:
+        if trim_remaining > 0:
+          # Insertion happens before or at the trim point, so it is trimmed.
+          read_trim += read_len
+        elif trim_remaining == 0 and ref_to_cover_remaining > 0:
+          # Insertion is within the window.
+          for u in ops:
+            new_cigar.append(
+                cigar_pb2.CigarUnit(
+                    operation=int(u.operation),  # type: ignore[bad-argument-type]
+                    operation_length=u.operation_length,
+                )
+            )
+          new_read_length += read_len
+        # If trim_remaining == 0 and ref_to_cover_remaining == 0:
+        # Insertion is after the window, so ignore it.
+
+      # Pure deletion (read_len == 0)
+      elif read_len == 0:
+        if trim_remaining > 0:
+          if ref_len <= trim_remaining:
+            trim_remaining -= ref_len
+            continue
+          else:
+            ref_trim_here = trim_remaining
+            trim_remaining = 0
+            ref_len -= ref_trim_here
+
+        if trim_remaining == 0 and ref_to_cover_remaining > 0:
+          ref_cover_here = min(ref_to_cover_remaining, ref_len)
+          del_op = int(ops[0].operation) if ops else cigar_pb2.CigarUnit.DELETE
+          new_cigar.append(
+              cigar_pb2.CigarUnit(
+                  operation=del_op,  # type: ignore[bad-argument-type]
+                  operation_length=ref_cover_here,
+              )
+          )
+          ref_to_cover_remaining -= ref_cover_here
+
+      # Combined replacement / indel block (ref_len > 0 and read_len > 0)
       else:
-        # Partially apply to finish the window.
-        c_operation_length = ref_to_cover_remaining
-        new_cigar.append(
-            cigar_pb2.CigarUnit(
-                operation=cigar_unit.operation,
-                operation_length=c_operation_length,
+        if trim_remaining > 0:
+          ref_trim_here = min(trim_remaining, ref_len)
+          read_trim_here = min(
+              read_len, round(ref_trim_here * read_len / ref_len)
+          )
+          read_trim += read_trim_here
+          trim_remaining -= ref_trim_here
+          ref_len -= ref_trim_here
+          read_len -= read_trim_here
+          if ref_len == 0:
+            read_trim += read_len
+            read_len = 0
+            continue
+
+        if trim_remaining == 0 and ref_to_cover_remaining > 0 and ref_len > 0:
+          ref_cover_here = min(ref_to_cover_remaining, ref_len)
+          if ref_cover_here == ref_len:
+            read_cover_here = read_len
+          else:
+            read_cover_here = min(
+                read_len, round(ref_cover_here * read_len / ref_len)
             )
-        )
-        new_read_length += c_operation_length if advances_read else 0
-        ref_to_cover_remaining = 0
-        break
+
+          ref_to_cover_remaining -= ref_cover_here
+          ref_len -= ref_cover_here
+          read_len -= read_cover_here
+          new_read_length += read_cover_here
+
+          first_op = int(ops[0].operation)
+          if first_op in cigar_utils.REF_ADVANCING_OPS:
+            if ref_cover_here > 0:
+              new_cigar.append(
+                  cigar_pb2.CigarUnit(
+                      operation=cigar_pb2.CigarUnit.DELETE,  # type: ignore[bad-argument-type]
+                      operation_length=ref_cover_here,
+                  )
+              )
+            if read_cover_here > 0:
+              new_cigar.append(
+                  cigar_pb2.CigarUnit(
+                      operation=cigar_pb2.CigarUnit.INSERT,  # type: ignore[bad-argument-type]
+                      operation_length=read_cover_here,
+                  )
+              )
+          else:
+            if read_cover_here > 0:
+              new_cigar.append(
+                  cigar_pb2.CigarUnit(
+                      operation=cigar_pb2.CigarUnit.INSERT,  # type: ignore[bad-argument-type]
+                      operation_length=read_cover_here,
+                  )
+              )
+            if ref_cover_here > 0:
+              new_cigar.append(
+                  cigar_pb2.CigarUnit(
+                      operation=cigar_pb2.CigarUnit.DELETE,  # type: ignore[bad-argument-type]
+                      operation_length=ref_cover_here,
+                  )
+              )
 
   return new_cigar, read_trim, new_read_length
 
@@ -1005,14 +1283,14 @@ def trim_read(read, region):
 
   trim_left = max(region.start - read_start, 0)
 
-  ref_length = region.end - max(region.start, read_start)
+  ref_length = max(0, region.end - max(region.start, read_start))
   new_cigar, read_trim, new_read_length = trim_cigar(
       read.alignment.cigar, trim_left, ref_length
   )
 
   # Copy everything but aligned_sequence and aligned_quality fields of the read
   # to get all recursive properties and prevent mutating the original.
-  new_read = reads_pb2.Read()
+  new_read = read_struct.ReadStruct()
   new_read.fragment_name = read.fragment_name
   new_read.id = read.id
   new_read.read_group_id = read.read_group_id
@@ -1021,7 +1299,10 @@ def trim_read(read, region):
   new_read.fragment_length = read.fragment_length
   new_read.number_reads = read.number_reads
   for each_info_key in read.info:
-    new_read.info[each_info_key].CopyFrom(read.info[each_info_key])
+    if hasattr(new_read, 'set_info'):
+      new_read.set_info(each_info_key, read.get_info_values(each_info_key))
+    else:
+      new_read.info[each_info_key].CopyFrom(read.info[each_info_key])
   new_read.alignment.position.position = read.alignment.position.position
   new_read.alignment.position.reference_name = (
       read.alignment.position.reference_name
@@ -1030,8 +1311,17 @@ def trim_read(read, region):
       read.alignment.position.reverse_strand
   )
   new_read.alignment.mapping_quality = read.alignment.mapping_quality
+  new_read.has_alignment = read.has_alignment
   # Following fields are not needed but we copy them for consistency:
-  new_read.next_mate_position.CopyFrom(read.next_mate_position)
+  if read.has_next_mate_position:
+    new_read.has_next_mate_position = True
+    new_read.next_mate_position.position = read.next_mate_position.position
+    new_read.next_mate_position.reference_name = (
+        read.next_mate_position.reference_name
+    )
+    new_read.next_mate_position.reverse_strand = (
+        read.next_mate_position.reverse_strand
+    )
   new_read.proper_placement = read.proper_placement
   new_read.duplicate_fragment = read.duplicate_fragment
   new_read.failed_vendor_quality_checks = read.failed_vendor_quality_checks
@@ -1050,13 +1340,30 @@ def trim_read(read, region):
   ]
 
   # Set base_modifications
+  # Assign dictionary back as a whole to trigger C++ setter
+  new_base_mods = (
+      dict(new_read.base_modifications)
+      if hasattr(new_read.base_modifications, 'keys')
+      else {}
+  )
   for key in read.base_modifications:
-    new_read.base_modifications[key] = read.base_modifications[key][
+    new_base_mods[key] = read.base_modifications[key][
         read_trim : read_trim + new_read_length
     ]
+  new_read.base_modifications = new_base_mods
 
-  # Direct assignment on a repeated message field is not allowed, so setting
-  # the cigar by using 'extend'.
-  new_read.alignment.cigar.extend(new_cigar)
+  # Direct assignment on a repeated message field is not allowed for protos
+  # but for ReadStruct we must assign a list to trigger C++ setter.
+  if hasattr(new_read, 'set_info'):  # hacky check to see if it's ReadStruct
+    cigar_ops = [
+        read_struct.CigarOp(
+            operation=read_struct.CigarOpType(c.operation),
+            operation_length=c.operation_length,
+        )
+        for c in new_cigar
+    ]
+    new_read.alignment.cigar = list(new_read.alignment.cigar) + cigar_ops
+  else:
+    new_read.alignment.cigar.extend(new_cigar)
 
   return new_read

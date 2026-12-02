@@ -39,6 +39,7 @@ something like:
 
 import platform
 import resource
+import sys
 import time
 
 import psutil
@@ -110,17 +111,21 @@ class ResourceMonitor(object):
       rusage = resource.getrusage(resource.RUSAGE_SELF)
       self.metrics_pb.cpu_user_time_seconds = rusage.ru_utime
       self.metrics_pb.cpu_system_time_seconds = rusage.ru_stime
-      self.metrics_pb.memory_peak_rss_mb = int(rusage.ru_maxrss / 1024)
+      # ru_maxrss is in kilobytes on Linux but in bytes on macOS.
+      maxrss_per_mb = 1024 * 1024 if sys.platform == 'darwin' else 1024
+      self.metrics_pb.memory_peak_rss_mb = int(rusage.ru_maxrss / maxrss_per_mb)
     except resource.error:
       # The OS call to get rusage failed, so just don't set the field values,
       # leaving them as the default values of 0.
       pass
 
-    # Create a psutil.Process pointed at the current process.
+    # Create a psutil.Process pointed at the current process. psutil does not
+    # provide io_counters() on macOS, so read_bytes and write_bytes stay 0.
     process = psutil.Process()
-    io_counters = process.io_counters()
-    self.metrics_pb.read_bytes = io_counters.read_bytes
-    self.metrics_pb.write_bytes = io_counters.write_bytes
+    if hasattr(process, 'io_counters'):
+      io_counters = process.io_counters()
+      self.metrics_pb.read_bytes = io_counters.read_bytes
+      self.metrics_pb.write_bytes = io_counters.write_bytes
 
     return self.metrics_pb
 

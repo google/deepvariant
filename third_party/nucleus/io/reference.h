@@ -65,14 +65,15 @@
 
 #include "absl/types/optional.h"
 #include "htslib/faidx.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/reader_base.h"
 #include "third_party/nucleus/io/text_reader.h"
 #include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/fasta.pb.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
-#include "third_party/nucleus/core/status.h"
-#include "third_party/nucleus/core/statusor.h"
 
 namespace nucleus {
 
@@ -119,7 +120,11 @@ class GenomeReference : public Reader {
   // If chr isn't present in this reference, start is invalid or end is beyond
   // the length of chr, returns a value whose status is not ok().
   virtual StatusOr<string> GetBases(
-      const nucleus::genomics::v1::Range& range) const = 0;
+      const nucleus::genomics::v1::Range& range) const;
+
+  // Overload of GetBases accepting RangeStruct to avoid protobuf conversion
+  // overhead.
+  virtual StatusOr<string> GetBases(const RangeStruct& range) const = 0;
 
   // Gets all of the FASTA records in this file in order.
   //
@@ -132,6 +137,9 @@ class GenomeReference : public Reader {
   // Returns true iff the Range chr:start-end is a valid interval on chr and chr
   // is a known contig in this reference.
   bool IsValidInterval(const nucleus::genomics::v1::Range& range) const;
+
+  // Overload of IsValidInterval accepting RangeStruct.
+  bool IsValidInterval(const RangeStruct& range) const;
 
   // Close the underlying resource descriptors.
   virtual ::nucleus::Status Close() { return ::nucleus::Status(); }
@@ -207,6 +215,7 @@ class IndexedFastaReader : public GenomeReference {
 
   StatusOr<string> GetBases(
       const nucleus::genomics::v1::Range& range) const override;
+  StatusOr<string> GetBases(const RangeStruct& range) const override;
 
   // Get the options controlling the behavior of this FastaReader.
   const nucleus::genomics::v1::FastaReaderOptions& Options() const {
@@ -251,7 +260,7 @@ class IndexedFastaReader : public GenomeReference {
 
   // The range that is held in the cache, or "empty" if there is no range cached
   // yet.  Range must be <= kFastaCacheSize in length.
-  mutable absl::optional<nucleus::genomics::v1::Range> cached_range_;
+  mutable absl::optional<RangeStruct> cached_range_;
 };
 
 // A FASTA reader that is not backed by a htslib FAI index.
@@ -290,6 +299,7 @@ class UnindexedFastaReader : public GenomeReference {
 
   StatusOr<string> GetBases(
       const nucleus::genomics::v1::Range& range) const override;
+  StatusOr<string> GetBases(const RangeStruct& range) const override;
 
   StatusOr<std::shared_ptr<GenomeReferenceRecordIterable>> Iterate()
       const override;
@@ -353,6 +363,7 @@ class InMemoryFastaReader : public GenomeReference {
 
   StatusOr<string> GetBases(
       const nucleus::genomics::v1::Range& range) const override;
+  StatusOr<string> GetBases(const RangeStruct& range) const override;
 
   StatusOr<std::shared_ptr<GenomeReferenceRecordIterable>> Iterate()
       const override;

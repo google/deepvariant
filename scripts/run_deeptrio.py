@@ -48,6 +48,11 @@ from absl import flags
 from absl import logging
 import tensorflow as tf
 
+try:
+  import runner_utils
+except ModuleNotFoundError:
+  from scripts import runner_utils
+
 FLAGS = flags.FLAGS
 
 
@@ -386,7 +391,7 @@ SMALL_MODEL_CONFIG_BY_MODEL_TYPE = {
 
 # Current release version of DeepTrio.
 # Should be the same in dv_vcf_constants.py.
-DEEP_TRIO_VERSION = '1.10.0'
+DEEP_TRIO_VERSION = '1.11.0'
 GLNEXUS_VERSION = 'v1.2.7'
 
 DEEP_TRIO_WGS_PILEUP_HEIGHT_CHILD = 60
@@ -557,8 +562,16 @@ def _set_small_model_config(
     )
   elif _MODEL_TYPE.value in SMALL_MODEL_CONFIG_BY_MODEL_TYPE:
     config = SMALL_MODEL_CONFIG_BY_MODEL_TYPE[_MODEL_TYPE.value]
-    special_args['small_model_path_child'] = config.small_model_path_child
-    special_args['small_model_path_parent'] = config.small_model_path_parent
+    special_args['small_model_path_child'] = runner_utils.rebase_path(
+        config.small_model_path_child,
+        runner_utils.DEFAULT_SMALLMODELS_PATH,
+        'DV_SMALLMODELS_PATH',
+    )
+    special_args['small_model_path_parent'] = runner_utils.rebase_path(
+        config.small_model_path_parent,
+        runner_utils.DEFAULT_SMALLMODELS_PATH,
+        'DV_SMALLMODELS_PATH',
+    )
     special_args['small_model_snp_gq_threshold'] = config.snp_gq_threshold
     special_args['small_model_indel_gq_threshold'] = config.indel_gq_threshold
   if _EMIT_VCF_BY_SMALL_MODEL_GQ_VALUES.value:
@@ -618,7 +631,9 @@ def _make_examples_command(
       'time',
       'seq 0 {} |'.format(_NUM_SHARDS.value - 1),
       'parallel -q --halt 2 --line-buffer',
-      '/opt/deepvariant/bin/deeptrio/make_examples',
+      runner_utils.bin_path(
+          'deeptrio/make_examples', '../deeptrio/make_examples'
+      ),
   ]
   if candidate_partition_mode == CandidatePartitionCommand.SWEEP:
     command.extend(['--mode', 'candidate_sweep'])
@@ -758,7 +773,7 @@ def call_variants_command(
 ) -> str:
   """Returns a call_variants command for subprocess.check_call."""
   binary_name = 'call_variants'
-  command = ['time', f'/opt/deepvariant/bin/{binary_name}']
+  command = ['time', runner_utils.bin_path(binary_name)]
   command.extend(['--outfile', '"{}"'.format(outfile)])
   command.extend(['--examples', '"{}"'.format(examples)])
   command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
@@ -790,7 +805,7 @@ def postprocess_variants_command(
     **kwargs,
 ):
   """Returns a postprocess_variants command for subprocess.check_call."""
-  command = ['time', '/opt/deepvariant/bin/postprocess_variants']
+  command = ['time', runner_utils.bin_path('postprocess_variants')]
   command.extend(['--ref', '"{}"'.format(ref)])
   command.extend(['--infile', '"{}"'.format(infile)])
   command.extend(['--outfile', '"{}"'.format(outfile)])
@@ -834,7 +849,7 @@ def vcf_stats_report_command(vcf_path: str) -> str:
   Returns:
     command string for subprocess
   """
-  command = ['time', '/opt/deepvariant/bin/vcf_stats_report']
+  command = ['time', runner_utils.bin_path('vcf_stats_report')]
   command.extend(['--input_vcf', '"{}"'.format(vcf_path)])
   outfile_base = trim_suffix(trim_suffix(vcf_path, '.gz'), '.vcf')
   command.extend(['--outfile_base', '"{}"'.format(outfile_base)])
@@ -844,11 +859,11 @@ def vcf_stats_report_command(vcf_path: str) -> str:
 
 def runtime_by_region_vis_command(runtime_by_region_path: str) -> str:
   """Returns a runtime_by_region_vis command for subprocess."""
-  runtime_report = os.path.join(
+  runtime_report = os.path.join(  # pyrefly: ignore[no-matching-overload]
       _LOGGING_DIR.value, 'make_examples_runtime_by_region_report.html'
   )
 
-  command = ['time', '/opt/deepvariant/bin/runtime_by_region_vis']
+  command = ['time', runner_utils.bin_path('runtime_by_region_vis')]
   command.extend(['--input', '"{}"'.format(runtime_by_region_path)])
   command.extend(['--title', '"{}"'.format('DeepTrio')])
   command.extend(['--output', '"{}"'.format(runtime_report)])
@@ -877,9 +892,9 @@ def check_or_create_intermediate_results_dir(
 
 
 def model_exists(model_prefix: str) -> bool:
-  if not tf.io.gfile.exists(
-      model_prefix + '.data-00000-of-00001'
-  ) or not tf.io.gfile.exists(model_prefix + '.index'):
+  if not tf.io.gfile.glob(model_prefix + '.data-*') or not tf.io.gfile.exists(
+      model_prefix + '.index'
+  ):
     return False
   return True
 
@@ -891,7 +906,7 @@ def check_flags():
       raise RuntimeError(
           'The model files {}* do not exist. Potentially '
           'relevant issue: '
-          'https://github.com/google/deepvariant/blob/r1.10/docs/'
+          'https://github.com/google/deepvariant/blob/r1.11/docs/'
           'FAQ.md#why-cant-it-find-one-of-the-input-files-eg-'
           'could-not-open'.format(_CUSTOMIZED_MODEL_PARENT.value)
       )
@@ -910,7 +925,7 @@ def check_flags():
       raise RuntimeError(
           'The model files {}* do not exist. Potentially '
           'relevant issue: '
-          'https://github.com/google/deepvariant/blob/r1.10/docs/'
+          'https://github.com/google/deepvariant/blob/r1.11/docs/'
           'FAQ.md#why-cant-it-find-one-of-the-input-files-eg-'
           'could-not-open'.format(_CUSTOMIZED_MODEL_CHILD.value)
       )
@@ -925,12 +940,16 @@ def check_flags():
     )
 
 
-def get_model_ckpt(model_type, customized_model):
+def get_model_ckpt(model_type: str, customized_model: str | None) -> str:
   """Return the path to the model checkpoint based on the input args."""
   if customized_model is not None:
     return customized_model
   else:
-    return MODEL_TYPE_MAP[model_type]
+    return runner_utils.rebase_path(
+        MODEL_TYPE_MAP[model_type],
+        runner_utils.DEFAULT_MODELS_PATH,
+        'DV_MODELS_PATH',
+    )
 
 
 def generate_call_variants_command(
@@ -950,7 +969,7 @@ def generate_call_variants_command(
       ),
       model_ckpt,
       sample,
-      _CALL_VARIANTS_EXTRA_ARGS.value,
+      _CALL_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
   )
 
 
@@ -1042,7 +1061,7 @@ def create_all_commands(intermediate_results_dir):
     ]
 
   model_ckpt = get_model_ckpt(
-      _MODEL_TYPE.value + '_child', _CUSTOMIZED_MODEL_CHILD.value
+      _MODEL_TYPE.value + '_child', _CUSTOMIZED_MODEL_CHILD.value  # pyrefly: ignore[unsupported-operation]
   )
 
   for candidate_partition_mode in candidate_partition_modes:
@@ -1080,7 +1099,7 @@ def create_all_commands(intermediate_results_dir):
 
   # Calling variants for parent1 sample
   model_ckpt = get_model_ckpt(
-      _MODEL_TYPE.value + '_parent', _CUSTOMIZED_MODEL_PARENT.value
+      _MODEL_TYPE.value + '_parent', _CUSTOMIZED_MODEL_PARENT.value  # pyrefly: ignore[unsupported-operation]
   )
   if _READS_PARENT1.value is not None:
     commands.append(
@@ -1102,7 +1121,7 @@ def create_all_commands(intermediate_results_dir):
           generate_postprocess_variants_command(
               CHILD,
               intermediate_results_dir,
-              _rename_vcf_file_by_gq(_OUTPUT_VCF_CHILD.value, gq),
+              _rename_vcf_file_by_gq(_OUTPUT_VCF_CHILD.value, gq),  # pyrefly: ignore[bad-argument-type]
               extra_args=_POSTPROCESS_VARIANTS_CHILD_EXTRA_ARGS.value,
               resolve_call_variants_outputs_by_model=True,
               small_model_gq_threshold=gq,
@@ -1120,7 +1139,7 @@ def create_all_commands(intermediate_results_dir):
     )
     if _VCF_STATS_REPORT.value:
       report_commands.append(
-          vcf_stats_report_command(vcf_path=_OUTPUT_VCF_CHILD.value)
+          vcf_stats_report_command(vcf_path=_OUTPUT_VCF_CHILD.value)  # pyrefly: ignore[bad-argument-type]
       )
 
   if _READS_PARENT1.value is not None:
@@ -1130,7 +1149,7 @@ def create_all_commands(intermediate_results_dir):
             generate_postprocess_variants_command(
                 PARENT1,
                 intermediate_results_dir,
-                _rename_vcf_file_by_gq(_OUTPUT_VCF_PARENT1.value, gq),
+                _rename_vcf_file_by_gq(_OUTPUT_VCF_PARENT1.value, gq),  # pyrefly: ignore[bad-argument-type]
                 extra_args=_POSTPROCESS_VARIANTS_PARENT1_EXTRA_ARGS.value,
                 resolve_call_variants_outputs_by_model=True,
                 small_model_gq_threshold=gq,
@@ -1148,7 +1167,7 @@ def create_all_commands(intermediate_results_dir):
       )
       if _VCF_STATS_REPORT.value:
         report_commands.append(
-            vcf_stats_report_command(vcf_path=_OUTPUT_VCF_PARENT1.value)
+            vcf_stats_report_command(vcf_path=_OUTPUT_VCF_PARENT1.value)  # pyrefly: ignore[bad-argument-type]
         )
 
   if _READS_PARENT2.value is not None:
@@ -1158,7 +1177,7 @@ def create_all_commands(intermediate_results_dir):
             generate_postprocess_variants_command(
                 PARENT2,
                 intermediate_results_dir,
-                _rename_vcf_file_by_gq(_OUTPUT_VCF_PARENT2.value, gq),
+                _rename_vcf_file_by_gq(_OUTPUT_VCF_PARENT2.value, gq),  # pyrefly: ignore[bad-argument-type]
                 extra_args=_POSTPROCESS_VARIANTS_PARENT2_EXTRA_ARGS.value,
                 resolve_call_variants_outputs_by_model=True,
                 small_model_gq_threshold=gq,
@@ -1176,13 +1195,13 @@ def create_all_commands(intermediate_results_dir):
       )
       if _VCF_STATS_REPORT.value:
         report_commands.append(
-            vcf_stats_report_command(vcf_path=_OUTPUT_VCF_PARENT2.value)
+            vcf_stats_report_command(vcf_path=_OUTPUT_VCF_PARENT2.value)  # pyrefly: ignore[bad-argument-type]
         )
 
   # runtime-by-region
   if _LOGGING_DIR.value and _RUNTIME_REPORT.value:
     report_commands.append(
-        runtime_by_region_vis_command(runtime_by_region_path)
+        runtime_by_region_vis_command(runtime_by_region_path)  # pyrefly: ignore[bad-argument-type]
     )
 
   return commands, post_process_commands, report_commands

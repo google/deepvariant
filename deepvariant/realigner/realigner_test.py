@@ -38,16 +38,34 @@ from etils import epath
 import numpy as np
 
 from deepvariant import testdata
-from deepvariant.protos import realigner_pb2
 from deepvariant.realigner import realigner
 from deepvariant.realigner import utils
 from third_party.nucleus.io import fasta
 from third_party.nucleus.io import sam
+from third_party.nucleus.io.python import read_struct
 from third_party.nucleus.protos import reads_pb2
 from third_party.nucleus.testing import test_utils
 from third_party.nucleus.util import cigar as cigar_utils
 from third_party.nucleus.util import ranges
 
+_old_make_read = test_utils.make_read
+
+
+class MakeReadWrapper:
+
+  def __call__(self, *args, **kwargs):
+    return read_struct.ReadStructFromProto(_old_make_read(*args, **kwargs))
+
+  @property
+  def counter(self):
+    return _old_make_read.counter
+
+  @counter.setter
+  def counter(self, value):
+    _old_make_read.counter = value
+
+
+test_utils.make_read = MakeReadWrapper()
 
 FLAGS = flags.FLAGS
 
@@ -68,8 +86,9 @@ def _get_reads_and_header(region):
 
 def _test_assembled_region(region_str, haplotypes=None):
   return realigner.AssemblyRegion(
-      realigner_pb2.CandidateHaplotypes(
-          span=ranges.parse_literal(region_str), haplotypes=haplotypes or []
+      realigner.CandidateHaplotypes(
+          span=ranges.parse_literal(region_str),
+          haplotypes=haplotypes or [],
       )
   )
 
@@ -200,7 +219,7 @@ class RealignerTest(parameterized.TestCase):
     self.ref_reader = fasta.IndexedFastaReader(testdata.CHR20_FASTA)
     # TODO: Update the tests to reflect the new default (False).
     FLAGS.ws_use_window_selector_model = True
-    self.config = realigner.realigner_config(FLAGS)
+    self.config = realigner.realigner_config()
     self.reads_realigner = realigner.Realigner(self.config, self.ref_reader)
 
   @parameterized.parameters(
@@ -246,7 +265,7 @@ class RealignerTest(parameterized.TestCase):
     FLAGS.ws_use_window_selector_model = use_ws_model
     # We only make sure that reading the model does not crash or raise
     # exceptions.
-    _ = realigner.realigner_config(FLAGS)
+    _ = realigner.realigner_config()
 
   @flagsaver.flagsaver
   def test_window_selector_model_flags_failures(self):
@@ -259,7 +278,7 @@ class RealignerTest(parameterized.TestCase):
       FLAGS.ws_min_num_supporting_reads = 2
       FLAGS.ws_window_selector_model = None
       FLAGS.ws_use_window_selector_model = False
-      _ = realigner.realigner_config(FLAGS)
+      _ = realigner.realigner_config()
 
     with self.assertRaisesRegex(
         ValueError,
@@ -270,7 +289,7 @@ class RealignerTest(parameterized.TestCase):
       FLAGS.ws_min_num_supporting_reads = -1
       FLAGS.ws_window_selector_model = testdata.WS_ALLELE_COUNT_LINEAR_MODEL
       FLAGS.ws_use_window_selector_model = False
-      _ = realigner.realigner_config(FLAGS)
+      _ = realigner.realigner_config()
 
     with self.assertRaisesRegex(
         ValueError,
@@ -281,7 +300,7 @@ class RealignerTest(parameterized.TestCase):
       FLAGS.ws_min_num_supporting_reads = 1
       FLAGS.ws_window_selector_model = None
       FLAGS.ws_use_window_selector_model = True
-      _ = realigner.realigner_config(FLAGS)
+      _ = realigner.realigner_config()
 
     with self.assertRaisesRegex(
         ValueError,
@@ -292,7 +311,7 @@ class RealignerTest(parameterized.TestCase):
       FLAGS.ws_min_num_supporting_reads = -1
       FLAGS.ws_window_selector_model = None
       FLAGS.ws_use_window_selector_model = True
-      _ = realigner.realigner_config(FLAGS)
+      _ = realigner.realigner_config()
 
   @parameterized.parameters(
       dict(
@@ -369,16 +388,17 @@ class RealignerTest(parameterized.TestCase):
 
     for read in realigned_reads:
       has_variant = False
-      self.assertTrue(read.HasField('alignment'))
+      self.assertTrue(read.has_alignment)
       self.assertEqual(
           variant.reference_name, read.alignment.position.reference_name
       )
       ref_pos = read.alignment.position.position
       for cigar in read.alignment.cigar:
-        self.assertIn(cigar.operation, utils.CIGAR_OPS)
-        if cigar.operation in utils.CIGAR_ALIGN_OPS:
+        c_op = int(cigar.operation)
+        self.assertIn(c_op, utils.CIGAR_OPS)
+        if c_op in utils.CIGAR_ALIGN_OPS:
           ref_pos += cigar.operation_length
-        elif cigar.operation in utils.CIGAR_DELETE_OPS:
+        elif c_op in utils.CIGAR_DELETE_OPS:
           if (
               ref_pos == variant.start
               and cigar.operation_length == variant.end - ref_pos
@@ -437,7 +457,7 @@ class RealignerTest(parameterized.TestCase):
     region = ranges.parse_literal(region_str)
     assembled_region_str = 'chr20:10046096-10046267'
     reads, header = _get_reads_and_header(region)
-    self.config = realigner.realigner_config(FLAGS)
+    self.config = realigner.realigner_config()
     self.config.diagnostics.enabled = enabled
     self.config.diagnostics.output_root = dx_dir
     self.config.diagnostics.emit_realigned_reads = emit_reads
@@ -480,7 +500,7 @@ class RealignerTest(parameterized.TestCase):
           epath.Path(
               os.path.join(
                   region_subdir,
-                  self.reads_realigner.diagnostic_logger.graph_filename,
+                  f'main_{self.reads_realigner.diagnostic_logger.graph_filename}',
               )
           ).exists()
       )
@@ -488,7 +508,7 @@ class RealignerTest(parameterized.TestCase):
       reads_file = os.path.join(
           dx_dir,
           region_str,
-          self.reads_realigner.diagnostic_logger.realigned_reads_filename,
+          f'main_{self.reads_realigner.diagnostic_logger.realigned_reads_filename}',
       )
 
       # if emit_reads=False then file should not exist and vice versa.
@@ -729,7 +749,7 @@ class RealignerIntegrationTest(absltest.TestCase):
 
   def test_realigner_end2end(self):
     ref_reader = fasta.IndexedFastaReader(testdata.CHR20_FASTA)
-    config = realigner.realigner_config(FLAGS)
+    config = realigner.realigner_config()
     reads_realigner = realigner.Realigner(config, ref_reader)
     region_str = 'chr20:10,000,000-10,009,999'
     windows_count = 0
@@ -844,6 +864,51 @@ class TrimTest(parameterized.TestCase):
           expected_read_length=22,
           comment='Zero trim',
       ),
+      dict(
+          cigar='5035I5000D',
+          ref_trim=0,
+          ref_length=160,
+          expected_cigar='161I160D',
+          expected_read_trim=0,
+          expected_read_length=161,
+          comment='Paired insertion/deletion from start of read',
+      ),
+      dict(
+          cigar='5035I5000D',
+          ref_trim=1000,
+          ref_length=160,
+          expected_cigar='161I160D',
+          expected_read_trim=1007,
+          expected_read_length=161,
+          comment='Paired insertion/deletion in middle of read',
+      ),
+      dict(
+          cigar='5000D5035I',
+          ref_trim=1000,
+          ref_length=160,
+          expected_cigar='160D161I',
+          expected_read_trim=1007,
+          expected_read_length=161,
+          comment='Paired deletion/insertion in middle of read',
+      ),
+      dict(
+          cigar='28=43I460=4504I4512D',
+          ref_trim=0,
+          ref_length=160,
+          expected_cigar='28=43I132=',
+          expected_read_trim=0,
+          expected_read_length=203,
+          comment='Complex pangenome alignment covering first 160 ref bases',
+      ),
+      dict(
+          cigar='10M20I',
+          ref_trim=0,
+          ref_length=10,
+          expected_cigar='10M',
+          expected_read_trim=0,
+          expected_read_length=10,
+          comment='Trailing insertion after ref window is fully covered',
+      ),
   )
   def test_trim_cigar(
       self,
@@ -922,6 +987,16 @@ class TrimTest(parameterized.TestCase):
           expected_position=10,
           expected_read_length=9,
           comment='Read starts and ends at window edges',
+      ),
+      dict(
+          window='chr1:1001-1160',
+          cigar='5035I5000D',
+          start=0,
+          read_length=5035,
+          expected_cigar='161I160D',
+          expected_position=1000,
+          expected_read_length=161,
+          comment='Trim 5035bp pangenome read to 160bp window in the middle',
       ),
   ])
   def test_trim_read(

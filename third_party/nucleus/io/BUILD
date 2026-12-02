@@ -31,7 +31,6 @@ py_library(
     deps = [
         ":bed",
         ":bedgraph",
-        ":clif_postproc",
         ":fasta",
         ":fastq",
         ":genomics_reader",
@@ -84,7 +83,6 @@ py_library(
     deps = [
         ":genomics_reader",
         ":genomics_writer",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io/python:vcf_reader",
         "//third_party/nucleus/io/python:vcf_writer",
         "//third_party/nucleus/protos:variants_py_pb2",
@@ -117,8 +115,7 @@ py_library(
     deps = [
         ":genomics_reader",
         ":genomics_writer",
-        "//third_party/nucleus/io:clif_postproc",
-        "//third_party/nucleus/io/python:gbz_reader",
+        "//third_party/nucleus/io/python:read_struct",
         "//third_party/nucleus/io/python:sam_reader",
         "//third_party/nucleus/io/python:sam_writer",
         "//third_party/nucleus/protos:reads_py_pb2",
@@ -138,8 +135,9 @@ py_test(
     deps = [
         ":sam",
         ":tfrecord",
+        "//third_party/nucleus/io/python:read_struct",
+        "//third_party/nucleus/protos:reads_py_pb2",
         "//third_party/nucleus/protos:reference_py_pb2",
-        "//third_party/nucleus/protos:struct_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
         "//third_party/nucleus/util:ranges",
         "@absl_py//absl/testing:absltest",
@@ -153,7 +151,6 @@ py_library(
     deps = [
         ":genomics_reader",
         ":genomics_writer",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io/python:bed_reader",
         "//third_party/nucleus/io/python:bed_writer",
         "//third_party/nucleus/protos:bed_py_pb2",
@@ -167,7 +164,6 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":bed",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/protos:bed_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
         "@absl_py//absl/testing:absltest",
@@ -181,7 +177,6 @@ py_library(
     deps = [
         ":genomics_reader",
         ":genomics_writer",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io/python:bedgraph_reader",
         "//third_party/nucleus/io/python:bedgraph_writer",
         "//third_party/nucleus/protos:bedgraph_py_pb2",
@@ -207,7 +202,6 @@ py_library(
     srcs = ["fasta.py"],
     deps = [
         ":genomics_reader",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io/python:reference",
         "//third_party/nucleus/protos:fasta_py_pb2",
         "//third_party/nucleus/util:ranges",
@@ -221,7 +215,6 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":fasta",
-        "//third_party/nucleus/protos:struct_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
         "//third_party/nucleus/util:ranges",
         "@absl_py//absl/testing:absltest",
@@ -235,7 +228,6 @@ py_library(
     deps = [
         ":genomics_reader",
         ":genomics_writer",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io/python:fastq_reader",
         "//third_party/nucleus/io/python:fastq_writer",
         "//third_party/nucleus/protos:fastq_py_pb2",
@@ -262,23 +254,9 @@ py_library(
     deps = [
         ":genomics_reader",
         ":genomics_writer",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io/python:gff_reader",
         "//third_party/nucleus/io/python:gff_writer",
         "//third_party/nucleus/protos:gff_py_pb2",
-    ],
-)
-
-py_library(
-    name = "clif_postproc",
-    srcs = ["clif_postproc.py"],
-    deps = [
-        "//third_party/nucleus/protos:bed_py_pb2",
-        "//third_party/nucleus/protos:bedgraph_py_pb2",
-        "//third_party/nucleus/protos:fastq_py_pb2",
-        "//third_party/nucleus/protos:gff_py_pb2",
-        "//third_party/nucleus/protos:reads_py_pb2",
-        "//third_party/nucleus/protos:variants_py_pb2",
     ],
 )
 
@@ -329,7 +307,6 @@ py_library(
     name = "tabix",
     srcs = ["tabix.py"],
     deps = [
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io/python:tabix_indexer",
     ],
 )
@@ -395,6 +372,7 @@ cc_library(
     hdrs = ["bed_reader.h"],
     deps = [
         ":hts_path",
+        ":range_struct",
         ":reader_base",
         ":text_reader",
         "//third_party/nucleus/core:status",
@@ -415,6 +393,7 @@ cc_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":bed_reader",
+        ":range_struct",
         "//third_party/nucleus/protos:range_cc_pb2",
         "//third_party/nucleus/testing:cpp_test_utils",
         "//third_party/nucleus/testing:gunit_extras",
@@ -620,6 +599,8 @@ cc_library(
     hdrs = ["sam_reader.h"],
     deps = [
         ":hts_path",
+        ":range_struct",
+        ":read_struct",
         ":reader_base",
         ":sam_utils",
         "//third_party/nucleus/core:status",
@@ -634,7 +615,6 @@ cc_library(
         "//third_party/nucleus/util:samplers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
         "@com_google_protobuf//:protobuf_lite",
         "@com_googlesource_code_re2//:re2",
         "@htslib",
@@ -642,25 +622,66 @@ cc_library(
 )
 
 cc_library(
-    name = "gbz_reader",
-    srcs = ["gbz_reader.cc"],
-    hdrs = ["gbz_reader.h"],
+    name = "read_struct",
+    srcs = ["read_struct.cc"],
+    hdrs = ["read_struct.h"],
     deps = [
-        ":reader_base",
-        "//third_party/nucleus/core:status",
-        "//third_party/nucleus/core:statusor",
-        "//third_party/nucleus/platform:types",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
-        "//third_party/nucleus/protos:range_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
-        "//third_party/nucleus/util:cpp_utils",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
+        "//third_party/nucleus/protos:struct_cc_pb2",
+    ],
+)
+
+cc_library(
+    name = "range_struct",
+    srcs = ["range_struct.cc"],
+    hdrs = ["range_struct.h"],
+    deps = [
+        "//third_party/nucleus/protos:range_cc_pb2",
+        "@com_google_absl//absl/hash",
         "@com_google_absl//absl/strings",
-        "@gbwt",
-        "@gbwtgraph",
-        "@libhandlegraph",
+    ],
+)
+
+cc_test(
+    name = "range_struct_test",
+    size = "small",
+    srcs = ["range_struct_test.cc"],
+    deps = [
+        ":range_struct",
+        "//third_party/nucleus/protos:range_cc_pb2",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "variant_struct",
+    srcs = ["variant_struct.cc"],
+    hdrs = ["variant_struct.h"],
+    deps = [
+        ":range_struct",
+        "//third_party/nucleus/protos:struct_cc_pb2",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+    ],
+)
+
+cc_test(
+    name = "variant_struct_test",
+    size = "small",
+    srcs = ["variant_struct_test.cc"],
+    deps = [
+        ":variant_struct",
+        "//third_party/nucleus/protos:struct_cc_pb2",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_googletest//:gtest_main",
+        "@org_tensorflow//tensorflow/core:test",
     ],
 )
 
@@ -673,13 +694,37 @@ cc_test(
         "noasan",  # See internal.
     ],
     deps = [
+        ":hts_path",
         ":sam_reader",
         ":sam_writer",
         "//third_party/nucleus/core:status_matchers",
         "//third_party/nucleus/testing:cpp_test_utils",
         "//third_party/nucleus/testing:gunit_extras",
         "//third_party/nucleus/util:cpp_utils",
+        "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
+        "@htslib",
+        "@org_tensorflow//tensorflow/core:test",
+    ],
+)
+
+cc_test(
+    name = "sam_reader_bounds_test",
+    size = "small",
+    srcs = ["sam_reader_bounds_test.cc"],
+    copts = NUCLEUS_COPTS,
+    deps = [
+        ":read_struct",
+        ":sam_reader",
+        "//third_party/nucleus/core:status",
+        "//third_party/nucleus/core:status_matchers",
+        "//third_party/nucleus/core:statusor",
+        "//third_party/nucleus/protos:reads_cc_pb2",
+        "//third_party/nucleus/testing:cpp_test_utils",
+        "//third_party/nucleus/util:cpp_utils",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+        "@htslib",
         "@org_tensorflow//tensorflow/core:test",
     ],
 )
@@ -718,6 +763,7 @@ cc_test(
         "noasan",  # See internal.
     ],
     deps = [
+        ":read_struct",
         ":sam_reader",
         ":sam_writer",
         "//third_party/nucleus/core:status_matchers",
@@ -725,7 +771,6 @@ cc_test(
         "//third_party/nucleus/testing:cpp_test_utils",
         "//third_party/nucleus/testing:gunit_extras",
         "//third_party/nucleus/util:cpp_utils",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@org_tensorflow//tensorflow/core:test",
@@ -738,6 +783,7 @@ cc_library(
     hdrs = ["vcf_reader.h"],
     deps = [
         ":hts_path",
+        ":range_struct",
         ":reader_base",
         ":vcf_conversion",
         "//third_party/nucleus/core:status",
@@ -761,6 +807,7 @@ cc_test(
     srcs = ["vcf_reader_test.cc"],
     data = ["//third_party/nucleus/testdata"],
     deps = [
+        ":range_struct",
         ":vcf_reader",
         "//third_party/nucleus/core:status_matchers",
         "//third_party/nucleus/protos:struct_cc_pb2",
@@ -840,6 +887,7 @@ cc_library(
     hdrs = ["reference.h"],
     deps = [
         ":hts_path",
+        ":range_struct",
         ":reader_base",
         ":text_reader",
         "//third_party/nucleus/core:status",
@@ -863,6 +911,7 @@ cc_test(
     srcs = ["reference_test.cc"],
     data = ["//third_party/nucleus/testdata"],
     deps = [
+        ":range_struct",
         ":reader_base",
         ":reference",
         "//third_party/nucleus/core:status_matchers",
@@ -922,6 +971,22 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_protobuf//:protobuf_lite",
         "@htslib",
+    ],
+)
+
+cc_test(
+    name = "vcf_conversion_test",
+    size = "small",
+    srcs = ["vcf_conversion_test.cc"],
+    copts = NUCLEUS_COPTS,
+    deps = [
+        ":vcf_conversion",
+        "//third_party/nucleus/core:status_matchers",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+        "@htslib",
+        "@org_tensorflow//tensorflow/core:test",
     ],
 )
 
@@ -1235,7 +1300,9 @@ py_test(
 py_library(
     name = "gfile",
     srcs = ["gfile.py"],
-    deps = ["//third_party/nucleus/io/python:gfile"],
+    deps = [
+        "//third_party/nucleus/io/python:gfile",
+    ],
 )
 
 py_test(
@@ -1254,12 +1321,16 @@ cc_library(
     srcs = ["merge_variants.cc"],
     hdrs = ["merge_variants.h"],
     deps = [
+        ":range_struct",
         ":reference",
         ":variant_reader",
         ":vcf_writer",
-        "//third_party/nucleus/protos:range_cc_pb2",
+        "//third_party/nucleus/core:status",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/util:cpp_utils",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/strings",
     ],
 )
 

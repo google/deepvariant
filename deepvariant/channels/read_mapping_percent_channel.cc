@@ -37,7 +37,10 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
+
 namespace learning {
 namespace genomics {
 namespace deepvariant {
@@ -52,7 +55,7 @@ ReadMappingPercentChannel::ReadMappingPercentChannel(
 void ReadMappingPercentChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!read_mapping_percent_color_.has_value()) {
     read_mapping_percent_color_ = std::optional<unsigned char>{
@@ -70,12 +73,12 @@ void ReadMappingPercentChannel::FillRefBase(
 // Read Mapping Percent: Calculates percentage of bases mapped to reference.
 int ReadMappingPercentChannel::ReadMappingPercent(const Read& read) {
   int match_len = 0;
-  for (const auto& cigar_elt : read.alignment().cigar()) {
-    const CigarUnit::Operation& op = cigar_elt.operation();
-    int op_len = cigar_elt.operation_length();
+  for (const auto& cigar_elt : read.alignment.cigar) {
+    const nucleus::CigarOpType& op = cigar_elt.operation;
+    int op_len = cigar_elt.operation_length;
     switch (op) {
-      case CigarUnit::SEQUENCE_MATCH:
-      case CigarUnit::ALIGNMENT_MATCH:
+      case nucleus::CigarOpType::SEQUENCE_MATCH:
+      case nucleus::CigarOpType::ALIGNMENT_MATCH:
         match_len += op_len;
         break;
       default:
@@ -83,7 +86,7 @@ int ReadMappingPercentChannel::ReadMappingPercent(const Read& read) {
     }
   }
   float mapping_percent = (static_cast<float>(match_len) /
-                           static_cast<float>(read.aligned_sequence().size())) *
+                           static_cast<float>(read.aligned_sequence.size())) *
                           100;
   return static_cast<int>(mapping_percent);
 }

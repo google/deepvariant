@@ -30,6 +30,7 @@
  *
  */
 
+#include "third_party/nucleus/core/statusor.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
 #include <pybind11/pybind11.h>
@@ -40,6 +41,7 @@
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
 #include "third_party/nucleus/io/bed_reader.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
 #include "pybind11_protobuf/native_proto_caster.h"
@@ -54,20 +56,52 @@ PYBIND11_MODULE(bed_reader, m) {
       .def_static("from_file", &BedReader::FromFile, py::arg("bedPath"),
                   py::arg("options"))
       .def("iterate",
-           [](const BedReader& self) {
-             auto cpp_result = self.Iterate();
-             auto ret0 = py::cast(std::move(cpp_result));
-             auto postproc = py::module_::import(
-                 "third_party.nucleus.io.clif_postproc");
-             return postproc.attr("WrappedBedIterable")(ret0);
+           [](BedReader& self) {
+             auto it = self.Iterate();
+             if (!it.ok()) {
+               throw py::value_error(it.status().ToString());
+             }
+             if (it.ValueOrDie() == nullptr) {
+               throw py::value_error(
+                   "Cannot create concurrent iterator on BedReader. Another "
+                   "iterator is still active. Try wrapping your call to the "
+                   "iterator in a `with` block or materializing the entire "
+                   "iterable explicitly.");
+             }
+             return it.ConsumeValueOrDie();
            })
-      .def("query",
-          [](BedReader& self, nucleus::genomics::v1::Range range) {
-            auto cpp_result = self.Query(range);
-            auto ret0 = py::cast(std::move(cpp_result));
-            auto postproc = py::module_::import(
-                "third_party.nucleus.io.clif_postproc");
-            return postproc.attr("WrappedBedIterable")(ret0);
+      .def(
+          "query",
+          [](BedReader& self, const nucleus::RangeStruct& region) {
+            auto it = self.Query(region);
+            if (!it.ok()) {
+              throw py::value_error(it.status().ToString());
+            }
+            if (it.ValueOrDie() == nullptr) {
+              throw py::value_error(
+                  "Cannot create concurrent iterator on BedReader. Another "
+                  "iterator is still active. Try wrapping your call to the "
+                  "iterator in a `with` block or materializing the entire "
+                  "iterable explicitly.");
+            }
+            return it.ConsumeValueOrDie();
+          },
+          py::arg("region"))
+      .def(
+          "query",
+          [](BedReader& self, const nucleus::genomics::v1::Range& region) {
+            auto it = self.Query(region);
+            if (!it.ok()) {
+              throw py::value_error(it.status().ToString());
+            }
+            if (it.ValueOrDie() == nullptr) {
+              throw py::value_error(
+                  "Cannot create concurrent iterator on BedReader. Another "
+                  "iterator is still active. Try wrapping your call to the "
+                  "iterator in a `with` block or materializing the entire "
+                  "iterable explicitly.");
+            }
+            return it.ConsumeValueOrDie();
           },
           py::arg("region"))
       .def("has_index", &BedReader::HasIndex)
@@ -75,8 +109,21 @@ PYBIND11_MODULE(bed_reader, m) {
       .def("__exit__", [](BedReader& self, py::args) { return self.Close(); })
       .def_property_readonly("header", &BedReader::Header);
   py::classh<BedIterable>(m, "BedIterable")
-      .def("PythonNext", &BedIterable::PythonNext, py::arg("bed"))
+      .def("__iter__", [](py::object self) { return self; })
+      .def("__next__",
+           [](BedIterable& self) {
+             nucleus::genomics::v1::BedRecord record;
+             StatusOr<bool> status = self.Next(&record);
+             if (!status.ok()) {
+               throw py::value_error(status.status().ToString());
+             }
+             if (!status.ValueOrDie()) {
+               throw py::stop_iteration();
+             }
+             return record;
+           })
       .def("Release", &BedIterable::Release)
       .def("__enter__", [](py::object self) { return self; })
-      .def("__exit__", [](BedIterable& self, py::args) { return self.PythonExit(); });
+      .def("__exit__",
+           [](BedIterable& self, py::args) { return self.PythonExit(); });
 }

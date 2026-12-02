@@ -43,15 +43,18 @@ note_build_stage "Install the runtime packages"
 
 ./run-prereq.sh
 
-note_build_stage "Update package list"
-
-sudo -H apt-get -qq -y update
-
 note_build_stage "build-prereq.sh: Install development packages"
 
+# run-prereq.sh already ran apt-get update, so skip the redundant call.
 # Need to wait for dpkg lock (see internal)
 wait_for_dpkg_lock
 sudo -H NEEDRESTART_MODE=a apt-get -qq -y install pkg-config zip g++ zlib1g-dev unzip curl git wget > /dev/null
+
+note_build_stage "build-prereq.sh: Install Rust toolchain"
+if ! command -v cargo &> /dev/null; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+fi
+
 
 
 ################################################################################
@@ -82,9 +85,6 @@ function ensure_wanted_bazel_version {
 
 ensure_wanted_bazel_version "${DV_BAZEL_VERSION}"
 
-# This is used for building examples_from_stream.so later.
-time sudo ./tools/build_absl.sh
-
 ################################################################################
 # TensorFlow
 ################################################################################
@@ -95,8 +95,22 @@ note_build_stage "Download and configure TensorFlow sources"
 DV_DIR=$(pwd)
 
 if [[ ! -d ../tensorflow ]]; then
-  note_build_stage "Cloning TensorFlow from github as ../tensorflow doesn't exist"
-  (cd .. && git clone https://github.com/tensorflow/tensorflow)
+  note_build_stage "Fetching TensorFlow source tree (${DV_CPP_TENSORFLOW_TAG})"
+  gcs_tf_archive="gs://bazel_build_cache/tensorflow/tensorflow-source-${DV_CPP_TENSORFLOW_TAG}.tar.gz"
+  if gcloud storage objects describe "${gcs_tf_archive}" &>/dev/null; then
+    echo "Restoring TensorFlow source archive from GCS..."
+    gcloud storage cp "${gcs_tf_archive}" /tmp/tensorflow-source.tar.gz
+    mkdir -p ../tensorflow
+    tar -xzf /tmp/tensorflow-source.tar.gz -C ../tensorflow
+    rm -f /tmp/tensorflow-source.tar.gz
+  else
+    echo "Cloning TensorFlow from github..."
+    (cd .. && git clone --depth 1 --single-branch --branch "${DV_CPP_TENSORFLOW_TAG}" https://github.com/tensorflow/tensorflow)
+    echo "Archiving TensorFlow source to GCS for future builds..."
+    (cd ../tensorflow && tar -czf /tmp/tensorflow-source.tar.gz .)
+    gcloud storage cp /tmp/tensorflow-source.tar.gz "${gcs_tf_archive}" || true
+    rm -f /tmp/tensorflow-source.tar.gz
+  fi
 fi
 
 # PYTHON_BIN_PATH and PYTHON_LIB_PATH are set in settings.sh.
@@ -104,44 +118,27 @@ fi
 # rule() got unexpected keyword argument 'incompatible_use_toolchain_transition'.
 # I changed the llvm path to zip to avoid flakiness.
 (cd ../tensorflow &&
- git checkout "${DV_CPP_TENSORFLOW_TAG}" &&
  echo | ./configure)
 
+# TF 2.18 uses pybind11 v2.13.4, but DeepVariant requires pybind11 smart_holder
+# (py::classh support). Replace with the smart_holder branch commit.
+sed -i -e 's|v2.13.4.tar.gz|a7b91e33269ab6f3f90167291af2c4179fc878f5.zip|g' ../tensorflow/tensorflow/workspace2.bzl
+sed -i -e 's|efc901aa0aab439a3fea6efeaf930b5a349fb06394bf845c64ce15a9cf8f0240|09d2ab67e91457c966eb335b361bdc4d27ece2d4dea681d22e5d8307e0e0c023|g' ../tensorflow/tensorflow/workspace2.bzl
+sed -i -e 's|pybind11-2.13.4|pybind11-a7b91e33269ab6f3f90167291af2c4179fc878f5|g' ../tensorflow/tensorflow/workspace2.bzl
+
 # Update tensorflow.bzl. This updates the `pybind_extension` rule to use the
-# _message.so file.
+# _message.so file to prevent protobuf ODR violations.
 patch ../tensorflow/tensorflow/tensorflow.bzl "${DV_DIR}"/third_party/tensorflow.bzl.patch
 
-# TF2.16.1 has a bug where pybind11 is pinned to 2.10.4. Hence replacing it with
-# a compatible version of pybind11.
-# I want to replace this part in ../tensorflow/tensorflow/workspace2.bzl
-# From:
-# tf_http_archive(
-#     name = "pybind11",
-#     urls = tf_mirror_urls("https://github.com/pybind/pybind11/archive/v2.10.4.tar.gz"),
-#     sha256 = "832e2f309c57da9c1e6d4542dedd34b24e4192ecb4d62f6f4866a737454c9970",
-#     strip_prefix = "pybind11-2.10.4",
-#     build_file = "//third_party:pybind11.BUILD",
-#     system_build_file = "//third_party/systemlibs:pybind11.BUILD",
-# )
-# To:
-# tf_http_archive(
-#     name = "pybind11",
-#     urls = tf_mirror_urls("https://github.com/pybind/pybind11/archive/a7b91e33269ab6f3f90167291af2c4179fc878f5.zip"),
-#     sha256 = "09d2ab67e91457c966eb335b361bdc4d27ece2d4dea681d22e5d8307e0e0c023",
-#     strip_prefix = "pybind11-a7b91e33269ab6f3f90167291af2c4179fc878f5",
-#     build_file = "//third_party:pybind11.BUILD",
-#     system_build_file = "//third_party/systemlibs:pybind11.BUILD",
-# )
-sed -i -e 's|v2.10.4.tar.gz|a7b91e33269ab6f3f90167291af2c4179fc878f5.zip|g' ../tensorflow/tensorflow/workspace2.bzl
-sed -i -e 's|832e2f309c57da9c1e6d4542dedd34b24e4192ecb4d62f6f4866a737454c9970|09d2ab67e91457c966eb335b361bdc4d27ece2d4dea681d22e5d8307e0e0c023|g' ../tensorflow/tensorflow/workspace2.bzl
-sed -i -e 's|pybind11-2.10.4|pybind11-a7b91e33269ab6f3f90167291af2c4179fc878f5|g' ../tensorflow/tensorflow/workspace2.bzl
 
 # TODO: Test removing this version pinning.
-note_build_stage "Set pyparsing to 2.2.2 for CLIF."
-export PATH="$HOME/.local/bin":$PATH
-pip3 uninstall -y pyparsing && pip3 install -Iv 'pyparsing==2.2.2'
+# Use uv for remaining pip installs in build-prereq too.
+export PATH="$HOME/.local/bin:$PATH"
+
+UV_ARGS=("--system" "--python" "$(realpath "/opt/python/bin/python${PYTHON_VERSION}")")
 
 # internal - Pin httplib2, pyopenssl, and cryptography to mitigate build failures.
-pip3 install "${PIP_ARGS[@]}" 'httplib2==0.31.0' 'pyopenssl==23.2.0' 'cryptography==41.0.3'
+# Separate from pyparsing because httplib2 requires pyparsing>=3.0.4.
+uv pip install "${UV_ARGS[@]}" 'httplib2==0.31.0' 'pyopenssl==23.2.0' 'cryptography==41.0.3'
 
 note_build_stage "build-prereq.sh complete"

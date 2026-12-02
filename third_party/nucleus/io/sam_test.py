@@ -27,29 +27,43 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 """Tests for third_party.nucleus.util.io."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import itertools
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
-
-import six
-
 from etils import epath
+
 from third_party.nucleus.io import sam
 from third_party.nucleus.io import tfrecord
+from third_party.nucleus.io.python import read_struct
 from third_party.nucleus.protos import reads_pb2
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.testing import test_utils
 from third_party.nucleus.util import ranges
 
 
+def _get_protos(read_structs):
+  protos = []
+  for rs in read_structs:
+    proto = reads_pb2.Read()
+    read_struct.ReadStructToProto(proto, rs)
+    protos.append(proto)
+  return protos
 class SamReaderTests(parameterized.TestCase):
   """Test the iteration functionality provided by io.SamReader."""
+
+  def test_parse_sam_header_sam(self):
+    sam_path = test_utils.genomics_core_testdata('test.sam')
+    header = sam.parse_sam_header(sam_path)
+    with sam.SamReader(sam_path) as reader:
+      self.assertEqual(header, reader.header)
+
+  def test_parse_sam_header_bam(self):
+    bam_path = test_utils.genomics_core_testdata('test.bam')
+    header = sam.parse_sam_header(bam_path)
+    with sam.SamReader(bam_path) as reader:
+      self.assertEqual(header, reader.header)
 
   def test_sam_iterate(self):
     reader = sam.SamReader(test_utils.genomics_core_testdata('test.sam'))
@@ -208,11 +222,10 @@ class SamReaderTests(parameterized.TestCase):
     for key, expected_values in expected_info.items():
       if not isinstance(expected_values, list):
         expected_values = [expected_values]
-      for actual_value, expected_value in zip(info_map[key].values,
-                                              expected_values):
+      for actual_value, expected_value in zip(info_map[key], expected_values):
         if isinstance(expected_value, float):
           self.assertAlmostEqual(actual_value.number_value, expected_value)
-        elif isinstance(expected_value, six.integer_types):
+        elif isinstance(expected_value, int):
           self.assertEqual(actual_value.int_value, expected_value)
         elif isinstance(expected_value, str):
           self.assertEqual(actual_value.string_value, expected_value)
@@ -244,7 +257,6 @@ class SamReaderTests(parameterized.TestCase):
       else:
         self.fail('Unexpected method ' + str(method))
       self.assertEqual(test_utils.iterable_len(reads_iter), expected_n_reads)
-
 
 # Note that CRAM version 2.1 files work with Nucleus but they cannot be used in
 # our test here because CRAM 2.1 embeds an exact path to the reference file
@@ -297,7 +309,6 @@ class CramReaderTests(parameterized.TestCase):
         with reader.query(ranges.parse_literal(interval)) as iterable:
           self.assertEqual(test_utils.iterable_len(iterable), n_expected)
 
-
 class ReadWriterTests(parameterized.TestCase):
   """Tests for sam.SamWriter."""
 
@@ -347,9 +358,13 @@ class ReadWriterTests(parameterized.TestCase):
     original_records = list(original_reader.iterate())
     with sam.SamWriter(output_path, header=original_reader.header) as writer:
       for record in original_records:
-        writer.write(record)
+        proto = reads_pb2.Read()
+        read_struct.ReadStructToProto(proto, record)
+        writer.write(proto)
     with sam.SamReader(output_path) as new_reader:
-      self.assertEqual(original_records, list(new_reader.iterate()))
+      self.assertEqual(
+          _get_protos(original_records), _get_protos(list(new_reader.iterate()))
+      )
 
   @parameterized.parameters(
       dict(
@@ -373,9 +388,13 @@ class ReadWriterTests(parameterized.TestCase):
         ref_path=writer_ref_path,
         embed_ref=has_embedded_ref) as writer:
       for record in original_records:
-        writer.write(record)
+        proto = reads_pb2.Read()
+        read_struct.ReadStructToProto(proto, record)
+        writer.write(proto)
     with sam.SamReader(output_path, ref_path=reader_ref_path) as new_reader:
-      self.assertEqual(original_records, list(new_reader.iterate()))
+      self.assertEqual(
+          _get_protos(original_records), _get_protos(list(new_reader.iterate()))
+      )
 
 
 if __name__ == '__main__':

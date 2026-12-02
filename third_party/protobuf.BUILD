@@ -871,6 +871,13 @@ cc_binary(
         "python/",
         "src/",
     ],
+    # On macOS, only export the Python module init functions. Otherwise dyld
+    # binds TensorFlow's Abseil calls to the copies in this module (which
+    # make_examples loads first), and TFLite conversion deadlocks.
+    linkopts = select({
+        "@org_tensorflow//tensorflow:macos": ["-Wl,-exported_symbol,_PyInit_*"],
+        "//conditions:default": [],
+    }),
     linkshared = 1,
     linkstatic = 1,
     tags = [

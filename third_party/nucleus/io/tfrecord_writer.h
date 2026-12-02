@@ -41,7 +41,7 @@
 
 namespace nucleus {
 
-// A class for writing TFRecord files, designed for easy CLIF-wrapping
+// A class for writing TFRecord files, designed for easy Python-wrapping
 // for Python.  Loosely based on tensorflow/python/lib/io/py_record_writer.h
 // An instance of this class is NOT safe for concurrent access by multiple
 // threads.

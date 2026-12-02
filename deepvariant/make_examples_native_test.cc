@@ -31,6 +31,7 @@
 
 #include "deepvariant/make_examples_native.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -38,7 +39,9 @@
 #include <utility>
 #include <vector>
 
+#include "deepvariant/pileup_image_native.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "deepvariant/protos/realigner.pb.h"
 #include "deepvariant/testing_utils.h"
 #include <gmock/gmock.h>
 #include <gmock/gmock-matchers.h>
@@ -47,20 +50,20 @@
 #include "tensorflow/core/platform/test.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/io/reference.h"
-#include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/protos/struct.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
-#include "third_party/nucleus/util/proto_ptr.h"
 
 namespace learning {
 namespace genomics {
 namespace deepvariant {
 
 using Variant = nucleus::genomics::v1::Variant;
-using Read = nucleus::genomics::v1::Read;
-using Range = nucleus::genomics::v1::Range;
+using Read = nucleus::ReadStruct;
+using Range = nucleus::RangeStruct;
 using VariantCall = nucleus::genomics::v1::VariantCall;
 using ::testing::UnorderedElementsAreArray;
 using ::testing::ValuesIn;
@@ -214,6 +217,48 @@ TEST_P(VariantLabelTest, VariantLabelTestCases) {
 
   EXPECT_EQ(variant_label.LabelForAltAlleles(param.alt_indices_set),
             param.expected_label);
+}
+
+TEST(ReadNonSkipOverlapLenTest, CountsOnlyNonSkipBasesInRegion) {
+  const nucleus::RangeStruct region("chr1", 100, 200);
+  // Fully inside the region.
+  EXPECT_EQ(ReadNonSkipOverlapLen(
+                MakeRead("chr1", 100, std::string(100, 'A'), {"100M"}, "r"),
+                region),
+            100);
+  // Deletions count; insertions and soft clips do not.
+  EXPECT_EQ(ReadNonSkipOverlapLen(
+                MakeRead("chr1", 90, std::string(30, 'A'),
+                         {"5S", "10M", "5D", "5I", "10M"}, "r"),
+                region),
+            15);
+  // Exons at [50, 100) and [150, 200): only the second exon is in the region.
+  EXPECT_EQ(ReadNonSkipOverlapLen(
+                MakeRead("chr1", 50, std::string(100, 'A'),
+                         {"50M", "50N", "50M"}, "r"),
+                region),
+            50);
+  // Exons at [50, 60) and [260, 270): the region is inside the intron.
+  EXPECT_EQ(ReadNonSkipOverlapLen(
+                MakeRead("chr1", 50, std::string(20, 'A'),
+                         {"10M", "200N", "10M"}, "r"),
+                region),
+            0);
+  // Different contig.
+  EXPECT_EQ(ReadNonSkipOverlapLen(
+                MakeRead("chr2", 100, std::string(100, 'A'), {"100M"}, "r"),
+                region),
+            0);
+}
+
+TEST(IsFallbackLabeledTest, ReadsBoolInfoField) {
+  Variant variant = MakeVariant("A", {"C"});
+  EXPECT_FALSE(IsFallbackLabeled(variant));
+  auto& field = (*variant.mutable_info())["FALLBACK_LABELED"];
+  field.add_values()->set_bool_value(false);
+  EXPECT_FALSE(IsFallbackLabeled(variant));
+  field.mutable_values(0)->set_bool_value(true);
+  EXPECT_TRUE(IsFallbackLabeled(variant));
 }
 
 // These unit tests were moved from variant_labeler_test.py. Not all of them
@@ -682,35 +727,22 @@ TEST(GetExamplesFilename, SingleSample) {
 }
 
 TEST(InMemoryReader, Sanity) {
-  std::vector<nucleus::ConstProtoPtr<Read>> input_read_ptrs({{
-      nucleus::ConstProtoPtr<Read>(
-          new Read(MakeRead("chr1", 100, "AACCTTGGAACCTTGG", {"16M"},
-                            "read_1"))),
-      nucleus::ConstProtoPtr<Read>(
-          new Read(MakeRead("chr1", 110, "AACCTTGGAACCTTGG", {"16M"},
-                            "read_2"))),
-      nucleus::ConstProtoPtr<Read>(
-          new Read(MakeRead("chr1", 120, "AACCTTGGAACCTTGG", {"16M"},
-                            "read_3"))),
-  }});
+  Read read1 = MakeRead("chr1", 100, "AACCTTGGAACCTTGG", {"16M"}, "read_1");
+  Read read2 = MakeRead("chr1", 110, "AACCTTGGAACCTTGG", {"16M"}, "read_2");
+  Read read3 = MakeRead("chr1", 120, "AACCTTGGAACCTTGG", {"16M"}, "read_3");
+  std::vector<const Read*> input_read_ptrs = {&read1, &read2, &read3};
 
   InMemoryReader reader(input_read_ptrs);
-  Range range;
-  range.set_start(110);
-  range.set_end(115);
-  range.set_reference_name("chr1");
+  Range range{"chr1", 110, 115};
   std::vector<const Read*> output_reads = reader.Query(range);
-  EXPECT_THAT(output_reads, UnorderedElementsAreArray({input_read_ptrs[0].p_,
-                                                       input_read_ptrs[1].p_}));
+  EXPECT_THAT(output_reads, UnorderedElementsAreArray(
+                                {input_read_ptrs[0], input_read_ptrs[1]}));
 
-  range.set_start(99);
-  range.set_end(100);
+  range.start = 99;
+  range.end = 100;
   output_reads = reader.Query(range);
   EXPECT_THAT(output_reads,
               UnorderedElementsAreArray(std::vector<const Read*>()));
-  for (nucleus::ConstProtoPtr<Read> read : input_read_ptrs) {
-    delete read.p_;
-  }
 }
 
 TEST(ExamplesGenerator, NeedAlignmentAltAlignedIndels) {
@@ -781,6 +813,116 @@ TEST(ExamplesGenerator, NeedAlignmentAltAlignedNone) {
       generator, MakeVariant("A", {"C", "AT"}, 10)));
 }
 
+// Alt-aligned images of a 2-alt candidate are the same whether the realigned
+// reads come from the per-candidate cache or are realigned for every alt
+// combination, and the cache holds one entry per alt allele.
+TEST(ExamplesGenerator, AltAlignedImagesAreIdenticalWithAndWithoutCache) {
+  MakeExamplesOptions options;
+  *options.mutable_pic_options() = MakeDefaultPileupImageOptions(
+      /*width=*/21, /*height=*/4, /*ref_band_height=*/1);
+  auto* channels = options.mutable_pic_options()->mutable_channels();
+  channels->Add("read_base");
+  channels->Add("base_quality");
+  channels->Add("mapping_quality");
+  options.mutable_pic_options()->set_num_channels(channels->size());
+  options.mutable_pic_options()->set_alt_aligned_pileup("diff_channels");
+  options.mutable_pic_options()->set_types_to_alt_align("all");
+  options.mutable_pic_options()->set_multi_allelic_mode(
+      deepvariant::PileupImageOptions::ADD_HET_ALT_IMAGES);
+  options.add_sample_options()->set_role("main_sample");
+  AlignerOptions* aln_config =
+      options.mutable_realigner_options()->mutable_aln_config();
+  aln_config->set_match(4);
+  aln_config->set_mismatch(6);
+  aln_config->set_gap_open(8);
+  aln_config->set_gap_extend(1);
+  aln_config->set_kmer_size(12);
+  aln_config->set_max_num_of_mismatches(2);
+  aln_config->set_realignment_similarity_threshold(0.5);
+  ExamplesGenerator generator(options, {{"main_sample", "name.tfrecord.gz"}},
+                              /*test_mode=*/true);
+
+  int kNum = 1;
+  std::vector<ContigInfo> contigs(kNum);
+  std::vector<ReferenceSequence> seqs(kNum);
+  CreateTestSeq("chr1", 0, 0, 43, "TTTTTTTTTTACGTACGTAAAAAAGTGTGATCCCCCCCCCCCC",
+                &contigs, &seqs);
+  ExamplesGeneratorPeer::SetRefReader(
+      generator,
+      std::move(
+          nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie()));
+
+  // SNP A>T and insertion A>AGG at position 20, giving the alt combinations
+  // {T}, {AGG} and {T, AGG}.
+  DeepVariantCall candidate =
+      MakeDeepVariantCall(MakeVariant("A", {"T", "AGG"}, 20));
+  // Reads cover chr1:8-35: two support the SNP, two the insertion, one is ref.
+  std::vector<Read> reads = {
+      MakeRead("chr1", 8, "TTACGTACGTAATAAAGTGTGATCCCC", {"27M"}, "snp_1"),
+      MakeRead("chr1", 8, "TTACGTACGTAATAAAGTGTGATCCCC", {"27M"}, "snp_2"),
+      MakeRead("chr1", 8, "TTACGTACGTAAAGGAAAGTGTGATCCCC", {"13M", "2I", "14M"},
+               "ins_1"),
+      MakeRead("chr1", 8, "TTACGTACGTAAAGGAAAGTGTGATCCCC", {"13M", "2I", "14M"},
+               "ins_2"),
+      MakeRead("chr1", 8, "TTACGTACGTAAAAAAGTGTGATCCCC", {"27M"}, "ref_1"),
+  };
+  std::vector<int64_t> original_start_positions(reads.size(), 8);
+  Range region{"chr1", 8, 35};
+  const std::vector<std::vector<std::string>> alt_combinations = {
+      {"T"}, {"AGG"}, {"T", "AGG"}};
+
+  // Builds the alt images of every alt combination with the given cache.
+  auto build_images = [&](ExamplesGenerator::RealignedReadsByAlt* cache) {
+    std::vector<std::vector<std::vector<std::unique_ptr<ImageRow>>>> images;
+    for (const auto& alt_combination : alt_combinations) {
+      ExamplesGenerator::RealignedReadsByAlt fresh_cache;
+      ExamplesGenerator::RealignedReadsByAlt& use_cache =
+          cache != nullptr ? *cache : fresh_cache;
+      std::vector<std::vector<std::unique_ptr<ImageRow>>> alt_images(2);
+      std::vector<int64_t> start_positions = original_start_positions;
+      ExamplesGeneratorPeer::CallCreateAltAlignedImages(
+          generator, candidate, alt_combination, reads, /*sample_order=*/0,
+          region, alt_images, /*mean_coverage=*/0.0, use_cache,
+          &start_positions);
+      if (cache == nullptr) {
+        // Without a shared cache, every alt of the combination is realigned.
+        EXPECT_EQ(fresh_cache.size(), alt_combination.size());
+      }
+      images.push_back(std::move(alt_images));
+    }
+    return images;
+  };
+
+  // Uncached: a fresh cache for every alt combination.
+  auto uncached = build_images(nullptr);
+  // Cached: one cache shared by all alt combinations of the candidate.
+  ExamplesGenerator::RealignedReadsByAlt shared_cache;
+  auto cached = build_images(&shared_cache);
+  EXPECT_EQ(shared_cache.size(), 2);
+  EXPECT_TRUE(shared_cache.contains("T"));
+  EXPECT_TRUE(shared_cache.contains("AGG"));
+
+  ASSERT_EQ(cached.size(), uncached.size());
+  for (size_t c = 0; c < alt_combinations.size(); ++c) {
+    ASSERT_EQ(cached[c].size(), 2);
+    for (size_t alt_image_num = 0; alt_image_num < 2; ++alt_image_num) {
+      const auto& cached_rows = cached[c][alt_image_num];
+      const auto& uncached_rows = uncached[c][alt_image_num];
+      // Every alt in the combination produces an image with read rows.
+      EXPECT_EQ(cached_rows.empty(),
+                alt_image_num >= alt_combinations[c].size());
+      ASSERT_EQ(cached_rows.size(), uncached_rows.size());
+      for (size_t r = 0; r < cached_rows.size(); ++r) {
+        if (cached_rows[r] == nullptr || uncached_rows[r] == nullptr) {
+          EXPECT_EQ(cached_rows[r], uncached_rows[r]);
+        } else {
+          EXPECT_TRUE(*cached_rows[r] == *uncached_rows[r]);
+        }
+      }
+    }
+  }
+}
+
 struct GetReferenceBasesForPileupTestData {
   int variant_start;
   std::string expected_reference_bases;
@@ -832,6 +974,26 @@ INSTANTIATE_TEST_SUITE_P(
             .expected_reference_bases = "GGGGGGATGGGGGTGNNNNNN",
         },
     })));
+
+TEST(InMemoryReaderTest, ExcludesReadsOverlappingOnlyViaSkip) {
+  Read unspliced =
+      MakeRead("chr1", 10, std::string(30, 'A'), {"30M"}, "unspliced");
+  Read spliced = MakeRead("chr1", 10, std::string(20, 'A'),
+                          {"10M", "100N", "10M"}, "spliced");
+  std::vector<const Read*> input_read_ptrs = {&unspliced, &spliced};
+  InMemoryReader reader(input_read_ptrs);
+
+  // Both reads overlap Exon 1 [12, 18).
+  EXPECT_THAT(reader.Query(Range{"chr1", 12, 18}),
+              testing::ElementsAre(&unspliced, &spliced));
+
+  // Query [50, 60) falls inside the 100N intron [20, 120) of `spliced`.
+  EXPECT_TRUE(reader.Query(Range{"chr1", 50, 60}).empty());
+
+  // Query [122, 128) overlaps Exon 2 [120, 130) of `spliced`.
+  EXPECT_THAT(reader.Query(Range{"chr1", 122, 128}),
+              testing::ElementsAre(&spliced));
+}
 
 }  // namespace deepvariant
 }  // namespace genomics

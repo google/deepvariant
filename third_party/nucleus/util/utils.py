@@ -27,16 +27,11 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 """Utility functions for working with reads."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 import numpy as np
 
 from third_party.nucleus.protos import range_pb2
+from third_party.nucleus.util import ranges
 from third_party.nucleus.util.python import utils as utils_cpp
-
 
 def read_overlaps_region(read, region):
   """Returns True if read overlaps read.
@@ -58,24 +53,27 @@ def read_overlaps_region(read, region):
   return utils_cpp.read_overlaps_region(read, region)
 
 
-def read_range(read):
-  """Creates a Range proto from the alignment of Read.
+def read_range(read, as_struct=True):
+  """Creates a Range proto or RangeStruct from the alignment of Read.
 
   Args:
     read: nucleus.genomics.v1.Read. The read to calculate the range for.
+    as_struct: bool. If True (default), returns nucleus.RangeStruct. If False,
+      returns a nucleus.genomics.v1.Range proto.
 
   Returns:
-    A nucleus.genomics.v1.Range for read.
+    A nucleus.RangeStruct or nucleus.genomics.v1.Range for read.
   """
   range_pb = range_pb2.Range()
   utils_cpp.read_range(read, range_pb)
+  if as_struct:
+    return ranges.range_to_struct(range_pb)
   return range_pb
 
 
 def read_end(read):
   """Returns the read start + alignment length for Read read."""
   return read_range(read).end
-
 
 def reservoir_sample(iterable, k, random=None):
   """Samples k elements with uniform probability from an iterable.

@@ -47,17 +47,18 @@
 #include <gmock/gmock-more-matchers.h>
 
 #include "tensorflow/core/platform/test.h"
+#include "absl/container/btree_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/position.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
 
 namespace learning {
 namespace genomics {
 namespace deepvariant {
 
-using Read = nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 
 struct GetSampleAltAlignedPileupTestData {
   std::string test_name;
@@ -246,10 +247,15 @@ TEST_P(BuildPileupForOneSampleTest, BuildPileupForOneSampleTestCases) {
           SampleOptions(),
           0.0, nullptr, {});
   // Convert to a vector of ImageRow to make it easier to compare with the
-  // expected image rows.
+  // expected image rows. Empty rows are represented as nullptr in image_rows.
   std::vector<ImageRow> image_rows_vec;
   for (const std::unique_ptr<ImageRow>& image_row : image_rows) {
-    image_rows_vec.push_back(*image_row);
+    if (image_row != nullptr) {
+      image_rows_vec.push_back(*image_row);
+    } else {
+      image_rows_vec.emplace_back(pileup_image_options.width(),
+                                  pileup_image_options.num_channels());
+    }
   }
 
   // Output image rows in human readable format. This is useful for debugging
@@ -422,6 +428,12 @@ std::vector<unsigned char> ConcatExpectedPileupImages(
     std::copy(row.begin(), row.end(), std::back_inserter(concatenated_vector));
   }
   return concatenated_vector;
+}
+
+// Alt channel index for the FillPileupArrayTest images, where channel 5 plays
+// base_differs_from_ref and channel 0 plays read_base.
+int DefaultAltChannelIndex(AltAlignedPileup alt_aligned_pileup) {
+  return alt_aligned_pileup == AltAlignedPileup::kDiffChannels ? 5 : 0;
 }
 
 struct FillPileupArrayTestData {
@@ -612,11 +624,71 @@ TEST_P(FillPileupArrayTest, FillPileupArrayTestCases) {
   int size = input.size() * param.expected_num_rows * width *
              param.expected_num_channels;
   std::vector<unsigned char> pileup_image(size, 0);
-  FillPileupArray(input, alt_rows, param.alt_aligned_pileup, &pileup_image,
-                  size, 0, param.alt_image_row_indices);
+  FillPileupArray(input, alt_rows, param.alt_aligned_pileup,
+                  DefaultAltChannelIndex(param.alt_aligned_pileup),
+                  &pileup_image, size, 0, param.alt_image_row_indices);
   std::vector<unsigned char> expected_pilup_image = ConcatExpectedPileupImages(
       param.expected_pileup_images, expected_pileup_image_by_name);
   EXPECT_THAT(pileup_image, testing::ElementsAreArray(expected_pilup_image));
+}
+
+TEST_P(FillPileupArrayTest, NullptrRowsMatchZeroAllocatedRows) {
+  int num_channels = 7;
+  int width = 5;
+  auto make_populated_row = [&](unsigned char base_val) {
+    return MakeImageRow({std::vector<unsigned char>(width, base_val),
+                         std::vector<unsigned char>(width, base_val + 10),
+                         std::vector<unsigned char>(width, base_val + 20),
+                         std::vector<unsigned char>(width, base_val + 30),
+                         std::vector<unsigned char>(width, base_val + 40),
+                         std::vector<unsigned char>(width, base_val + 50),
+                         std::vector<unsigned char>(width, base_val + 60)},
+                        width, num_channels);
+  };
+
+  // Construct inputs where some rows are empty in ref, some in alt0, some in
+  // alt1, and the final row is empty in all three.
+  std::vector<std::unique_ptr<ImageRow>> input_with_nulls;
+  input_with_nulls.push_back(make_populated_row(11));
+  input_with_nulls.push_back(nullptr);
+  input_with_nulls.push_back(nullptr);
+
+  std::vector<std::vector<std::unique_ptr<ImageRow>>> alt_with_nulls(2);
+  alt_with_nulls[0].push_back(make_populated_row(6));
+  alt_with_nulls[0].push_back(make_populated_row(7));
+  alt_with_nulls[0].push_back(nullptr);
+  alt_with_nulls[1].push_back(make_populated_row(16));
+  alt_with_nulls[1].push_back(nullptr);
+  alt_with_nulls[1].push_back(nullptr);
+
+  std::vector<std::unique_ptr<ImageRow>> input_with_zeros;
+  input_with_zeros.push_back(make_populated_row(11));
+  input_with_zeros.push_back(std::make_unique<ImageRow>(width, num_channels));
+  input_with_zeros.push_back(std::make_unique<ImageRow>(width, num_channels));
+
+  std::vector<std::vector<std::unique_ptr<ImageRow>>> alt_with_zeros(2);
+  alt_with_zeros[0].push_back(make_populated_row(6));
+  alt_with_zeros[0].push_back(make_populated_row(7));
+  alt_with_zeros[0].push_back(std::make_unique<ImageRow>(width, num_channels));
+  alt_with_zeros[1].push_back(make_populated_row(16));
+  alt_with_zeros[1].push_back(std::make_unique<ImageRow>(width, num_channels));
+  alt_with_zeros[1].push_back(std::make_unique<ImageRow>(width, num_channels));
+
+  const FillPileupArrayTestData& param = GetParam();
+  int size = input_with_nulls.size() * param.expected_num_rows * width *
+             param.expected_num_channels;
+  // Pre-fill with non-zero bytes to verify nullptr rows are explicitly zeroed.
+  std::vector<unsigned char> actual_image(size, 255);
+  std::vector<unsigned char> expected_image(size, 255);
+  const int alt_channel_index =
+      DefaultAltChannelIndex(param.alt_aligned_pileup);
+  FillPileupArray(input_with_nulls, alt_with_nulls, param.alt_aligned_pileup,
+                  alt_channel_index, &actual_image, size, 0,
+                  param.alt_image_row_indices);
+  FillPileupArray(input_with_zeros, alt_with_zeros, param.alt_aligned_pileup,
+                  alt_channel_index, &expected_image, size, 0,
+                  param.alt_image_row_indices);
+  EXPECT_THAT(actual_image, testing::ElementsAreArray(expected_image));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -868,6 +940,77 @@ TEST_P(FillPileupArrayBySampleTest, FillPileupArrayBySampleTestCases) {
   EXPECT_THAT(pileup_image, testing::ElementsAreArray(expected_pilup_image));
 }
 
+MakeExamplesOptions MakeAltAlignedOptions(
+    const std::string& alt_aligned_pileup,
+    absl::Span<const std::string> channels) {
+  MakeExamplesOptions options;
+  options.mutable_pic_options()->set_alt_aligned_pileup(alt_aligned_pileup);
+  for (const std::string& channel : channels) {
+    options.mutable_pic_options()->add_channels(channel);
+  }
+  return options;
+}
+
+TEST(GetAltAlignedChannelIndexTest, FindsChannelInChannelList) {
+  const std::vector<std::string> default_channels = {
+      "read_base", "base_quality",          "mapping_quality",
+      "strand",    "read_supports_variant", "base_differs_from_ref"};
+  const std::vector<std::string> no_base_quality = {
+      "read_base", "mapping_quality", "strand", "read_supports_variant",
+      "base_differs_from_ref"};
+  EXPECT_EQ(GetAltAlignedChannelIndex(
+                MakeAltAlignedOptions("diff_channels", default_channels)),
+            5);
+  EXPECT_EQ(GetAltAlignedChannelIndex(
+                MakeAltAlignedOptions("diff_channels", no_base_quality)),
+            4);
+  EXPECT_EQ(GetAltAlignedChannelIndex(
+                MakeAltAlignedOptions("base_channels", no_base_quality)),
+            0);
+  EXPECT_EQ(
+      GetAltAlignedChannelIndex(MakeAltAlignedOptions("rows", no_base_quality)),
+      -1);
+  // *_alternate_allele_* names have no ImageRow channel and are skipped.
+  EXPECT_EQ(GetAltAlignedChannelIndex(MakeAltAlignedOptions(
+                "diff_channels", {"diff_channels_alternate_allele_1",
+                                  "diff_channels_alternate_allele_2",
+                                  "read_base", "base_differs_from_ref"})),
+            1);
+  EXPECT_DEATH(GetAltAlignedChannelIndex(
+                   MakeAltAlignedOptions("diff_channels", {"read_base"})),
+               "needs the base_differs_from_ref channel");
+}
+
+// With base_quality left out, base_differs_from_ref is channel 1 of 2. The
+// alt-aligned channels must be read from it (40 and 60), not from channel 5.
+TEST(FillPileupArrayBySampleTest, DiffChannelsWithoutBaseQuality) {
+  const int width = 2;
+  const int num_channels = 2;
+  MakeExamplesOptions options = MakeAltAlignedOptions(
+      "diff_channels",
+      {"read_base", "base_differs_from_ref", "diff_channels_alternate_allele_1",
+       "diff_channels_alternate_allele_2"});
+  options.mutable_pic_options()->set_width(width);
+  options.add_sample_options()->set_pileup_height(1);
+
+  std::vector<std::vector<std::unique_ptr<ImageRow>>> image_per_sample(1);
+  image_per_sample[0].push_back(
+      MakeImageRow({{10, 10}, {20, 20}}, width, num_channels));
+  std::vector<std::vector<std::vector<std::unique_ptr<ImageRow>>>>
+      alt_image_per_sample(1);
+  alt_image_per_sample[0].resize(2);
+  alt_image_per_sample[0][0].push_back(
+      MakeImageRow({{30, 30}, {40, 40}}, width, num_channels));
+  alt_image_per_sample[0][1].push_back(
+      MakeImageRow({{50, 50}, {60, 60}}, width, num_channels));
+
+  std::vector<unsigned char> pileup_image(width * (num_channels + 2), 0);
+  FillPileupArrayBySample(image_per_sample, alt_image_per_sample, options,
+                          {"A"}, &pileup_image, pileup_image.size());
+  EXPECT_THAT(pileup_image,
+              testing::ElementsAre(10, 20, 40, 60, 10, 20, 40, 60));
+}
+
 // Test fixture for testing pileup image sorting logic.
 class PileupImageSortingTest : public ::testing::Test {
  protected:
@@ -950,21 +1093,139 @@ TEST_F(PileupImageSortingTest, SortsByHaplotypeThenAlleleSupport) {
       call, ref_bases, *read, image_start_pos, {"G", "T"}, {}));
   }
 
-  // Add empty rows to match the behavior of BuildPileupForOneSample
-  int empty_rows_to_add =
-      sample_options_.pileup_height() - expected_image_rows.size();
-  for (int i = 0; i < empty_rows_to_add; ++i) {
-    expected_image_rows.push_back(
-        std::make_unique<ImageRow>(options_.width(), options_.num_channels()));
-  }
+  // Remaining empty rows up to pileup_height are nullptr.
+  expected_image_rows.resize(sample_options_.pileup_height());
 
   // Verify that the generated image rows match the expected rows in order.
   ASSERT_EQ(image_rows.size(), expected_image_rows.size());
   for (size_t i = 0; i < image_rows.size(); ++i) {
-    ASSERT_NE(image_rows[i], nullptr);
-    ASSERT_NE(expected_image_rows[i], nullptr);
-    EXPECT_EQ(*image_rows[i], *expected_image_rows[i])
-        << "Mismatch at image row " << i;
+    if (expected_image_rows[i] == nullptr) {
+      EXPECT_EQ(image_rows[i], nullptr)
+          << "Expected nullptr at image row " << i;
+    } else {
+      ASSERT_NE(image_rows[i], nullptr);
+      EXPECT_EQ(*image_rows[i], *expected_image_rows[i])
+          << "Mismatch at image row " << i;
+    }
+  }
+}
+
+TEST(PileupImageEmptyAndCoverageRowsTest,
+     AllocatesMeanCoverageRowsAndNonNullFirstRow) {
+  PileupImageOptions options = MakeDefaultPileupImageOptions(
+      /*width=*/5, /*height=*/6, /*ref_band_height=*/0);
+  options.mutable_channels()->Add("read_base");
+  options.mutable_channels()->Add("mean_coverage");
+  options.set_num_channels(options.channels_size());
+
+  SampleOptions sample_options;
+  sample_options.set_pileup_height(6);
+
+  PileupImageEncoderNative encoder(options);
+  DeepVariantCall call = MakeDeepVariantCall(MakeVariant("A", {"G"}, 2));
+
+  // With mean_coverage=0 and reference_band_height=0, rows[0] is still
+  // allocated while rows[1..5] remain nullptr.
+  std::vector<std::unique_ptr<ImageRow>> zero_cov_rows =
+      encoder.BuildPileupForOneSample(call, "ACGTA", {}, 0, {"G"},
+                                      sample_options, 0.0, nullptr, {});
+  ASSERT_EQ(zero_cov_rows.size(), 6);
+  EXPECT_NE(zero_cov_rows[0], nullptr);
+  for (size_t i = 1; i < zero_cov_rows.size(); ++i) {
+    EXPECT_EQ(zero_cov_rows[i], nullptr);
+  }
+
+  // With mean_coverage=3, rows[0..2] are allocated for the mean_coverage
+  // channel while rows[3..5] remain nullptr.
+  std::vector<std::unique_ptr<ImageRow>> cov_rows =
+      encoder.BuildPileupForOneSample(call, "ACGTA", {}, 0, {"G"},
+                                      sample_options, 3.0, nullptr, {});
+  ASSERT_EQ(cov_rows.size(), 6);
+  for (size_t i = 0; i < 3; ++i) {
+    ASSERT_NE(cov_rows[i], nullptr);
+    EXPECT_THAT(cov_rows[i]->channel_data[1], testing::Each(200));
+  }
+  for (size_t i = 3; i < cov_rows.size(); ++i) {
+    EXPECT_EQ(cov_rows[i], nullptr);
+  }
+
+  // Empty image vector returns buffer_pos unchanged.
+  std::vector<std::unique_ptr<ImageRow>> empty_image;
+  std::vector<std::vector<std::unique_ptr<ImageRow>>> empty_alt;
+  std::vector<unsigned char> buf(10, 0);
+  EXPECT_EQ(FillPileupArray(empty_image, empty_alt, AltAlignedPileup::kNone,
+                            /*alt_channel_index=*/-1, &buf, buf.size(),
+                            /*buffer_pos=*/4),
+            4);
+}
+
+// Helper function to create a DeepVariantCall object with specific allele
+// support This is useful for controlling the input to
+// GetReadIndicesAllelePartition.
+DeepVariantCall MakeDvCallWithAlleleSupport(
+    absl::Span<const std::pair<std::string, std::vector<std::string>>>
+        allele_supports_info) {
+  DeepVariantCall dv_call;
+  for (const auto& allele_info : allele_supports_info) {
+    const std::string& allele = allele_info.first;
+    const std::vector<std::string>& read_names_for_allele = allele_info.second;
+    for (const std::string& read_name : read_names_for_allele) {
+      (*dv_call.mutable_allele_support())[allele].add_read_names(read_name);
+    }
+  }
+  return dv_call;
+}
+
+// Helper function to create a vector of Read pointers with specified names
+// This is needed as input to GetReadIndicesAllelePartition.
+std::vector<const Read*> CreateReadPtrs(
+    absl::Span<const std::string> read_fragment_names_with_numbers,
+    std::vector<Read>* read_storage) {  // read_storage owns the Read objects
+  read_storage->clear();
+  read_storage->reserve(read_fragment_names_with_numbers.size());
+  std::vector<const Read*> read_ptrs;
+  for (const std::string& full_name : read_fragment_names_with_numbers) {
+    // GetReadIndicesAllelePartition only need fragment_name and read_number
+    // for the key generation.
+    size_t slash_pos = full_name.find('/');
+    std::string fragment_name = full_name.substr(0, slash_pos);
+    int read_number = 0;
+    if (slash_pos != std::string::npos) {
+      read_number = std::stoi(full_name.substr(slash_pos + 1));
+    }
+
+    read_storage->emplace_back();  // Add a new Read to storage
+    Read& current_read = read_storage->back();
+    current_read.fragment_name = fragment_name;
+    current_read.read_number = read_number;
+    // Add other minimal fields if MakeRead or the function relies on them.
+    // Position is not necessary for the test; set to 0.
+    current_read.alignment.position.position = 0;
+    read_ptrs.push_back(&current_read);
+  }
+  return read_ptrs;
+}
+
+TEST(GetReadIndicesAllelePartitionTest,
+     ReadSupportingTwoAllelesIsDeterministic) {
+  // "shared/0" is in both alleles (e.g. the same read name in two samples).
+  // Proto map iteration order depends on the map's address, so copies of
+  // dv_call can iterate allele_support in different orders.
+  const DeepVariantCall dv_call = MakeDvCallWithAlleleSupport({
+      {"G", {"shared/0", "readG/0"}},
+      {"C", {"shared/0", "readC/0"}},
+  });
+  std::vector<Read> read_objects_storage;
+  std::vector<const Read*> reads = CreateReadPtrs(
+      {"shared/0", "readG/0", "readC/0", "readRef/0"}, &read_objects_storage);
+
+  // Alleles are visited in sorted key order, so "C" claims "shared/0".
+  const absl::btree_set<absl::btree_set<int>> expected = {{0, 2}, {1}, {3}};
+  std::vector<std::unique_ptr<DeepVariantCall>> copies;
+  for (int i = 0; i < 100; ++i) {
+    copies.push_back(std::make_unique<DeepVariantCall>(dv_call));
+    EXPECT_EQ(GetReadIndicesAllelePartition(*copies.back(), reads), expected)
+        << "copy " << i;
   }
 }
 

@@ -96,25 +96,31 @@ _SAMPLE_NAME_NORMAL = flags.DEFINE_string(
         ' from the header information from --reads_normal.'
     ),
 )
-_DOWNSAMPLE_FRACTION_TUMOR = flags.DEFINE_float(
+make_examples_options.define_downsample_fraction_flag(
     'downsample_fraction_tumor',
     NO_DOWNSAMPLING,
     'If not '
     + str(NO_DOWNSAMPLING)
-    + ' must be a value between 0.0 and 1.0. '
-    'Reads will be kept (randomly) with a probability of downsample_fraction '
-    'from the input tumor sample BAM. This argument makes it easy to create '
-    'examples as though the input BAM had less coverage.',
+    + ' must be a value between 0.0 and 1.0 or a uniform distribution '
+    'U(min, max) with 0.0 < min <= max <= 1.0. '
+    'Reads will be kept (randomly) with a probability of '
+    'downsample_fraction from the input tumor sample BAM (drawn per region '
+    'when U(min, max) is specified). Reads spanning a region boundary are '
+    'sampled independently in each region. This argument makes it easy to '
+    'create examples as though the input BAM had less coverage.',
 )
-_DOWNSAMPLE_FRACTION_NORMAL = flags.DEFINE_float(
+make_examples_options.define_downsample_fraction_flag(
     'downsample_fraction_normal',
     NO_DOWNSAMPLING,
     'If not '
     + str(NO_DOWNSAMPLING)
-    + ' must be a value between 0.0 and 1.0. '
-    'Reads will be kept (randomly) with a probability of downsample_fraction '
-    'from the input normal matched BAMs. This argument makes it easy to create '
-    'examples as though the input BAMs had less coverage.',
+    + ' must be a value between 0.0 and 1.0 or a uniform distribution '
+    'U(min, max) with 0.0 < min <= max <= 1.0. '
+    'Reads will be kept (randomly) with a probability of '
+    'downsample_fraction from the input normal matched BAMs (drawn per '
+    'region when U(min, max) is specified). Reads spanning a region boundary '
+    'are sampled independently in each region. This argument makes it easy to '
+    'create examples as though the input BAMs had less coverage.',
 )
 _PILEUP_IMAGE_HEIGHT_TUMOR = flags.DEFINE_integer(
     'pileup_image_height_tumor',
@@ -142,6 +148,15 @@ _TRAINED_SMALL_MODEL_PATH = flags.DEFINE_string(
     '',
     'Path to a small model checkpoint directory.',
 )
+_PHASE_TUMOR_READS = flags.DEFINE_bool(
+    'phase_tumor_reads',
+    False,
+    'If True, phase reads for the tumor sample only. Normal reads will not '
+    'be phased. This implicitly enables --phase_reads and '
+    '--track_ref_reads. Cannot be used together with --phase_reads. '
+    'If you want to phase both tumor and normal reads, '
+    'use --phase_reads instead.',
+)
 
 # Change any flag defaults that differ for DeepSomatic.
 # I'm setting this to float('inf') because we don't want to include any
@@ -153,6 +168,12 @@ def tumor_normal_samples_from_flags(flags_obj):
   """Collects sample-related options into a list of samples."""
   samples_in_order = []
 
+  # Structural per-sample defaults for tumor/normal samples. These define
+  # invariant behavior for DeepSomatic (e.g. skip_output_generation for
+  # normal, non-uniform downsampling for tumor) and are not user-configurable.
+  # User-tunable per-sample options (e.g. sort_by_alt_allele_support) are
+  # handled separately via --per_sample_overrides; see
+  # SUPPORTED_PER_SAMPLE_OVERRIDES in make_examples_options.py.
   def setup_sample(role):
     pileup_height = (
         flags_obj.pileup_image_height_tumor
@@ -200,6 +221,8 @@ def tumor_normal_samples_from_flags(flags_obj):
         sample_options.order.extend([0])
     else:
       sample_options.use_non_uniform_downsampling = False
+      if flags_obj.phase_tumor_reads:
+        sample_options.skip_phasing = True
 
     downsample_fraction = (
         flags_obj.downsample_fraction_tumor
@@ -207,7 +230,9 @@ def tumor_normal_samples_from_flags(flags_obj):
         else flags_obj.downsample_fraction_normal
     )
     if downsample_fraction != NO_DOWNSAMPLING:
-      sample_options.downsample_fraction = downsample_fraction
+      make_examples_options.apply_downsample_fraction_to_sample_options(
+          sample_options, downsample_fraction
+      )
     samples_in_order.append(sample_options)
 
   if flags_obj.reads_normal:
@@ -260,11 +285,26 @@ def default_options(main_sample_index, add_flags=True, flags_obj=None):
   else:
     options.bam_fname = os.path.basename(flags_obj.reads_tumor)
 
+  if flags_obj.phase_tumor_reads:
+    options.phase_reads = True
+    options.allele_counter_options.track_ref_reads = True
+    for sample_options in options.sample_options:
+      if sample_options.role == 'tumor':
+        sample_options.variant_caller_options.track_ref_reads = True
+
   return options
 
 
 def check_options_are_valid(options, main_sample_index):
   """Checks that all the options chosen make sense together."""
+
+  if _PHASE_TUMOR_READS.value and FLAGS['phase_reads'].value:
+    errors.log_and_raise(
+        'Cannot use both --phase_reads and --phase_tumor_reads at the same '
+        'time. Use --phase_reads to phase all samples, or '
+        '--phase_tumor_reads to phase only the tumor sample.',
+        errors.CommandLineError,
+    )
 
   # Check for general flags (shared for DeepVariant and DeepTrio).
   make_examples_options.check_options_are_valid(
@@ -331,9 +371,9 @@ def main(argv=()):
 
 if __name__ == '__main__':
   flags.mark_flags_as_required([
-      'examples',
       'mode',
       'reads_tumor',
       'ref',
   ])
+  make_examples_options.register_examples_or_candidates_tsv_validator(FLAGS)
   app.run(main)

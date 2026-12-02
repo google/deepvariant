@@ -38,9 +38,9 @@ completely phased. Without phasing inormation, this script will not be able
 to normalize the alleles correctly.
 
 Example usage:
-blaze run -c opt //learning/genomics/deepvariant/opensource_only/tools:preprocess_truth -- \
---truth_vcf /data/kishwar/program_outputs/Q100_truth/update_20250117/GRCh38_HG2-T2TQ100-V1.1_smvar_dipcall-z2k.intersected.vcf.gz \
---output_vcf /data/kishwar/program_outputs/Q100_truth/update_20250117/GRCh38_HG2-T2TQ100-V1.1_smvar.star_normalized.vcf.gz \
+bazel run -c opt //tools:preprocess_truth -- \
+--truth_vcf /path/to/HG002_GRCh38_v5.0q_smvar.intersected.vcf.gz \
+--output_vcf /path/to/HG002_GRCh38_v5.0q_smvar.normalized.vcf.gz \
 --logtostderr
 """
 
@@ -176,7 +176,7 @@ def resolve_overlapping_variants(input_vcf: str, output_vcf: str) -> None:
         and rec.contig not in ['chrX', 'chrY']
     ):
       current_group.append(rec)
-      last_pos = max(last_pos, rec.stop)
+      last_pos = max(last_pos, rec.stop)  # pyrefly: ignore[bad-specialization]
     else:
       grouped_variants.append(current_group)
       current_group = [rec]
@@ -219,7 +219,7 @@ def resolve_overlapping_variants(input_vcf: str, output_vcf: str) -> None:
 def main(argv: Sequence[str]) -> None:
   del argv
   logging.info('Truth VCF: %s', _TRUTH_VCF.value)
-  resolve_overlapping_variants(_TRUTH_VCF.value, _OUTPUT_VCF.value)
+  resolve_overlapping_variants(_TRUTH_VCF.value, _OUTPUT_VCF.value)  # pyrefly: ignore[bad-argument-type]
 
 
 if __name__ == '__main__':

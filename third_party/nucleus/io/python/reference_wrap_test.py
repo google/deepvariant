@@ -26,20 +26,15 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for GenomeReference CLIF python wrappers."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+"""Tests for GenomeReference python wrappers."""
 from absl.testing import absltest
 from absl.testing import parameterized
 
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.io.python import reference
 from third_party.nucleus.protos import fasta_pb2
 from third_party.nucleus.testing import test_utils
 from third_party.nucleus.util import ranges
-
 
 class WrapReferenceTest(parameterized.TestCase):
 
@@ -56,10 +51,19 @@ class WrapReferenceTest(parameterized.TestCase):
       self.assertEqual(ref.contig_names, chr_names)
       self.assertEqual(
           ref.bases(ranges.make_range('chrM', 22, 27)), expected_bases)
+      self.assertEqual(
+          ref.bases(range_struct.RangeStruct('chrM', 22, 27)), expected_bases
+      )
 
       self.assertTrue(ref.is_valid_interval(ranges.make_range('chrM', 1, 10)))
+      self.assertTrue(
+          ref.is_valid_interval(range_struct.RangeStruct('chrM', 1, 10))
+      )
       self.assertFalse(
           ref.is_valid_interval(ranges.make_range('chrM', 1, 100000)))
+      self.assertFalse(
+          ref.is_valid_interval(range_struct.RangeStruct('chrM', 1, 100000))
+      )
 
       self.assertLen(ref.contigs, 3)
       self.assertEqual([c.name for c in ref.contigs], chr_names)
@@ -93,7 +97,6 @@ class WrapReferenceTest(parameterized.TestCase):
     ):
       reference.IndexedFastaReader.from_file(fasta, fai,
                                              fasta_pb2.FastaReaderOptions())
-
 
 if __name__ == '__main__':
   absltest.main()

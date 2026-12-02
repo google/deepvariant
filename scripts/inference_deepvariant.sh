@@ -62,7 +62,7 @@ Flags:
 --report_title Optional title for reports (VCF stats report and make_examples runtime report).
 
 --main_binary_name (run_deepvariant|run_pangenome_aware_deepvariant)  Default is run_deepvariant. If using the pangenome-aware DeepVariant Docker image, use run_pangenome_aware_deepvariant.
---pangenome Only required when --main_binary_name is run_pangenome_aware_deepvariant. Path to the pangenome BAM file.
+--pangenome Only required when --main_binary_name is run_pangenome_aware_deepvariant. Path to the pangenome GBZ (.gbz) or GBZ-base SQLite database (.gbz.db or .db) file.
 
 If model_preset is not specified, the below flags are required:
 --model_type Type of DeepVariant model to run (WGS, WES, PACBIO, ONT_R104, HYBRID_PACBIO_ILLUMINA)
@@ -336,10 +336,9 @@ elif [[ "${MODEL_PRESET}" = "PACBIO_T2T" ]]; then
   BASE="${HOME}/pacbio-case-study"
 
   REF="${REF:=${GCS_DATA_DIR}/case-study-testdata/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna}"
-  # TODO: If we want to externalize this, we need to use a public BAM.
-  BAM="${BAM:=gs://brain-genomics/awcarroll/pacbio_training_2024/kudu/aligned.sorted.hg002.m84034_240730_194815_s1.hifi_reads.ccs.bam}"
-  TRUTH_VCF="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.20250117.vcf.gz"
-  TRUTH_BED="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.benchmark.bed"
+  BAM="${BAM:=gs://brain-genomics-public/publications/chang2025_long_read_giraffe/aligned.sorted.hg002.m84034_240730_194815_s1.hifi_reads.ccs.bam}"
+  TRUTH_VCF="${TRUTH_VCF:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.benchmark.bed}"
 elif [[ "${MODEL_PRESET}" = "ONT_R104" ]]; then
   MODEL_TYPE="ONT_R104"
   BASE="${HOME}/ont-case-study"
@@ -360,8 +359,8 @@ elif [[ "${MODEL_PRESET}" = "ONT_R104_T2T" ]]; then
       BAM="gs://deepvariant/ont-case-study-testdata/HG002_R104_sup_merged.50x.bam"
     fi
   fi
-  TRUTH_VCF="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.20250117.vcf.gz"
-  TRUTH_BED="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.benchmark.bed"
+  TRUTH_VCF="${TRUTH_VCF:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.benchmark.bed}"
 elif [[ "${MODEL_PRESET}" = "WGS" ]]; then
   MODEL_TYPE="WGS"
   BASE="${HOME}/wgs-case-study"
@@ -380,8 +379,8 @@ elif [[ "${MODEL_PRESET}" = "WGS_T2T" ]]; then
   BASE="${HOME}/wgs-case-study"
 
   REF="${REF:=${GCS_DATA_DIR}/case-study-testdata/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna}"
-  TRUTH_VCF="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.20250117.vcf.gz"
-  TRUTH_BED="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.benchmark.bed"
+  TRUTH_VCF="${TRUTH_VCF:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.benchmark.bed}"
   if [[ "${MAIN_BINARY_NAME}" = "run_pangenome_aware_deepvariant" ]]; then
     echo "Use VG BAM for pangenome-aware DeepVariant."
     BAM="${BAM:=gs://deepvariant/vg-case-study/HG002.novaseq.pcr-free.35x.vg-1.55.0.bam}"
@@ -403,8 +402,8 @@ elif [[ "${MODEL_PRESET}" = "WES_T2T" ]]; then
 
   REF="${REF:=${GCS_DATA_DIR}/case-study-testdata/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna}"
   BAM="${BAM:=${GCS_DATA_DIR}/exome-case-study-testdata/HG002.novaseq.wes_idt.100x.dedup.bam}"
-  TRUTH_VCF="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.20250117.vcf.gz"
-  TRUTH_BED="gs://deepvariant/case-study-testdata/GRCh38_HG2-T2TQ100-V1.1_smvar.benchmark.bed"
+  TRUTH_VCF="${TRUTH_VCF:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.benchmark.bed}"
   CAPTURE_BED="${CAPTURE_BED:=${GCS_DATA_DIR}/exome-case-study-testdata/idt_capture_novogene.grch38.bed}"
 elif [[ "${MODEL_PRESET}" = "HYBRID_PACBIO_ILLUMINA" ]]; then
   MODEL_TYPE="HYBRID_PACBIO_ILLUMINA"
@@ -527,7 +526,7 @@ function copy_gs_or_http_file() {
       fi
     elif [[ "$trimmed_file" == gs://* ]]; then
       status=0
-      run --skip-dry-run-print gsutil -q stat "$trimmed_file" || status=1
+      run --skip-dry-run-print gcloud storage objects list --stat "$trimmed_file" || status=1
       if [[ $status == 0 ]]; then
         run echo "Copying from \"$trimmed_file\" to \"$2\""
         # Skip the file if it exists.
@@ -743,14 +742,14 @@ function process_file_list() {
 function setup_args() {
   if [[ -n "${PANGENOME}" ]]; then
     run echo "Copy from gs:// path ${PANGENOME} to ${INPUT_DIR}/"
-    run gcloud storage cp -R "${PANGENOME}*" "${INPUT_DIR}"/
+    run gcloud storage cp -R "${PANGENOME}" "${INPUT_DIR}"/
     extra_args+=( --pangenome "/input/$(basename "$PANGENOME")")
   fi
   if [[ -n "${CUSTOMIZED_MODEL}" ]]; then
     run echo "Copy from gs:// path ${CUSTOMIZED_MODEL} to ${INPUT_DIR}/"
     # Check if it's saved Model
     saved_modelpath=${CUSTOMIZED_MODEL}/saved_model.pb
-    using_saved_model=$(gsutil -q stat "$saved_modelpath" || echo 1)
+    using_saved_model=$(gcloud storage objects list --stat "$saved_modelpath" || echo 1)
     if [[ $using_saved_model != 1 ]]; then
       echo "Using saved model"
       run mkdir -p "${INPUT_DIR}/savedmodel"
@@ -763,15 +762,16 @@ function setup_args() {
       extra_args+=( --customized_model "/input/savedmodel")
     else
       echo "Using checkpoint"
-      run gcloud storage cp "${CUSTOMIZED_MODEL}".data-00000-of-00001 "${INPUT_DIR}/model.ckpt.data-00000-of-00001"
-      run gcloud storage cp "${CUSTOMIZED_MODEL}".index "${INPUT_DIR}/model.ckpt.index"
+      run gcloud storage cp "${CUSTOMIZED_MODEL}".data-* "${INPUT_DIR}/"
+      run gcloud storage cp "${CUSTOMIZED_MODEL}".index "${INPUT_DIR}/"
+      model_prefix="$(basename "${CUSTOMIZED_MODEL}")"
       CUSTOMIZED_MODEL_DIR="$(dirname "${CUSTOMIZED_MODEL}")"
       if [[ -n "${CUSTOMIZED_MODEL_JSON}" ]]; then
         run gcloud storage cp "${CUSTOMIZED_MODEL_JSON}" "${INPUT_DIR}/model.example_info.json"
       else
-        run gcloud storage cp "${CUSTOMIZED_MODEL_DIR}"/model.example_info.json "${INPUT_DIR}/model.example_info.json"
+        run gcloud storage cp "${CUSTOMIZED_MODEL_DIR}"/model.example_info.json "${INPUT_DIR}/model.example_info.json" || true
       fi
-      extra_args+=( --customized_model "/input/model.ckpt")
+      extra_args+=( --customized_model "/input/${model_prefix}")
     fi
   else
     run echo "No custom model specified."
@@ -925,9 +925,6 @@ function main() {
   check_flags
   setup_test
   copy_data
-  if [[ ${DOCKER_SOURCE} =~ ^gcr.io ]]; then
-    run "gcloud auth print-access-token | sudo docker login -u oauth2accesstoken --password-stdin https://gcr.io"
-  fi
   get_docker_image
   setup_args
   run_deepvariant_with_docker

@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 
@@ -55,7 +56,7 @@ InsertSizeChannel::InsertSizeChannel(
 void InsertSizeChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!insert_size_color_vector_.has_value()) {
     insert_size_color_vector_ =
@@ -73,13 +74,13 @@ void InsertSizeChannel::FillRefBase(std::vector<unsigned char>& ref_data,
 std::vector<std::uint8_t> InsertSizeChannel::ReadInsertSize(const Read& read) {
   // Generates a vector reflecting the fragment length of the read
   std::vector<std::uint8_t> reads_with_insert_size(
-      read.aligned_sequence().size(), normalizeFragmentLength(read));
+      read.aligned_sequence.size(), normalizeFragmentLength(read));
   return reads_with_insert_size;
 }
 
 // normalizes a Read's `fragment_length` to a pixel value
 int InsertSizeChannel::normalizeFragmentLength(const Read& read) {
-  int fragment_length = std::abs(read.fragment_length());
+  int fragment_length = std::abs(read.fragment_length);
   if (static_cast<float>(fragment_length) > kMaxFragmentLength) {
     fragment_length = static_cast<int>(kMaxFragmentLength);
   }

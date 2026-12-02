@@ -32,6 +32,7 @@
 #include "deepvariant/realigner/debruijn_graph.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <map>
@@ -42,6 +43,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "deepvariant/protos/realigner.pb.h"
@@ -56,6 +58,7 @@
 #include "boost/graph/depth_first_search.hpp"
 #include "boost/graph/graphviz.hpp"
 #include "boost/graph/reverse_graph.hpp"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/util/proto_ptr.h"
 #include "third_party/nucleus/util/utils.h"
@@ -69,7 +72,7 @@ using VertexIndexMap = DeBruijnGraph::VertexIndexMap;
 using Edge = DeBruijnGraph::Edge;
 using Path = DeBruijnGraph::Path;
 
-using Read = nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 
 using absl::string_view;
 
@@ -185,20 +188,18 @@ bool DeBruijnGraph::HasCycle() const {
   return has_cycle;
 }
 
-DeBruijnGraph::DeBruijnGraph(
-    absl::string_view ref,
-    absl::Span<const nucleus::ConstProtoPtr<const Read>> reads,
-    const Options& options, int k)
+DeBruijnGraph::DeBruijnGraph(absl::string_view ref,
+                             absl::Span<const nucleus::ReadStruct* const> reads,
+                             const Options& options, int k)
     : options_(options), k_(k) {
   CHECK_GT(k, 0);  // k should always be a positive integer.
   CHECK(static_cast<uint32_t>(k) < ref.size());
   AddEdgesForReference(ref);
   source_ = VertexForKmer(ref.substr(0, k_));
   sink_ = VertexForKmer(ref.substr(ref.size() - k_, k_));
-  for (const nucleus::ConstProtoPtr<const Read>& read_ptr : reads) {
-    const Read& read = *read_ptr.p_;
-    if (read.alignment().mapping_quality() >= options.min_mapq()) {
-      AddEdgesForRead(read);
+  for (const nucleus::ReadStruct* read : reads) {
+    if (read->alignment.mapping_quality >= options.min_mapq()) {
+      AddEdgesForRead(*read);
     }
   }
   RebuildIndexMap();
@@ -211,12 +212,11 @@ struct KBounds {
   int max_k;  // Maximum k to consider (inclusive).
 };
 
-
 KBounds KMinMaxFromReference(const string_view ref,
                              const DeBruijnGraph::Options& options) {
   KBounds bounds;
   bounds.min_k = kBoundsNoWorkingK;
-  bounds.max_k  = std::min(options.max_k(), static_cast<int>(ref.size()) - 1);
+  bounds.max_k = std::min(options.max_k(), static_cast<int>(ref.size()) - 1);
 
   for (int k = options.min_k(); k <= bounds.max_k; k += options.step_k()) {
     bool has_cycle = false;
@@ -242,8 +242,7 @@ KBounds KMinMaxFromReference(const string_view ref,
 }
 
 std::unique_ptr<DeBruijnGraph> DeBruijnGraph::Build(
-    absl::string_view ref,
-    const std::vector<nucleus::ConstProtoPtr<const Read>>& reads,
+    absl::string_view ref, const std::vector<const nucleus::ReadStruct*>& reads,
     const DeBruijnGraph::Options& options) {
   KBounds bounds = KMinMaxFromReference(ref, options);
   if (bounds.min_k == kBoundsNoWorkingK) return nullptr;
@@ -259,6 +258,7 @@ std::unique_ptr<DeBruijnGraph> DeBruijnGraph::Build(
       } else {
         graph->Prune();
       }
+      graph->Collapse();
       return graph;
     }
   }
@@ -270,8 +270,8 @@ Edge DeBruijnGraph::AddEdge(Vertex from_vertex, Vertex to_vertex, bool is_ref) {
   Edge edge;
   std::tie(edge, was_present) = boost::edge(from_vertex, to_vertex, g_);
   if (!was_present) {
-    std::tie(edge, std::ignore) = boost::add_edge(from_vertex, to_vertex,
-                                                  EdgeInfo{0, false}, g_);
+    std::tie(edge, std::ignore) =
+        boost::add_edge(from_vertex, to_vertex, EdgeInfo{0, false}, g_);
   }
   EdgeInfo& ei = g_[edge];
   ei.weight++;
@@ -300,9 +300,8 @@ void DeBruijnGraph::AddEdgesForReference(string_view ref) {
   AddKmersAndEdges(ref, 0, ref.size() - k_, true /* is_ref */);
 }
 
-
-void DeBruijnGraph::AddEdgesForRead(const nucleus::genomics::v1::Read& read) {
-  const string bases = absl::AsciiStrToUpper(read.aligned_sequence());
+void DeBruijnGraph::AddEdgesForRead(const nucleus::ReadStruct& read) {
+  const string bases = absl::AsciiStrToUpper(read.aligned_sequence);
 
   // Lambda function to find the next bad position in the read, if one exists,
   // starting from offset `start` in the read. If all remains bases/quals are
@@ -310,7 +309,7 @@ void DeBruijnGraph::AddEdgesForRead(const nucleus::genomics::v1::Read& read) {
   auto NextBadPosition = [&read, &bases, this](int start) -> int {
     for (int i = start; i < bases.size(); ++i) {
       if (!IsCanonicalBase(bases[i], nucleus::CanonicalBases::ACGT) ||
-          read.aligned_quality()[i] < options_.min_base_quality()) {
+          read.aligned_quality[i] < options_.min_base_quality()) {
         return i;
       }
     }
@@ -357,6 +356,10 @@ void DeBruijnGraph::AddEdgesForRead(const nucleus::genomics::v1::Read& read) {
 }
 
 std::vector<Path> DeBruijnGraph::CandidatePaths() const {
+  if (source_ == sink_) {
+    return {{source_}};
+  }
+
   std::vector<Path> terminated_paths;
   std::queue<Path> extendable_paths;
 
@@ -379,10 +382,21 @@ std::vector<Path> DeBruijnGraph::CandidatePaths() const {
     // appropriate queue.
     AdjacencyIterator vi, vend;
     std::tie(vi, vend) = boost::adjacent_vertices(last_v, g_);
-    for (; vi != vend; ++vi) {
+    std::vector<Vertex> successors(vi, vend);
+    // Sort successors deterministically. In a de Bruijn graph, edge V→U
+    // exists iff V.kmer[1:k] == U.kmer[0:k-1], so all successors of V
+    // share the same first (k-1) characters and differ only at the last
+    // character. For example, with k=3, vertex "GAT" can have successors
+    // "ATT" and "ATG" — both start with "AT", differing only at [k-1]=2.
+    // Comparing that single character is sufficient to order them.
+    std::sort(successors.begin(), successors.end(),
+              [this](Vertex v1, Vertex v2) {
+                return g_[v1].kmer[k_ - 1] < g_[v2].kmer[k_ - 1];
+              });
+    for (Vertex successor : successors) {
       Path extended_path(path);
-      extended_path.push_back(*vi);
-      if (*vi == sink_ || boost::out_degree(*vi, g_) == 0) {
+      extended_path.push_back(successor);
+      if (successor == sink_ || boost::out_degree(successor, g_) == 0) {
         terminated_paths.push_back(extended_path);
       } else {
         extendable_paths.push(extended_path);
@@ -394,16 +408,21 @@ std::vector<Path> DeBruijnGraph::CandidatePaths() const {
 
 string DeBruijnGraph::HaplotypeForPath(const Path& path) const {
   std::stringstream haplotype;
-  for (Vertex v : path) {
-    haplotype << g_[v].kmer[0];
-  }
-  if (!path.empty()) {
-    haplotype << g_[path.back()].kmer.substr(1, k_ - 1);
+  for (size_t i = 0; i < path.size(); ++i) {
+    Vertex v = path[i];
+    if (i < path.size() - 1) {
+      haplotype << g_[v].kmer.substr(0, g_[v].kmer.size() - (k_ - 1));
+    } else {
+      haplotype << g_[v].kmer;
+    }
   }
   return haplotype.str();
 }
 
-std::vector<std::string> DeBruijnGraph::CandidateHaplotypes() const {
+// min_haplotype_len is not used. It is added for compatibility with the
+// DeBruijnGraphExp.
+std::vector<std::string> DeBruijnGraph::CandidateHaplotypes(
+    int min_haplotype_len) const {
   std::vector<std::string> haplotypes;
   for (const Path& path : CandidatePaths()) {
     haplotypes.push_back(HaplotypeForPath(path));
@@ -414,16 +433,64 @@ std::vector<std::string> DeBruijnGraph::CandidateHaplotypes() const {
 
 string DeBruijnGraph::GraphViz() const {
   std::stringstream graphviz;
-  auto vertex_label_writer = boost::make_label_writer(
-      boost::get(&VertexInfo::kmer, g_));
-  boost::write_graphviz(
-      graphviz,
-      g_,
-      vertex_label_writer,
-      EdgeLabelWriter<BoostGraph>(g_),
-      boost::default_writer(),
-      IndexMap());
+  auto vertex_label_writer =
+      boost::make_label_writer(boost::get(&VertexInfo::kmer, g_));
+  boost::write_graphviz(graphviz, g_, vertex_label_writer,
+                        EdgeLabelWriter<BoostGraph>(g_),
+                        boost::default_writer(), IndexMap());
   return graphviz.str();
+}
+
+void DeBruijnGraph::Collapse() {
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    VertexIterator vi, vend;
+    std::tie(vi, vend) = boost::vertices(g_);
+    for (; vi != vend; ++vi) {
+      Vertex v = *vi;
+      if (v == source_) continue;
+      if (boost::in_degree(v, g_) != 1) continue;
+
+      Edge in_edge = *boost::in_edges(v, g_).first;
+      Vertex u = boost::source(in_edge, g_);
+      if (boost::out_degree(u, g_) != 1) continue;
+      if (u == sink_) continue;
+
+      // Merge node v into u: node u's sequence will be extended to cover u->v,
+      // node v will be removed, and out-edges of v will become out-edges of u.
+      // Remove old sequence of u from map.
+      kmer_to_vertex_.erase(g_[u].kmer);
+      // Extend u's sequence by appending non-overlapping suffix of v's
+      // sequence and update map.
+      g_[u].kmer += g_[v].kmer.substr(k_ - 1);
+      kmer_to_vertex_[g_[u].kmer] = u;
+
+      // Collect out-edges of v.
+      std::vector<std::pair<Vertex, EdgeInfo>> out_edges;
+      AdjacencyIterator ai, aend;
+      std::tie(ai, aend) = boost::adjacent_vertices(v, g_);
+      for (; ai != aend; ++ai) {
+        Edge e = boost::edge(v, *ai, g_).first;
+        out_edges.push_back({*ai, g_[e]});
+      }
+      // Add edges from u to successors of v.
+      for (const auto& oe : out_edges) {
+        boost::add_edge(u, oe.first, oe.second, g_);
+      }
+
+      // If v was sink_, u becomes the new sink_.
+      if (v == sink_) sink_ = u;
+
+      // Remove v from graph.
+      kmer_to_vertex_.erase(g_[v].kmer);
+      boost::clear_vertex(v, g_);
+      boost::remove_vertex(v, g_);
+      changed = true;
+      break;
+    }
+  }
+  RebuildIndexMap();
 }
 
 void DeBruijnGraph::PruneLite() {
@@ -462,10 +529,9 @@ void DeBruijnGraph::Prune() {
   absl::flat_hash_set<Vertex> all_vertices(vbegin, vend);
 
   std::set<Vertex> fwd_reachable_vertices, rev_reachable_vertices;
-  fwd_reachable_vertices = VerticesReachableFrom(
-      source_, g_, IndexMap());
-  rev_reachable_vertices = VerticesReachableFrom(
-      sink_, boost::make_reverse_graph(g_), IndexMap());
+  fwd_reachable_vertices = VerticesReachableFrom(source_, g_, IndexMap());
+  rev_reachable_vertices =
+      VerticesReachableFrom(sink_, boost::make_reverse_graph(g_), IndexMap());
 
   absl::flat_hash_set<Vertex> reachable_vertices;
   std::set_intersection(

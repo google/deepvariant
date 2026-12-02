@@ -265,6 +265,22 @@ class VariantLabelerTest(parameterized.TestCase):
     indices = [variant_alleles.index(alt) - 1 for alt in alt_alleles]
     self.assertEqual(labeled.label_for_alt_alleles(indices), expected_label)
 
+  @parameterized.parameters(
+      ((0, 0), 0),
+      ((0, 1), 1),
+      ((1, 1), 2),
+      ((1, 2), 2),
+      ((1,), 1),
+      (None, 0),
+  )
+  def test_get_class(self, genotype, expected_class):
+    label = variant_labeler.VariantLabel(
+        is_confident=True,
+        variant=test_utils.make_variant(start=10, alleles=['A', 'C', 'G']),
+        genotype=genotype,
+    )
+    self.assertEqual(label.get_class(), expected_class)
+
   def test_genotype_from_matched_truth_none_truth_variant_raises(self):
     with self.assertRaisesRegex(ValueError, 'truth_variant cannot be None'):
       variant_labeler._genotype_from_matched_truth(self.snp, None)
@@ -293,6 +309,14 @@ class VariantLabelerTest(parameterized.TestCase):
   def test_genotype_from_matched_truth_none_variant_raises(self):
     with self.assertRaisesRegex(ValueError, 'variant cannot be None'):
       variant_labeler._genotype_from_matched_truth(None, self.snp)
+
+  def test_make_labeler_ref_without_ref_reader_raises(self):
+    reader = vcf.InMemoryVcfReader(variants=[self.snp])
+    labeler = PlaceholderVariantLabeler(truth_vcf_reader=reader)
+    with self.assertRaisesRegex(
+        ValueError, 'make_labeler_ref requires a ref_reader.'
+    ):
+      labeler.make_labeler_ref([self.snp], [self.snp])
 
 
 if __name__ == '__main__':

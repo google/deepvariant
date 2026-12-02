@@ -1,0 +1,17 @@
+# DeepVariant Release Case Studies — RNA-seq (HG005, GIAB v4.2.1 CDS)
+
+# RNA-seq (HG005 CDS)
+uid: rnaseq
+sample: HG005
+bam: gs://brain-genomics-public/research/sequencing/grch38/bam/rna/illumina/mrna/hg005_gm26107.mrna.grch38.bam
+model_type: RNASEQ
+model: ''
+truth_vcf: gs://deepvariant/rnaseq_case_study/HG005_GRCh38_1_22_v4.2.1_benchmark.vcf.gz
+truth_bed: gs://deepvariant/rnaseq_case_study/HG005_CDS_3x.benchmark_regions.bed
+docker_image: google/deepvariant:1.10.0
+regions: gs://deepvariant/rnaseq_case_study/HG005_CDS_3x.bed
+ref: gs://deepvariant/case-study-testdata/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna
+disable_small_model: true
+# For male samples.
+haploid_contigs: 'chrX,chrY'
+par_regions_bed: 'gs://deepvariant/case-study-testdata/GRCh38_PAR.bed'

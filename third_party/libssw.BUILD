@@ -11,7 +11,10 @@ exports_files(["README.md"])
 cc_library(
     name = "ssw",
     srcs = ["src/ssw.c"],
-    hdrs = ["src/ssw.h"],
+    hdrs = [
+        "src/sse2neon.h",
+        "src/ssw.h",
+    ],
 )
 
 cc_binary(

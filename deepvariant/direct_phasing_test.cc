@@ -34,33 +34,36 @@
 #include <sys/types.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "deepvariant/testing_utils.h"
 #include <gmock/gmock.h>
 #include <gmock/gmock-matchers.h>
 #include <gmock/gmock-more-matchers.h>
 
 #include "tensorflow/core/platform/test.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "third_party/nucleus/core/statusor.h"
-#include "third_party/nucleus/protos/variants.pb.h"
-#include "third_party/nucleus/testing/test_utils.h"
-#include "third_party/nucleus/util/proto_ptr.h"
+#include "third_party/nucleus/io/read_struct.h"
+#include "third_party/nucleus/io/variant_struct.h"
 
 namespace learning {
 namespace genomics {
 namespace deepvariant {
 
-using nucleus::genomics::v1::Variant;
 using ::testing::ElementsAreArray;
 using ::testing::UnorderedElementsAreArray;
 using AlleleSupportMap =
@@ -75,31 +78,37 @@ DirectPhasing CreateDefaultDirectPhasing() {
 }
 }  // namespace
 
-DeepVariantCall MakeCandidate(
+DeepVariantCallStruct MakeCandidate(
     int64_t start, int64_t end,
     const AlleleSupportMap& allele_support = AlleleSupportMap(),
     const RefSupport& ref_support = RefSupport()) {
-  DeepVariantCall candidate;
-  Variant* variant = candidate.mutable_variant();
-  variant->set_start(start);
-  variant->set_end(end);
+  DeepVariantCallStruct candidate;
+  candidate.variant.start = start;
+  candidate.variant.end = end;
+  candidate.variant.reference_bases = std::string(end - start, 'A');
   if (!allele_support.empty()) {
-    auto allele_support_field = candidate.mutable_allele_support_ext();
     for (const auto& one_allele_support : allele_support) {
-      auto& support_infos = (*allele_support_field)[one_allele_support.first];
+      if (one_allele_support.first != "UNCALLED_ALLELE") {
+        candidate.variant.alternate_bases.push_back(one_allele_support.first);
+      }
+      auto& support_infos =
+          candidate.allele_support_ext[one_allele_support.first];
       for (const auto& read_name : one_allele_support.second) {
-        auto* read_info = support_infos.add_read_infos();
-        read_info->set_read_name(read_name);
-        read_info->set_is_low_quality(false);
+        ReadSupportStruct read_info;
+        read_info.read_name = read_name;
+        read_info.is_low_quality = false;
+        support_infos.push_back(read_info);
       }
     }
+    std::sort(candidate.variant.alternate_bases.begin(),
+              candidate.variant.alternate_bases.end());
   }
   if (!ref_support.empty()) {
-    auto ref_support_field = candidate.mutable_ref_support_ext();
     for (const auto& ref_support_read : ref_support) {
-      auto* read_info = ref_support_field->add_read_infos();
-      read_info->set_read_name(ref_support_read);
-      read_info->set_is_low_quality(false);
+      ReadSupportStruct read_info;
+      read_info.read_name = ref_support_read;
+      read_info.is_low_quality = false;
+      candidate.ref_support_ext.push_back(read_info);
     }
   }
   return candidate;
@@ -123,24 +132,6 @@ TEST(DirectPhasingTest, TestAlleleTypeFromCandidateInsertion) {
 TEST(DirectPhasingTest, TestAlleleTypeFromCandidateOneBaseSubstitution) {
   EXPECT_EQ(AlleleType::SUBSTITUTION,
             AlleleTypeFromCandidate("A", MakeCandidate(100, 101)));
-}
-
-TEST(DirectPhasingTest, TestNumOfSubstitutionAllelesMultipleSubAlleles) {
-  EXPECT_EQ(2,
-    NumOfSubstitutionAlleles(MakeCandidate(100, 101, {
-      {"A", {"read1", "read2", "read3"}},  // SUB allele
-      {"C", {"read4", "read5"}},          // SUB allele
-      {"CC", {"read6", "read7"}}}         // INDEL allele
-      )));
-}
-
-TEST(DirectPhasingTest, TestNumOfSubstitutionAllelesUncalledAllelePresent) {
-  EXPECT_EQ(1,
-    NumOfSubstitutionAlleles(MakeCandidate(100, 101, {
-      {"UNCALLED_ALLELE", {"read1", "read2", "read3"}},  // Uncalled allele
-      {"C", {"read4", "read5"}},          // SUB allele
-      {"CC", {"read6", "read7"}}}         // INDEL allele
-      )));
 }
 
 TEST(DirectPhasingTest, TestNumOfIndelAlleles2Sub1Indel) {
@@ -181,70 +172,78 @@ TEST(DirectPhasingTest, TestSubstitutionAllelesDepth1UncalledAnd2Indels) {
 
 void PopulateReadSupportInfo(
     absl::Span<const std::pair<std::string, bool>> read_supports,
-    google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport>& read_support_proto) {
+    std::vector<ReadSupportStruct>& read_support_structs) {
   for (const auto& read_support : read_supports) {
-    learning::genomics::deepvariant::DeepVariantCall_ReadSupport*
-        read_support_item = read_support_proto.Add();
-    read_support_item->set_read_name(read_support.first);
-    read_support_item->set_is_low_quality(read_support.second);
+    ReadSupportStruct read_info;
+    read_info.read_name = read_support.first;
+    read_info.is_low_quality = read_support.second;
+    read_support_structs.push_back(read_info);
   }
 }
 
-TEST(DirectPhasingTest, ReadSupportFromProtoSimple) {
+TEST(DirectPhasingTest, ReadSupportFromStructSimple) {
   std::vector<ReadSupportInfo> expected_read_support_infos{
       {1, false},
       {2, false},
   };
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
-  google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport> read_support_proto;
+  std::vector<ReadSupportStruct> read_support_structs;
   PopulateReadSupportInfo({{"read1", false}, {"read2", false}},
-                          read_support_proto);
+                          read_support_structs);
 
   direct_phasing.read_to_index_ = {
       {"read1", 1}, {"read2", 2}, {"read3", 3}, {"read4", 4}, {"read5", 5}};
 
-  EXPECT_THAT(direct_phasing.ReadSupportFromProto(read_support_proto),
+  EXPECT_THAT(direct_phasing.ReadSupportFromStruct(read_support_structs),
               UnorderedElementsAreArray(expected_read_support_infos));
 }
 
-TEST(DirectPhasingTest, ReadSupportFromProtoLQReads) {
+TEST(DirectPhasingTest, ReadSupportFromStructLQReads) {
   std::vector<ReadSupportInfo> expected_read_support_infos{
       {1, false},
       {2, false},
   };
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
-  google::protobuf::RepeatedPtrField<DeepVariantCall_ReadSupport> read_support_proto;
-  PopulateReadSupportInfo({{"read1", false}, {"read2", false},
-                          {"read3", true}},
-                          read_support_proto);
+  std::vector<ReadSupportStruct> read_support_structs;
+  PopulateReadSupportInfo({{"read1", false}, {"read2", false}, {"read3", true}},
+                          read_support_structs);
 
   direct_phasing.read_to_index_ = {
       {"read1", 1}, {"read2", 2}, {"read3", 3}, {"read4", 4}, {"read5", 5}};
 
-  EXPECT_THAT(direct_phasing.ReadSupportFromProto(read_support_proto),
+  EXPECT_THAT(direct_phasing.ReadSupportFromStruct(read_support_structs),
               UnorderedElementsAreArray(expected_read_support_infos));
 }
 
 // Creates test reads.
 // Only read names are used in tests. All other read fields do not affect the
 // logic of tests.
-std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>
-CreateTestReads(int num_of_reads) {
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>>
-      reads_out;
+std::vector<const nucleus::ReadStruct*> CreateTestReads(int num_of_reads) {
+  std::vector<const nucleus::ReadStruct*> reads_out;
   for (int i = 1; i <= num_of_reads; i++) {
-    reads_out.push_back(new nucleus::genomics::v1::Read(
-        nucleus::MakeRead("chr1", 89 + i, "ACGTTGACTTGC", {"12M"},
-                          absl::StrCat("read", std::to_string(i)))));
+    reads_out.push_back(
+        new nucleus::ReadStruct(learning::genomics::deepvariant::MakeRead(
+            "chr1", 89 + i, "ACGTTGACTTGC", {"12M"},
+            absl::StrCat("read", std::to_string(i)))));
   }
   return reads_out;
+}
+
+std::vector<const DeepVariantCallStruct*> CandidatePtrs(
+    absl::Span<const DeepVariantCallStruct> candidates) {
+  std::vector<const DeepVariantCallStruct*> ptrs;
+  ptrs.reserve(candidates.size());
+  for (const auto& c : candidates) {
+    ptrs.push_back(&c);
+  }
+  return ptrs;
 }
 
 TEST(DirectPhasingTest, BuildGraphSimple) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
@@ -256,8 +255,7 @@ TEST(DirectPhasingTest, BuildGraphSimple) {
                      {"G", {"read4/0", "read5/0"}}}             // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(6);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
 
   // Manually define an expected vertices.
   std::vector<AlleleInfo> expected_vertices_list = {
@@ -294,7 +292,7 @@ TEST(DirectPhasingTest, BuildGraphSimple) {
       {expected_vertices_list[3], expected_vertices_list[5]},
   };
 
-  direct_phasing.Build(candidates, reads);
+  direct_phasing.Build(CandidatePtrs(candidates), reads);
 
   // Populate a list of edges that can be used by test comparator.
   std::vector<std::pair<AlleleInfo, AlleleInfo>> graph_edges;
@@ -306,11 +304,11 @@ TEST(DirectPhasingTest, BuildGraphSimple) {
                   direct_phasing.graph_[ei->m_target].allele_info));
     // gtest comparator does not output per field differences. If test fails
     // it is easier to debug if edges are printed here.
-    // LOG(WARNING) << "Edge: "
-    //     << direct_phasing.graph_[ei->m_source].allele_info.position << " "
-    //     << direct_phasing.graph_[ei->m_source].allele_info.bases << "-"
-    //     << direct_phasing.graph_[ei->m_target].allele_info.position << " "
-    //     << direct_phasing.graph_[ei->m_target].allele_info.bases;
+    LOG(WARNING) << "Edge: "
+        << direct_phasing.graph_[ei->m_source].allele_info.position << " "
+        << direct_phasing.graph_[ei->m_source].allele_info.bases << "-"
+        << direct_phasing.graph_[ei->m_target].allele_info.position << " "
+        << direct_phasing.graph_[ei->m_target].allele_info.bases;
   }
   std::vector<AlleleInfo> graph_vertices;
   DirectPhasing::VertexIterator vi, vend;
@@ -318,15 +316,15 @@ TEST(DirectPhasingTest, BuildGraphSimple) {
   for (; vi != vend; ++vi) {
     // gtest comparator does not output per field differences. If test fails
     // it is easier to debug if vertices are printed here.
-    // std::ostringstream ss;
-    // for (auto read_info :
-    //          direct_phasing.graph_[*vi].allele_info.read_support) {
-    //   ss << read_info.read_index << ",";
-    // }
-    // LOG(WARNING) << "Vertex: "
-    //     << direct_phasing.graph_[*vi].allele_info.position << " "
-    //     << direct_phasing.graph_[*vi].allele_info.bases << " "
-    //     << ss.str();
+    std::ostringstream ss;
+    for (auto read_info :
+             direct_phasing.graph_[*vi].allele_info.read_support) {
+      ss << read_info.read_index << ",";
+    }
+    LOG(WARNING) << "Vertex: "
+        << direct_phasing.graph_[*vi].allele_info.position << " "
+        << direct_phasing.graph_[*vi].allele_info.bases << " "
+        << ss.str();
     graph_vertices.push_back(direct_phasing.graph_[*vi].allele_info);
     // gtest comparator does not output per field differences. If test fails
     // it is easier to debug if edges are printed here.
@@ -338,7 +336,7 @@ TEST(DirectPhasingTest, BuildGraphSimple) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -367,7 +365,7 @@ TEST(DirectPhasingTest, CalculateScoreFirstIteration) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -380,10 +378,9 @@ TEST(DirectPhasingTest, CalculateScoreFirstIteration) {
                      {"G", {"read4/0", "read5/0"}}}             // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(8);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(8);
 
-  direct_phasing.Build(candidates, reads);
+  direct_phasing.Build(CandidatePtrs(candidates), reads);
   DirectPhasing::Vertex v_100_a = *FindVertex(
       direct_phasing.graph_, {AlleleType::SUBSTITUTION, 100, "A", {}});
   DirectPhasing::Vertex v_100_c = *FindVertex(
@@ -407,7 +404,7 @@ TEST(DirectPhasingTest, CalculateScoreFirstIteration) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -415,7 +412,7 @@ TEST(DirectPhasingTest, CalculateScoreWithPreviousScore) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -428,11 +425,10 @@ TEST(DirectPhasingTest, CalculateScoreWithPreviousScore) {
                      {"G", {"read4/0", "read5/0"}}}             // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(8);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(8);
 
   // Build graph
-  direct_phasing.Build(candidates, reads);
+  direct_phasing.Build(CandidatePtrs(candidates), reads);
 
   // Find all vertices.
   DirectPhasing::Vertex v_100_a = *FindVertex(
@@ -484,7 +480,7 @@ TEST(DirectPhasingTest, CalculateScoreWithPreviousScore) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -492,7 +488,7 @@ TEST(DirectPhasingTest, PhaseReadSimpleTest) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -504,17 +500,16 @@ TEST(DirectPhasingTest, PhaseReadSimpleTest) {
                      {"G", {"read4/0", "read5/0"}}}             // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(5);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(5);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({1, 1, 1, 2, 2}));
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -524,7 +519,7 @@ TEST(DirectPhasingTest, PhaseReadWithErrorCorrection) {
   // Create test candidates.
   // read3 supports phase 1 in the candidate at 100, but it also supports
   // phase 2 in the candidate at 110.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -541,17 +536,16 @@ TEST(DirectPhasingTest, PhaseReadWithErrorCorrection) {
                      {"G", {"read4/0", "read5/0"}}}             // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(5);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(5);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({1, 1, 1, 2, 2}));
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -561,7 +555,7 @@ TEST(DirectPhasingTest, PhaseReadChangedOrderOfAlleles) {
   // Create test candidates.
   // read3 supports phase 1 in the candidate at 100, but it also supports
   // phase 2 in the candidate at 110.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -577,20 +571,18 @@ TEST(DirectPhasingTest, PhaseReadChangedOrderOfAlleles) {
                     {
                         {"G", {"read4/0", "read5/0"}},            // SUB allele
                         {"T", {"read1/0", "read2/0", "read3/0"}}  // SUB allele
-                    }
-                    )};
+                    })};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(5);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(5);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({1, 1, 1, 2, 2}));
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -600,7 +592,7 @@ TEST(DirectPhasingTest, PhaseReadUnphasedRead) {
   // Create test candidates.
   // read 3 overlaps one allele phase1, one allele phase 2 and pne homozygous
   // allele. Phase of read 3 has to be unassigned.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -613,17 +605,16 @@ TEST(DirectPhasingTest, PhaseReadUnphasedRead) {
                      {"G", {"read4/0", "read5/0", "read3/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(5);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(5);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({1, 1, 0, 2, 2}));
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -638,7 +629,7 @@ TEST(DirectPhasingTest, PhaseReadBrokenPath) {
   // C ----- C ----- G   Phase 2
   // In this example reads 1,2,3 can be assigned any phase 1 or no phase, but
   // algorithm favors assigning phase1.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -651,11 +642,10 @@ TEST(DirectPhasingTest, PhaseReadBrokenPath) {
                      {"G", {"read4/0", "read5/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(7);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(7);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({0, 0, 0, 2, 2, 1, 1}));
   DirectPhasing::Vertex v_105_g = *FindVertex(
@@ -695,7 +685,7 @@ TEST(DirectPhasingTest, PhaseReadBrokenPath) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -712,7 +702,7 @@ TEST(DirectPhasingTest, PhaseReadBrokenPathNoConnection) {
   // C ---- G      C ----- G   Phase 2
   // In this example reads 1,2,3 can be assigned any phase 1 or no phase, but
   // algorithm favors assigning phase1.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},
                      {"C", {"read4/0", "read5/0"}}}),
@@ -726,11 +716,10 @@ TEST(DirectPhasingTest, PhaseReadBrokenPathNoConnection) {
           120, 121,
           {{"T", {"read6/0", "read7/0"}}, {"G", {"read8/0", "read9/0"}}})};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(9);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(9);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(),
               ElementsAreArray({1, 1, 1, 2, 2, 1, 1, 2, 2}));
@@ -745,7 +734,7 @@ TEST(DirectPhasingTest, PhaseReadBrokenPathNoConnection) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -765,7 +754,7 @@ TEST(DirectPhasingTest, NotPhasablePosition) {
   // position 110. Since phasing cannoe be done at position 110, we need to
   // restart phasing at position 110, but then there is no connection the
   // next position.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0", "read10/0"}},
                      {"C", {"read4/0", "read5/0"}}}),
@@ -783,11 +772,10 @@ TEST(DirectPhasingTest, NotPhasablePosition) {
           125, 126,
           {{"A", {"read6/0", "read7/0"}}, {"T", {"read8/0", "read9/0"}}})};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(13);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(13);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   // EXPECT_THAT(phases.ValueOrDie(),
   //             ElementsAreArray({1, 1, 1, 2, 2, 2, 2, 1, 1, 0, 0, 0, 0}));
@@ -815,7 +803,7 @@ TEST(DirectPhasingTest, NotPhasablePosition) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -823,7 +811,7 @@ TEST(DirectPhasingTest, PhaseReadFullyConnectedGraph) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
@@ -836,17 +824,16 @@ TEST(DirectPhasingTest, PhaseReadFullyConnectedGraph) {
                      {"G", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(6);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({1, 1, 1, 2, 2, 2}));
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -854,7 +841,7 @@ TEST(DirectPhasingTest, PhaseReadUnorderedInputFail) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates that are not ordered by position.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(105, 106,
                     {{"C", {"read4/0", "read5/0", "read1/0"}},
                      {"G", {"read2/0", "read3/0", "read6/0"}}}),
@@ -867,14 +854,13 @@ TEST(DirectPhasingTest, PhaseReadUnorderedInputFail) {
                      {"G", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(6);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
 
-  EXPECT_DEATH(direct_phasing.PhaseReads(candidates, reads), "");
+  EXPECT_DEATH(direct_phasing.PhaseReads(CandidatePtrs(candidates), reads), "");
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -882,7 +868,7 @@ TEST(DirectPhasingTest, PhaseReadCandidateOutOfOrderInTheMiddle) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates that are not ordered by position.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
@@ -899,14 +885,13 @@ TEST(DirectPhasingTest, PhaseReadCandidateOutOfOrderInTheMiddle) {
                      {"G", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(6);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
 
-  EXPECT_DEATH(direct_phasing.PhaseReads(candidates, reads), "");
+  EXPECT_DEATH(direct_phasing.PhaseReads(CandidatePtrs(candidates), reads), "");
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -917,7 +902,7 @@ TEST(DirectPhasingTest, PhaseReadTwoBlocksWithScoreTie) {
   // the first block (pos 110) is the same as the score of the second block
   // (pos 120). This exposed a bug where the score tie would cause the phasing
   // of the first block to be incorrectly terminated.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       // Block A
       MakeCandidate(
           100, 101,
@@ -931,11 +916,10 @@ TEST(DirectPhasingTest, PhaseReadTwoBlocksWithScoreTie) {
                      {"C", {"read9/0", "read10/0", "read11/0", "read12/0"}}}),
   };
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(12);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(12);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   // Block A (reads 1-4) is phased.
   // Block B (reads 5-12) is a single variant, so it cannot be phased.
@@ -958,7 +942,7 @@ TEST(DirectPhasingTest, PhaseReadTwoBlocksWithScoreTie) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -967,7 +951,7 @@ TEST(DirectPhasingTest, PhaseReadTwoBlocksWithScoreTie) {
 TEST(DirectPhasingTest, FilterOneAlleleCandidate) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"C", {"read4/0", "read5/0", "read6/0"}}},  // SUB allele
                     {"read7/0"}  // One read supporting REF
@@ -977,12 +961,11 @@ TEST(DirectPhasingTest, FilterOneAlleleCandidate) {
                      {"G", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(7);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(7);
 
   AlleleInfo v_100_c = {AlleleType::SUBSTITUTION, 100, "C", {}};
 
-  direct_phasing.Build(candidates, reads);
+  direct_phasing.Build(CandidatePtrs(candidates), reads);
 
   // We expect that vertex at position 100 is not created.
   DirectPhasing::VertexIterator vi = FindVertex(direct_phasing.graph_, v_100_c);
@@ -990,7 +973,7 @@ TEST(DirectPhasingTest, FilterOneAlleleCandidate) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -998,7 +981,7 @@ TEST(DirectPhasingTest, FilterOneAlleleCandidate) {
 TEST(DirectPhasingTest, FilterCandidateWithIndel) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(
           100, 102,
           {
@@ -1012,12 +995,11 @@ TEST(DirectPhasingTest, FilterCandidateWithIndel) {
                      {"G", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(7);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(7);
 
   AlleleInfo v_100_c = {AlleleType::SUBSTITUTION, 100, "C", {}};
 
-  direct_phasing.Build(candidates, reads);
+  direct_phasing.Build(CandidatePtrs(candidates), reads);
 
   // We expect that vertex at positopm 100 is not created.
   DirectPhasing::VertexIterator vi = FindVertex(direct_phasing.graph_, v_100_c);
@@ -1025,7 +1007,7 @@ TEST(DirectPhasingTest, FilterCandidateWithIndel) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -1033,7 +1015,7 @@ TEST(DirectPhasingTest, DirectPhasingReuseObject) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0"}}}             // SUB allele
@@ -1045,15 +1027,14 @@ TEST(DirectPhasingTest, DirectPhasingReuseObject) {
                      {"G", {"read4/0", "read5/0"}}}             // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(5);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(5);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
   EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({1, 1, 1, 2, 2}));
 
-  std::vector<DeepVariantCall> candidates2 = {
+  std::vector<DeepVariantCallStruct> candidates2 = {
       MakeCandidate(120, 121,
                     {{"G", {"read1/0", "read2/0", "read3/0"}},
                      {"A", {"read4/0", "read5/0"}}}),
@@ -1062,13 +1043,13 @@ TEST(DirectPhasingTest, DirectPhasingReuseObject) {
           {{"T", {"read1/0", "read2/0", "read3/0", "read4/0", "read5/0"}}})};
 
   nucleus::StatusOr<std::vector<int>> phases2 =
-      direct_phasing.PhaseReads(candidates2, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates2), reads);
   EXPECT_TRUE(phases2.ok());
   EXPECT_THAT(phases2.ValueOrDie(), ElementsAreArray({0, 0, 0, 0, 0}));
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -1082,7 +1063,7 @@ TEST(DirectPhasingTest, GetPhasedVariantsSanity) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
@@ -1095,11 +1076,10 @@ TEST(DirectPhasingTest, GetPhasedVariantsSanity) {
                      {"G", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(6);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
 
   EXPECT_THAT(direct_phasing.GetPhasedVariants(),
@@ -1119,16 +1099,15 @@ TEST(DirectPhasingTest, GetPhasedVariantsSanity) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
-
 
 TEST(DirectPhasingTest, GetPhasedVariantsWithBrokenPhase) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0", "read10/0"}},
                      {"C", {"read4/0", "read5/0"}}}),
@@ -1146,11 +1125,10 @@ TEST(DirectPhasingTest, GetPhasedVariantsWithBrokenPhase) {
           125, 126,
           {{"A", {"read6/0", "read7/0"}}, {"T", {"read8/0", "read9/0"}}})};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(13);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(13);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
 
   EXPECT_THAT(direct_phasing.GetPhasedVariants(),
@@ -1178,7 +1156,7 @@ TEST(DirectPhasingTest, GetPhasedVariantsWithBrokenPhase) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
@@ -1186,7 +1164,7 @@ TEST(DirectPhasingTest, GetPhasedVariantsBrokenPhaseNoConnection) {
   DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
 
   // Create test candidates.
-  std::vector<DeepVariantCall> candidates = {
+  std::vector<DeepVariantCallStruct> candidates = {
       MakeCandidate(100, 101,
                     {{"A", {"read1/0", "read2/0", "read3/0"}},  // SUB allele
                      {"C", {"read4/0", "read5/0", "read6/0"}}}  // SUB allele
@@ -1202,11 +1180,10 @@ TEST(DirectPhasingTest, GetPhasedVariantsBrokenPhaseNoConnection) {
                      {"G", {"read7/0", "read8/0", "read12/0"}}}   // SUB allele
                     )};
 
-  std::vector<nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>> reads =
-      CreateTestReads(12);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(12);
 
   nucleus::StatusOr<std::vector<int>> phases =
-      direct_phasing.PhaseReads(candidates, reads);
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
   EXPECT_TRUE(phases.ok());
 
   EXPECT_THAT(direct_phasing.GetPhasedVariants(),
@@ -1230,10 +1207,363 @@ TEST(DirectPhasingTest, GetPhasedVariantsBrokenPhaseNoConnection) {
 
   // Release memory.
   for (auto read : reads) {
-    delete read.p_;
+    delete read;
   }
 }
 
+
+// Test that PhaseReads produces deterministic results across repeated runs
+// on the same input. This catches non-determinism from hash map iteration
+// order, pointer-based comparisons, or incomplete tie-breaking.
+TEST(DirectPhasingTest, DeterminismLoop) {
+  // Use a complex scenario with fully connected graph to stress ordering.
+  std::vector<DeepVariantCallStruct> candidates = {
+      MakeCandidate(100, 101,
+                    {{"A", {"read1/0", "read2/0", "read3/0"}},
+                     {"C", {"read4/0", "read5/0", "read6/0"}}}),
+      MakeCandidate(105, 106,
+                    {{"C", {"read4/0", "read5/0", "read1/0"}},
+                     {"G", {"read2/0", "read3/0", "read6/0"}}}),
+      MakeCandidate(110, 111,
+                    {{"T", {"read1/0", "read2/0", "read3/0"}},
+                     {"G", {"read4/0", "read5/0", "read6/0"}}})};
+
+  std::vector<const DeepVariantCallStruct*> candidate_ptrs =
+      CandidatePtrs(candidates);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
+
+  // Run once to get the reference result.
+  DirectPhasing reference_dp = CreateDefaultDirectPhasing();
+  nucleus::StatusOr<std::vector<int>> reference_phases =
+      reference_dp.PhaseReads(candidate_ptrs, reads);
+  ASSERT_TRUE(reference_phases.ok());
+
+  // Run 49 more times and verify identical output each time.
+  for (int iter = 1; iter < 50; ++iter) {
+    DirectPhasing dp = CreateDefaultDirectPhasing();
+    nucleus::StatusOr<std::vector<int>> phases =
+        dp.PhaseReads(candidate_ptrs, reads);
+    ASSERT_TRUE(phases.ok()) << "Iteration " << iter << " failed";
+    EXPECT_THAT(phases.ValueOrDie(),
+                ElementsAreArray(reference_phases.ValueOrDie()))
+        << "Non-determinism detected at iteration " << iter;
+  }
+
+  // Release memory.
+  for (auto read : reads) {
+    delete read;
+  }
+}
+
+// Test determinism for PhaseFromCandidates with multi-allelic, symmetric sites.
+TEST(DirectPhasingTest, DeterminismLoopPhaseFromCandidates) {
+  std::vector<DeepVariantCallStruct> candidates = {
+      MakeCandidate(100, 101,
+                    {{"A", {"read1/0", "read2/0", "read3/0"}},
+                     {"C", {"read4/0", "read5/0", "read6/0"}}}),
+      MakeCandidate(105, 106,
+                    {{"C", {"read4/0", "read5/0", "read1/0"}},
+                     {"G", {"read2/0", "read3/0", "read6/0"}}}),
+      MakeCandidate(110, 111,
+                    {{"T", {"read1/0", "read2/0", "read3/0"}},
+                     {"G", {"read4/0", "read5/0", "read6/0"}}})};
+
+  std::vector<const DeepVariantCallStruct*> candidate_ptrs =
+      CandidatePtrs(candidates);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
+
+  // Run once to get the reference result.
+  DirectPhasing reference_dp = CreateDefaultDirectPhasing();
+  nucleus::StatusOr<std::vector<int>> reference_phases =
+      reference_dp.PhaseFromCandidates(candidate_ptrs, candidate_ptrs, reads,
+                                       reads);
+  ASSERT_TRUE(reference_phases.ok());
+
+  // Run 49 more times and verify identical output each time.
+  for (int iter = 1; iter < 50; ++iter) {
+    DirectPhasing dp = CreateDefaultDirectPhasing();
+    nucleus::StatusOr<std::vector<int>> phases =
+        dp.PhaseFromCandidates(candidate_ptrs, candidate_ptrs, reads, reads);
+    ASSERT_TRUE(phases.ok()) << "Iteration " << iter << " failed";
+    EXPECT_THAT(phases.ValueOrDie(),
+                ElementsAreArray(reference_phases.ValueOrDie()))
+        << "Non-determinism detected at iteration " << iter;
+  }
+
+  // Release memory.
+  for (auto read : reads) {
+    delete read;
+  }
+}
+
+TEST(DirectPhasingTest, PhaseReadsWithMethylatedRefCandidates) {
+  auto make_methylated_ref_candidate =
+      [](int64_t start, const std::string& mf_val,
+         absl::Span<const std::string> methylated_reads,
+         absl::Span<const std::string> unmethylated_reads) {
+        DeepVariantCallStruct candidate;
+        candidate.variant.start = start;
+        candidate.variant.end = start + 1;
+        candidate.variant.reference_bases = "C";
+        candidate.variant.alternate_bases = {"."};
+        nucleus::VariantCallStruct call;
+        if (!mf_val.empty()) {
+          call.info["MF"] = {mf_val};
+        }
+        candidate.variant.calls.push_back(call);
+        for (const auto& read_name : methylated_reads) {
+          ReadSupportStruct rs;
+          rs.read_name = read_name;
+          rs.is_methylated = true;
+          candidate.ref_support_ext.push_back(rs);
+        }
+        for (const auto& read_name : unmethylated_reads) {
+          ReadSupportStruct rs;
+          rs.read_name = read_name;
+          rs.is_methylated = false;
+          candidate.ref_support_ext.push_back(rs);
+        }
+        return candidate;
+      };
+
+  // Include:
+  // - Position 90: invalid MF ("invalid") -> ignored
+  // - Position 95: out-of-range MF ("0.05") -> ignored
+  // - Position 100: heterozygous methylated ref site (MF = "0.5") with unsorted
+  //   methylated and unmethylated reads
+  // - Position 105: heterozygous SNP linking haplotype 1 and haplotype 2
+  // - Position 110: heterozygous methylated ref site (MF = "0.5")
+  std::vector<DeepVariantCallStruct> candidates = {
+      make_methylated_ref_candidate(
+          90, "invalid", {"read3/0", "read1/0"}, {"read6/0", "read4/0"}),
+      make_methylated_ref_candidate(
+          95, "0.05", {"read3/0", "read1/0"}, {"read6/0", "read4/0"}),
+      make_methylated_ref_candidate(
+          100, "0.5", {"read3/0", "read1/0", "read2/0"},
+          {"read6/0", "read4/0", "read5/0"}),
+      MakeCandidate(105, 106,
+                    {{"A", {"read1/0", "read2/0", "read3/0"}},
+                     {"G", {"read4/0", "read5/0", "read6/0"}}}),
+      make_methylated_ref_candidate(
+          110, "0.5", {"read2/0", "read1/0", "read3/0"},
+          {"read5/0", "read4/0", "read6/0"}),
+  };
+
+  std::vector<const DeepVariantCallStruct*> candidate_ptrs =
+      CandidatePtrs(candidates);
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
+
+  DirectPhasing dp = CreateDefaultDirectPhasing();
+  nucleus::StatusOr<std::vector<int>> phases =
+      dp.PhaseReads(candidate_ptrs, reads);
+  ASSERT_TRUE(phases.ok());
+  EXPECT_THAT(phases.ValueOrDie(),
+              testing::AnyOf(ElementsAreArray({1, 1, 1, 2, 2, 2}),
+                             ElementsAreArray({2, 2, 2, 1, 1, 1})));
+  EXPECT_THAT(dp.GetPhasedVariants(),
+              testing::AnyOf(
+                  ElementsAreArray(std::vector<PhasedVariant>{
+                      {.position = 100,
+                       .phase_1_bases = "M",
+                       .phase_2_bases = "U",
+                       .is_first_in_block = true},
+                      {.position = 105,
+                       .phase_1_bases = "A",
+                       .phase_2_bases = "G",
+                       .is_first_in_block = false},
+                      {.position = 110,
+                       .phase_1_bases = "M",
+                       .phase_2_bases = "U",
+                       .is_first_in_block = false}}),
+                  ElementsAreArray(std::vector<PhasedVariant>{
+                      {.position = 100,
+                       .phase_1_bases = "U",
+                       .phase_2_bases = "M",
+                       .is_first_in_block = true},
+                      {.position = 105,
+                       .phase_1_bases = "G",
+                       .phase_2_bases = "A",
+                       .is_first_in_block = false},
+                      {.position = 110,
+                       .phase_1_bases = "U",
+                       .phase_2_bases = "M",
+                       .is_first_in_block = false}})));
+
+  for (auto read : reads) {
+    delete read;
+  }
+}
+
+TEST(DirectPhasingTest, UnphasableFirstPositionDoesNotDereferenceEndIterator) {
+  DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
+
+  // Position 100 has two alleles supported by the exact same reads (e.g.
+  // duplicate read keys from supplementary alignments), which simultaneously:
+  // 1. Exercises Build() when a read supports two alleles at positions_[0]
+  //    (pos_it == positions_.begin()).
+  // 2. Makes all starting scores at position 100 equal so MaxScore(0) returns
+  //    scores_.end() after positions 110 and 120 have been phased.
+  std::vector<DeepVariantCallStruct> candidates = {
+      MakeCandidate(
+          100, 101,
+          {{"A", {"read1/0", "read2/0"}}, {"C", {"read1/0", "read2/0"}}}),
+      MakeCandidate(110, 111,
+                    {{"A", {"read3/0", "read4/0", "read5/0"}},
+                     {"C", {"read6/0", "read7/0", "read8/0"}}}),
+      MakeCandidate(120, 121,
+                    {{"G", {"read3/0", "read4/0", "read5/0"}},
+                     {"T", {"read6/0", "read7/0", "read8/0"}}}),
+  };
+
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(8);
+
+  nucleus::StatusOr<std::vector<int>> phases =
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
+  ASSERT_TRUE(phases.ok());
+  EXPECT_THAT(phases.ValueOrDie(), ElementsAreArray({0, 0, 1, 1, 1, 2, 2, 2}));
+  EXPECT_THAT(direct_phasing.GetPhasedVariants(),
+              ElementsAreArray(
+                  std::vector<PhasedVariant>{{.position = 110,
+                                              .phase_1_bases = "A",
+                                              .phase_2_bases = "C",
+                                              .is_first_in_block = true},
+                                             {.position = 120,
+                                              .phase_1_bases = "G",
+                                              .phase_2_bases = "T",
+                                              .is_first_in_block = false}}));
+
+  for (auto read : reads) {
+    delete read;
+  }
+}
+
+TEST(DirectPhasingTest,
+     DuplicateReadSupportAtSecondPositionPreservesFirstPosition) {
+  DirectPhasing direct_phasing = CreateDefaultDirectPhasing();
+
+  // read10/0 supports both alleles at position 110 (positions_[1]). Ensure no
+  // spurious same-position edge is added at 110 that would drop position 100
+  // from GetPhasedVariants().
+  std::vector<DeepVariantCallStruct> candidates = {
+      MakeCandidate(100, 101,
+                    {{"A", {"read1/0", "read2/0", "read3/0"}},
+                     {"C", {"read4/0", "read5/0", "read6/0"}}}),
+      MakeCandidate(110, 111,
+                    {{"A", {"read1/0", "read2/0", "read3/0", "read10/0"}},
+                     {"C", {"read7/0", "read8/0", "read9/0", "read10/0"}}}),
+      MakeCandidate(120, 121,
+                    {{"G", {"read1/0", "read2/0", "read3/0"}},
+                     {"T", {"read7/0", "read8/0", "read9/0"}}}),
+  };
+
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(10);
+
+  nucleus::StatusOr<std::vector<int>> phases =
+      direct_phasing.PhaseReads(CandidatePtrs(candidates), reads);
+  ASSERT_TRUE(phases.ok());
+  EXPECT_THAT(direct_phasing.GetPhasedVariants(),
+              testing::AnyOf(ElementsAreArray(std::vector<PhasedVariant>{
+                                 {.position = 100,
+                                  .phase_1_bases = "A",
+                                  .phase_2_bases = "C",
+                                  .is_first_in_block = true},
+                                 {.position = 110,
+                                  .phase_1_bases = "A",
+                                  .phase_2_bases = "C",
+                                  .is_first_in_block = false},
+                                 {.position = 120,
+                                  .phase_1_bases = "G",
+                                  .phase_2_bases = "T",
+                                  .is_first_in_block = false}}),
+                             ElementsAreArray(std::vector<PhasedVariant>{
+                                 {.position = 100,
+                                  .phase_1_bases = "C",
+                                  .phase_2_bases = "A",
+                                  .is_first_in_block = true},
+                                 {.position = 110,
+                                  .phase_1_bases = "C",
+                                  .phase_2_bases = "A",
+                                  .is_first_in_block = false},
+                                 {.position = 120,
+                                  .phase_1_bases = "T",
+                                  .phase_2_bases = "G",
+                                  .is_first_in_block = false}})));
+
+  for (auto read : reads) {
+    delete read;
+  }
+}
+
+TEST(DirectPhasingTest,
+     SharedReadNamesAcrossSamplesInExtAreDeduplicated) {
+  // Duplicate read_names across two samples in allele_support_ext and
+  // ref_support_ext must not double-count ref depth or duplicate graph edges.
+  auto make_shared_candidate = [](int64_t pos,
+                                  const AlleleSupportMap& alt_map,
+                                  const RefSupport& ref_reads) {
+    DeepVariantCallStruct c = MakeCandidate(pos, pos + 1, alt_map, ref_reads);
+    for (auto& [allele, infos] : c.allele_support_ext) {
+      for (auto& info : infos) {
+        info.sample_name = "tumor";
+      }
+      const size_t orig = infos.size();
+      for (size_t i = 0; i < orig; ++i) {
+        ReadSupportStruct dup = infos[i];
+        dup.sample_name = "normal";
+        infos.push_back(std::move(dup));
+      }
+    }
+    for (auto& info : c.ref_support_ext) {
+      info.sample_name = "tumor";
+    }
+    const size_t orig_ref = c.ref_support_ext.size();
+    for (size_t i = 0; i < orig_ref; ++i) {
+      ReadSupportStruct dup = c.ref_support_ext[i];
+      dup.sample_name = "normal";
+      c.ref_support_ext.push_back(std::move(dup));
+    }
+    return c;
+  };
+
+  std::vector<DeepVariantCallStruct> unique_candidates = {
+      MakeCandidate(100, 101, {{"C", {"read1/0", "read2/0", "read3/0"}}},
+                    {"read4/0", "read5/0", "read6/0"}),
+      MakeCandidate(110, 111, {{"G", {"read1/0", "read2/0", "read3/0"}}},
+                    {"read4/0", "read5/0", "read6/0"}),
+      // 2 unique ref reads (below kMinRefAlleleDepth=3). Duplicating them
+      // across samples gives 4, which must not pass the depth filter.
+      MakeCandidate(120, 121, {{"T", {"read1/0", "read2/0", "read3/0"}}},
+                    {"read4/0", "read5/0"}),
+  };
+  std::vector<DeepVariantCallStruct> shared_candidates = {
+      make_shared_candidate(100, {{"C", {"read1/0", "read2/0", "read3/0"}}},
+                            {"read4/0", "read5/0", "read6/0"}),
+      make_shared_candidate(110, {{"G", {"read1/0", "read2/0", "read3/0"}}},
+                            {"read4/0", "read5/0", "read6/0"}),
+      make_shared_candidate(120, {{"T", {"read1/0", "read2/0", "read3/0"}}},
+                            {"read4/0", "read5/0"}),
+  };
+
+  std::vector<const nucleus::ReadStruct*> reads = CreateTestReads(6);
+
+  DirectPhasing dp_unique = CreateDefaultDirectPhasing();
+  nucleus::StatusOr<std::vector<int>> phases_unique =
+      dp_unique.PhaseReads(CandidatePtrs(unique_candidates), reads);
+  ASSERT_TRUE(phases_unique.ok());
+
+  DirectPhasing dp_shared = CreateDefaultDirectPhasing();
+  nucleus::StatusOr<std::vector<int>> phases_shared =
+      dp_shared.PhaseReads(CandidatePtrs(shared_candidates), reads);
+  ASSERT_TRUE(phases_shared.ok());
+
+  EXPECT_EQ(phases_shared.ValueOrDie(), phases_unique.ValueOrDie());
+  EXPECT_EQ(dp_shared.GetPhasedVariants().size(), 2);
+  EXPECT_EQ(dp_shared.GetPhasedVariants(), dp_unique.GetPhasedVariants());
+
+  for (auto read : reads) {
+    delete read;
+  }
+}
 
 }  // namespace deepvariant
 }  // namespace genomics

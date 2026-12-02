@@ -93,25 +93,31 @@ READS_PARENT2_ = flags.DEFINE_string(
         ' --ref. Can provide multiple BAMs (comma-separated).'
     ),
 )
-DOWNSAMPLE_FRACTION_CHILD_ = flags.DEFINE_float(
+DOWNSAMPLE_FRACTION_CHILD_ = make_examples_options.define_downsample_fraction_flag(
     'downsample_fraction_child',
     NO_DOWNSAMPLING,
     'If not '
     + str(NO_DOWNSAMPLING)
-    + ' must be a value between 0.0 and 1.0. '
-    'Reads will be kept (randomly) with a probability of downsample_fraction '
-    'from the input child BAM. This argument makes it easy to create examples '
-    'as though the input BAM had less coverage.',
+    + ' must be a value between 0.0 and 1.0 or a uniform distribution '
+    'U(min, max) with 0.0 < min <= max <= 1.0. '
+    'Reads will be kept (randomly) with a probability of '
+    'downsample_fraction from the input child BAM (drawn per region when '
+    'U(min, max) is specified). Reads spanning a region boundary are '
+    'sampled independently in each region. This argument makes it easy to '
+    'create examples as though the input BAM had less coverage.',
 )
-DOWNSAMPLE_FRACTION_PARENTS_ = flags.DEFINE_float(
+DOWNSAMPLE_FRACTION_PARENTS_ = make_examples_options.define_downsample_fraction_flag(
     'downsample_fraction_parents',
     NO_DOWNSAMPLING,
     'If not '
     + str(NO_DOWNSAMPLING)
-    + ' must be a value between 0.0 and 1.0. '
-    'Reads will be kept (randomly) with a probability of downsample_fraction '
-    'from the input parent BAMs. This argument makes it easy to create examples'
-    ' as though the input BAMs had less coverage.',
+    + ' must be a value between 0.0 and 1.0 or a uniform distribution '
+    'U(min, max) with 0.0 < min <= max <= 1.0. '
+    'Reads will be kept (randomly) with a probability of '
+    'downsample_fraction from the input parent BAMs (drawn per region '
+    'when U(min, max) is specified). Reads spanning a region boundary are '
+    'sampled independently in each region. This argument makes it easy to '
+    'create examples as though the input BAMs had less coverage.',
 )
 SAMPLE_NAME_ = flags.DEFINE_string(
     'sample_name',
@@ -286,10 +292,16 @@ def trio_samples_from_flags(add_flags=True, flags_obj=None):
       )
 
     if DOWNSAMPLE_FRACTION_CHILD_.value != NO_DOWNSAMPLING:
-      child_options.downsample_fraction = DOWNSAMPLE_FRACTION_CHILD_.value
+      make_examples_options.apply_downsample_fraction_to_sample_options(
+          child_options, DOWNSAMPLE_FRACTION_CHILD_.value
+      )
     if DOWNSAMPLE_FRACTION_PARENTS_.value != NO_DOWNSAMPLING:
-      parent1_options.downsample_fraction = DOWNSAMPLE_FRACTION_PARENTS_.value
-      parent2_options.downsample_fraction = DOWNSAMPLE_FRACTION_PARENTS_.value
+      make_examples_options.apply_downsample_fraction_to_sample_options(
+          parent1_options, DOWNSAMPLE_FRACTION_PARENTS_.value
+      )
+      make_examples_options.apply_downsample_fraction_to_sample_options(
+          parent2_options, DOWNSAMPLE_FRACTION_PARENTS_.value
+      )
 
     if PILEUP_IMAGE_HEIGHT_CHILD_.value:
       child_options.pileup_height = PILEUP_IMAGE_HEIGHT_CHILD_.value

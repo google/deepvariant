@@ -2,7 +2,7 @@
 ##FILTER=<ID=PASS,Description="All filters passed">
 ##FILTER=<ID=RefCall,Description="Genotyping model thinks this site is reference.">
 ##FILTER=<ID=LowQual,Description="Confidence in this variant being real is below calling threshold.">
-##FILTER=<ID=NoCall,Description="Site has depth=0 resulting in no call.">
+##FILTER=<ID=NoCall,Description="Site has insufficient depth or low confidence resulting in no call.">
 ##INFO=<ID=END,Number=1,Type=Integer,Description="End position (for use with symbolic alleles)">
 ##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
 ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Conditional genotype quality">
@@ -10,6 +10,8 @@
 ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description="Minimum DP observed within the GVCF block.">
 ##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Read depth for each allele">
 ##FORMAT=<ID=VAF,Number=A,Type=Float,Description="Variant allele fractions.">
+##FORMAT=<ID=AD_HP1,Number=R,Type=Integer,Description="Allele depths for HP1 reads.">
+##FORMAT=<ID=AD_HP2,Number=R,Type=Integer,Description="Allele depths for HP2 reads.">
 ##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred-scaled genotype likelihoods rounded to the closest integer">
 ##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set">
 ##FORMAT=<ID=MF,Number=R,Type=Float,Description="Methylation fraction for each of the reference and alternate allele">
@@ -17,7 +19,7 @@
 ##FORMAT=<ID=MT,Number=1,Type=String,Description="Methylation type: 0/0=Unmethylated, 0/1=Heterozygous, 1/1=Methylated">
 ##FORMAT=<ID=MI,Number=1,Type=Float,Description="Allele-specific methylation score: p-value for Wilcoxon Rank-Sum test based on the observed difference in methylation between haplotypes.">
 ##FORMAT=<ID=MED_DP,Number=1,Type=Integer,Description="Median DP observed within the GVCF block rounded to the nearest integer.">
-##DeepVariant_version=1.10.0
+##DeepVariant_version=1.11.0
 ##contig=<ID=chr20,length=63025520>
 #CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	NA12878
 chr20	59777010	.	C	CCTCACTCAGGACCCTCCATGGTGTCACCTCCATCCTCACTCAGGACCCTCCATGGTGTCACCTCCATCCTCACCAGGATCCCCTGTAAGTGTCACCTCCATCCTCACCAGGACCCTCCATGAGTGTCACCTCCATCCTCACTCAGGACCCTCCATGGTGTCACCTCCATCCTCA	0.5	NoCall	.	GT:GQ:DP:AD:VAF:PL	./.:0:0:0,0:0:0,0

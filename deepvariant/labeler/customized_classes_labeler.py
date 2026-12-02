@@ -28,9 +28,26 @@
 # POSSIBILITY OF SUCH DAMAGE.
 """variant_labeler for DeepVariant."""
 
+from collections.abc import Iterable, Iterator, Sequence
+from typing import Any, Optional
+
 from deepvariant.labeler import positional_labeler
 from deepvariant.labeler import variant_labeler
+from third_party.nucleus.io.python import range_struct
+from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.util import struct_utils
+
+
+def strip_variant_affixes(pos: int, ref: str, alt: str) -> tuple[int, str, str]:
+  """Strips common suffix and prefix between REF and ALT alleles."""
+  while len(ref) > 1 and len(alt) > 1 and ref[-1] == alt[-1]:
+    ref = ref[:-1]
+    alt = alt[:-1]
+  while len(ref) > 1 and len(alt) > 1 and ref[0] == alt[0]:
+    ref = ref[1:]
+    alt = alt[1:]
+    pos += 1
+  return pos, ref, alt
 
 
 # ---------------------------------------------------------------------------
@@ -39,75 +56,121 @@ from third_party.nucleus.util import struct_utils
 class CustomizedClassesVariantLabel(variant_labeler.VariantLabel):
   """Dataclass containing information about a label assigned to a variant.
 
+  NOTE: This labeler is used specifically for DeepSomatic (somatic variant
+  calling), where `--labeler_algorithm=customized_classes_labeler` and
+  `--customized_classes_labeler_classes_list="ref,germline,somatic"`. Standard
+  germline DeepVariant uses HaplotypeVariantLabeler / VariantLabel (diploid
+  0/0, 0/1, 1/1) and is completely unaffected by this class.
+
   Attributes:
     is_confident: bool. True if we could confidently assign a label to this
       variant, False otherwise.
     variant: nucleus.protos.Variant proto that we assigned a label for.
-    class_status: string. One of the keys in classes_dict
+    truth_variants: Sequence of nucleus.protos.Variant truth variants at this
+      position.
+    classes_dict: dict[str, int]. Map of class name to integer label.
+    info_field_name: string. Name of the INFO field in truth VCF containing
+      class status.
   """
 
-  classes_dict = None
-  info_field_name = None
-
   def __init__(
-      self, is_confident, variant, truth_variant, classes_list, info_field_name
+      self,
+      is_confident: bool,
+      variant: variants_pb2.Variant,
+      truth_variants: Optional[Sequence[variants_pb2.Variant]],
+      classes_list: str,
+      info_field_name: str,
   ):
-    self.info_field_name = info_field_name
-    self.classes_dict = {k: v for v, k in enumerate(classes_list.split(','))}
-    self.is_confident = is_confident
-    self.variant = variant
-    self.truth_variant = truth_variant
+    super().__init__(is_confident=is_confident, variant=variant)
+    self.info_field_name: str = info_field_name
+    self.classes_dict: dict[str, int] = {
+        k: v for v, k in enumerate(classes_list.split(','))
+    }
+    self.is_confident: bool = is_confident
+    self.variant: variants_pb2.Variant = variant
+    self.truth_variants: Sequence[variants_pb2.Variant] = [
+        tv.to_proto() if hasattr(tv, 'to_proto') else tv
+        for tv in truth_variants or []
+    ]
 
-  def get_class(self):
+  @property
+  def truth_variant(self) -> Optional[variants_pb2.Variant]:
+    """Backwards compatibility property returning the first truth variant."""
+    return self.truth_variants[0] if self.truth_variants else None
+
+  def get_class(self) -> int:
     """Returns the class of the label."""
     try:
-      return self.classes_dict[self.get_class_status(self.truth_variant.info)]
+      classes = [
+          self.classes_dict[self.get_class_status(tv.info)]
+          for tv in self.truth_variants
+          if tv.info and self.info_field_name in tv.info
+      ]
+      return max(classes) if classes else 0
     except ValueError:
       return 0
 
-  def label_for_alt_alleles(self, alt_alleles_indices):
-    """Computes the label value for an example.
+  def _strip_variant_affixes(
+      self, pos: int, ref: str, alt: str
+  ) -> tuple[int, str, str]:
+    """Strips common suffix and prefix between REF and ALT alleles."""
+    return strip_variant_affixes(pos, ref, alt)
 
-    This function computes the TensorFlow label value (0, 1, 2, .. N-1) we train
-    DeepVariant to predict.
-    The `alt_alleles_indices` being passed in is from the candidates (not
-    truth), so they could still have multiple alts. If any of the alt alleles
-    matches the truth, we'll return the label of the truth.
-    TODO: Fix multi-allelic cases. Add corresponding unit test cases.
-    Note that this function currently doesn't handle multi-allelic cases
-    correctly. For example it assumes `truth_alt` is the first one.
+  def label_for_alt_alleles(self, alt_alleles_indices: Sequence[int]) -> int:
+    """Computes the label value for an example in DeepSomatic.
+
+    This function computes the integer classification label (0, 1, 2, .. N-1)
+    for DeepSomatic training examples (e.g. 0=ref, 1=germline, 2=somatic).
+    When candidate alternate alleles match multiple overlapping truth variants,
+    the label with highest priority (determined by list order in
+    `--customized_classes_labeler_classes_list`, e.g. somatic > germline > ref)
+    is retained.
 
     Args:
-      alt_alleles_indices: list[int]. A list of the alt_allele_indices.
+      alt_alleles_indices: Sequence[int]. A list of the alt_allele_indices.
 
     Returns:
       int >= 0. Label for the classes in `classes_dict`.
     """
-    if not self.truth_variant:
+    if not self.truth_variants:
       return 0
 
-    if self.truth_variant.calls:
-      if self.truth_variant.calls[0].genotype == [0, 0]:
-        return 0
-
-    # If the ref of the candidate and the truth doesn't match, return 0 (ref).
-    if self.truth_variant.reference_bases != self.variant.reference_bases:
-      return 0
-    true_class_status = self.get_class_status(self.truth_variant.info)
-    truth_alt = self.truth_variant.alternate_bases[0]
     # Default is label 0. Usually reference.
     label = 0
-    # Note that this logic below might not be the best when
-    # `alt_alleles_indices` is a composite one, like [0, 1]. For now we'll
-    # return the corresponding label if any of them matches truth_alt.
+
     for ind in alt_alleles_indices:
-      if self.variant.alternate_bases[ind] == truth_alt:
-        # allele in called variant is the same as truth_alt
-        label = self.classes_dict[true_class_status]
+      cand_pos, cand_ref, cand_alt = self._strip_variant_affixes(
+          self.variant.start,
+          self.variant.reference_bases,
+          self.variant.alternate_bases[ind],
+      )
+
+      for truth_var in self.truth_variants:
+        if truth_var.calls and truth_var.calls[0].genotype == [0, 0]:
+          continue
+
+        for truth_alt_base in truth_var.alternate_bases:
+          t_pos, t_ref, t_alt = self._strip_variant_affixes(
+              truth_var.start, truth_var.reference_bases, truth_alt_base
+          )
+
+          # Check exact match on affix-stripped (start, ref, alt).
+          # This handles:
+          # 1. Indel representation differences (e.g. truth ref='GAAA',
+          #    alt='GAA' vs candidate ref='GA', alt='G' both strip to
+          #    (pos, 'GA', 'G')).
+          # 2. Multi-allelic truth records with >1 alt allele.
+          # 3. Multiple overlapping truth records at the same position.
+          if cand_pos == t_pos and cand_ref == t_ref and cand_alt == t_alt:
+            true_class_status = self.get_class_status(truth_var.info)
+            cand_label = self.classes_dict[true_class_status]
+            if cand_label > label:
+              label = cand_label
+            break
 
     return label
 
-  def get_class_status(self, info_field):
+  def get_class_status(self, info_field: Any) -> str:
     """Extract class status from nucleus.protos.Variant.info.
 
     Args:
@@ -135,10 +198,10 @@ class CustomizedClassesVariantLabel(variant_labeler.VariantLabel):
         info_field, self.info_field_name, True
     )
 
-    if class_status not in self.classes_dict.keys():
+    if class_status not in self.classes_dict:
       raise ValueError(
           'class_status status unknown: {}. Known status: {}'.format(
-              class_status, self.classes_dict.keys()
+              class_status, list(self.classes_dict.keys())
           )
       )
     return class_status
@@ -150,13 +213,22 @@ class CustomizedClassesVariantLabel(variant_labeler.VariantLabel):
 class CustomizedClassesVariantLabeler(
     positional_labeler.PositionalVariantLabeler
 ):
-  """Extracts the class of the variant (possible values are keys in
+  """Extracts the class of the variant for DeepSomatic.
 
-  `classes_dict`) from INFO/`info_field_name` field in VCF file.
+  Used in DeepSomatic example generation to assign multi-class labels (such as
+  ref, germline, somatic) from the INFO/`info_field_name` field in the truth
+  VCF.
   """
 
   def __init__(
-      self, truth_vcf_reader, confident_regions, classes_list, info_field_name
+      self,
+      truth_vcf_reader: Any,
+      confident_regions: Any,
+      classes_list: str,
+      info_field_name: str,
+      max_insertion_size: Optional[int] = None,
+      max_deletion_size: Optional[int] = None,
+      filter_unmatched_indels_only: bool = True,
   ):
     """Creates a new CustomizedClassesVariantLabeler.
 
@@ -168,6 +240,15 @@ class CustomizedClassesVariantLabeler(
       classes_list: A common-separated string of classes.
       info_field_name: the name in INFO field where we should get the customized
         field from.
+      max_insertion_size: Optional[int]. Maximum insertion size (in bp) for
+        candidate variants. Candidates exceeding this threshold will be marked
+        as not confident (is_confident=False).
+      max_deletion_size: Optional[int]. Maximum deletion size (in bp) for
+        candidate variants. Candidates exceeding this threshold will be marked
+        as not confident (is_confident=False).
+      filter_unmatched_indels_only: bool. If True, only filter candidate indels
+        exceeding max size that do not match a truth variant. If False, filter
+        all candidate indels exceeding max size regardless of truth match.
 
     Raises:
       ValueError: if vcf_reader is None.
@@ -175,10 +256,68 @@ class CustomizedClassesVariantLabeler(
     super(CustomizedClassesVariantLabeler, self).__init__(
         truth_vcf_reader=truth_vcf_reader, confident_regions=confident_regions
     )
-    self.classes_list = classes_list
-    self.info_field_name = info_field_name
+    self.classes_list: str = classes_list
+    self.info_field_name: str = info_field_name
+    self.max_insertion_size: Optional[int] = max_insertion_size
+    self.max_deletion_size: Optional[int] = max_deletion_size
+    self.filter_unmatched_indels_only: bool = filter_unmatched_indels_only
 
-  def label_variants(self, variants, region=None):
+  def _variant_exceeds_indel_size(
+      self,
+      variant: variants_pb2.Variant,
+      truth_variants: Sequence[variants_pb2.Variant],
+  ) -> bool:
+    """Checks if candidate variant has an indel exceeding size limits."""
+    for alt in variant.alternate_bases:
+      cand_pos, cand_ref, cand_alt = strip_variant_affixes(
+          variant.start, variant.reference_bases, alt
+      )
+      ins_size = (
+          len(cand_alt) - len(cand_ref) if len(cand_alt) > len(cand_ref) else 0
+      )
+      del_size = (
+          len(cand_ref) - len(cand_alt) if len(cand_ref) > len(cand_alt) else 0
+      )
+
+      is_exceeding = (
+          self.max_insertion_size is not None
+          and ins_size > self.max_insertion_size
+      ) or (
+          self.max_deletion_size is not None
+          and del_size > self.max_deletion_size
+      )
+
+      if is_exceeding:
+        if not self.filter_unmatched_indels_only:
+          return True
+
+        # When filter_unmatched_indels_only is True, check if this specific
+        # exceeding allele matches a truth variant.
+        allele_matches_truth = False
+        for truth_var in truth_variants:
+          if truth_var.calls and truth_var.calls[0].genotype == [0, 0]:
+            continue
+          for truth_alt in truth_var.alternate_bases:
+            t_pos, t_ref, t_alt = strip_variant_affixes(
+                truth_var.start, truth_var.reference_bases, truth_alt
+            )
+            if cand_pos == t_pos and cand_ref == t_ref and cand_alt == t_alt:
+              allele_matches_truth = True
+              break
+          if allele_matches_truth:
+            break
+
+        # If any exceeding allele fails to match truth, drop the candidate.
+        if not allele_matches_truth:
+          return True
+
+    return False
+
+  def label_variants(
+      self,
+      variants: Iterable[variants_pb2.Variant],
+      region: Optional[range_struct.RangeStruct] = None,
+  ) -> Iterator[CustomizedClassesVariantLabel]:
     """Gets label information for each variant in variants.
 
     This is the primary API for assigning labels to variants. This function
@@ -202,12 +341,19 @@ class CustomizedClassesVariantLabeler(
       A VariantLabel object for each variant in variants, in order.
     """
     for variant in variants:
-      is_confident, truth_variant = self._match(variant)
+      is_confident, truth_variants = self._match_all(variant)
+
+      if is_confident and (
+          self.max_insertion_size is not None
+          or self.max_deletion_size is not None
+      ):
+        if self._variant_exceeds_indel_size(variant, truth_variants):
+          is_confident = False
 
       yield CustomizedClassesVariantLabel(
           is_confident=is_confident,
           variant=variant,
-          truth_variant=truth_variant,
+          truth_variants=truth_variants,
           classes_list=self.classes_list,
           info_field_name=self.info_field_name,
       )

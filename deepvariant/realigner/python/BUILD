@@ -14,6 +14,7 @@ pybind_extension(
         "//deepvariant/realigner:fast_pass_aligner",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -27,6 +28,7 @@ pybind_library(
         "//deepvariant/realigner:fast_pass_aligner",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -57,6 +59,30 @@ pybind_library(
     ],
 )
 
+pybind_extension(
+    name = "debruijn_graph_exp",
+    srcs = ["debruijn_graph_exp_pybind.cc"],
+    deps = [
+        "//deepvariant/realigner:debruijn_graph_exp",
+        "//third_party/nucleus/core/python:type_caster_nucleus_status",
+        "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
+        "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
+    ],
+)
+
+pybind_library(
+    name = "debruijn_graph_exp_cclib",
+    srcs = ["debruijn_graph_exp_pybind.cc"],
+    deps = [
+        "//deepvariant/realigner:debruijn_graph_exp",
+        "//third_party/nucleus/core/python:type_caster_nucleus_status",
+        "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
+        "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
+    ],
+)
+
 py_test(
     name = "debruijn_graph_wrap_test",
     size = "small",
@@ -68,13 +94,14 @@ py_test(
         "//deepvariant/protos:realigner_py_pb2",
         "//third_party/nucleus/io:fasta",
         "//third_party/nucleus/io:sam",
+        "//third_party/nucleus/io/python:read_struct",
+        "//third_party/nucleus/testing:py_test_utils",
         "//third_party/nucleus/util:ranges",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
 )
 
-# CLIF wrap for the SSW C++ interface.
 pybind_extension(
     name = "ssw",
     srcs = ["ssw_pybind.cc"],
@@ -107,7 +134,6 @@ py_test(
     srcs = ["ssw_wrap_test.py"],
     deps = [
         ":ssw",
-        "//third_party/nucleus/io:clif_postproc",
         "@absl_py//absl/testing:absltest",
     ],
 )
@@ -118,7 +144,6 @@ py_test(
     srcs = ["ssw_misc_test.py"],
     deps = [
         ":ssw",
-        "//third_party/nucleus/io:clif_postproc",
         "@absl_py//absl/testing:absltest",
     ],
 )

@@ -29,6 +29,19 @@ http_archive(
     ],
 )
 
+# libdeflate is a faster DEFLATE/gzip codec than zlib. htslib uses it for bgzf
+# (BAM) (de)compression when built with HAVE_LIBDEFLATE; BAM bgzf decoding is the
+# dominant codec cost when reading reads in make_examples.
+http_archive(
+    name = "libdeflate",
+    build_file = "//:third_party/libdeflate.BUILD",
+    sha256 = "ed1454166ced78913ff3809870a4005b7170a6fd30767dc478a09b96847b9c2a",
+    strip_prefix = "libdeflate-1.20",
+    urls = [
+        "https://github.com/ebiggers/libdeflate/archive/refs/tags/v1.20.tar.gz",
+    ],
+)
+
 http_archive(
     name = "libssw",
     build_file = "//:third_party/libssw.BUILD",
@@ -38,55 +51,71 @@ http_archive(
     urls = [
         "https://github.com/mengyao/Complete-Striped-Smith-Waterman-Library/archive/v1.2.5.tar.gz",
     ],
+    patches = [
+        # Fix int32_t overflow in banded_sw() causing segfault with large
+        # indels. See https://github.com/google/deepvariant/issues/1060
+        "//:third_party/libssw_banded_sw_int64_fix.patch",
+        # Widen the banded_sw() band up to the full matrix, and fail the trace
+        # back if it leaves the band. Without this the CIGAR depends on
+        # uninitialized memory, which made realignment non-deterministic.
+        "//:third_party/libssw_banded_sw_trace_back.patch",
+    ],
+    patch_args = ["-p1"],
 )
 
 http_archive(
-    name = "gbwt",
-    build_file = "//:third_party/gbwt.BUILD",
-    sha256 = "21d3679349ef9809a886da50f0a2036eba0c172b97826a7882322f81649397e2",
-    strip_prefix = "gbwt-0b3aacbea6f7d285a3c5fbd0a22b4aa2ac8957d6",
+    name = "simple_sds",
+    build_file = "//:third_party/simple_sds.BUILD",
+    sha256 = "6e76bfaf1d2218305e77870587d4dc11e4f11e7c28932c51cd202902e85820bc",
+    strip_prefix = "simple-sds-0.4.2",
     urls = [
-        "https://github.com/mobinasri/gbwt/archive/0b3aacbea6f7d285a3c5fbd0a22b4aa2ac8957d6.zip",
+        "https://github.com/jltsiren/simple-sds/archive/refs/tags/v0.4.2.tar.gz",
+    ],
+)
+
+# Fetched from crates.io rather than the GitHub tag: htscodecs is a git
+# submodule of htscodecs-wrapper, so the GitHub tag tarball does not contain
+# the vendored htscodecs C sources or their license, while the published crate
+# (which is what Cargo actually builds) does.
+http_archive(
+    name = "htscodecs_wrapper",
+    build_file = "//:third_party/htscodecs_wrapper.BUILD",
+    sha256 = "7b390da60ef6db0f282035a6d6fc7c0513799db0d7b995c86f2eccbff7c7703a",
+    strip_prefix = "htscodecs-wrapper-0.1.0",
+    # Bazel cannot infer the archive format from the ".crate" extension.
+    type = "tar.gz",
+    urls = [
+        "https://static.crates.io/crates/htscodecs-wrapper/htscodecs-wrapper-0.1.0.crate",
     ],
 )
 
 http_archive(
-    name = "libhandlegraph",
-    build_file = "//:third_party/libhandlegraph.BUILD",
-    sha256 = "078dee9ab07996193117b54d75f6e4cfd881851da5e3c3e3d8c669c7eefeaaa2",
-    strip_prefix = "libhandlegraph-b2fc22c552440076b340306fc660b4fa309fb005",
+    name = "gbz",
+    build_file = "//:third_party/gbz.BUILD",
+    sha256 = "bbc4bc8e987f25a901634f1f7675989aef2fafd72495a16989b7cccf5612eeda",
+    strip_prefix = "gbwt-rs-0.7",
     urls = [
-        "https://github.com/mobinasri/libhandlegraph/archive/b2fc22c552440076b340306fc660b4fa309fb005.zip",
+        "https://github.com/jltsiren/gbwt-rs/archive/refs/tags/v0.7.tar.gz",
     ],
 )
 
 http_archive(
-    name = "sdsl_lite",
-    build_file = "//:third_party/sdsl_lite.BUILD",
-    sha256 = "24c454fae9f2b4e5d20ce7df9817027e1315bef2eca519e0f123a0b970b757d2",
-    strip_prefix = "sdsl_lite-4cb63b65854983bec395d799aaff342bd0cc376f",
+    name = "pggname",
+    build_file = "//:third_party/pggname.BUILD",
+    sha256 = "82fc1921dec4ade33f81b75d4ab670077c2bd9521b447bc7150228c37754c348",
+    strip_prefix = "pggname-0.3",
     urls = [
-        "https://github.com/mobinasri/sdsl_lite/archive/4cb63b65854983bec395d799aaff342bd0cc376f.zip",
+        "https://github.com/jltsiren/pggname/archive/refs/tags/v0.3.tar.gz",
     ],
 )
 
 http_archive(
-    name = "gbwtgraph",
-    build_file = "//:third_party/gbwtgraph.BUILD",
-    sha256 = "40c41c34b152a1eea6991e1acfdad8875e0c738e24cd36ca22dab5187c99a910",
-    strip_prefix = "gbwtgraph-c96ca88b65fc40ac4bd371319a29111015d38904",
+    name = "gbz_base",
+    build_file = "//:third_party/gbz_base.BUILD",
+    sha256 = "59b5358556954e5a301c86968b8d28c41b4a30ba52b68693207fc81b25d9ab2b",
+    strip_prefix = "gbz-base-0.6.1",
     urls = [
-        "https://github.com/mobinasri/gbwtgraph/archive/c96ca88b65fc40ac4bd371319a29111015d38904.zip",
-    ],
-)
-
-http_archive(
-    name = "libdivsufsort",
-    build_file = "//:third_party/libdivsufsort.BUILD",
-    sha256 = "6a94e0ae99824b027a732062fab2ebd16091ada33ba1b90ba0e9892f2afec8b8",
-    strip_prefix = "libdivsufsort-22e6b23e619ff50fd086844b6e618d53ca9d53bd",
-    urls = [
-        "https://github.com/simongog/libdivsufsort/archive/22e6b23e619ff50fd086844b6e618d53ca9d53bd.zip",
+        "https://github.com/jltsiren/gbz-base/archive/refs/tags/v0.6.1.tar.gz",
     ],
 )
 
@@ -95,6 +124,11 @@ local_repository(
     name = "org_tensorflow",
     path = "../tensorflow",
 )
+
+# Boost headers: empty on Linux (system Boost); Homebrew Boost on macOS.
+load("//third_party:boost_local.bzl", "boost_local")
+
+boost_local(name = "boost_local")
 
 # Required boilerplate for tf_workspace().
 # This is copied from https://github.com/tensorflow/tensorflow/blob/v2.3.0/WORKSPACE.
@@ -117,6 +151,7 @@ http_archive(
     name = "com_google_protobuf",
     build_file = "//:third_party/protobuf.BUILD",
     patch_args = ["-p1"],
+    patches = ["//:third_party/protobuf_py311_frame.patch"],
     sha256 = "5babb8571f1cceafe0c18e13ddb3be556e87e12ceea3463d6b0d0064e6cc1ac3",
     strip_prefix = "protobuf-21.9",
     url = "https://github.com/protocolbuffers/protobuf/archive/refs/tags/v21.9.zip",
@@ -143,7 +178,7 @@ py_repositories()
 python_register_toolchains(
     "python",
     ignore_root_user_error = True,
-    python_version = "3.10",
+    python_version = "3.12",
 )
 
 http_archive(
@@ -174,7 +209,13 @@ http_archive(
 )
 
 # Import all of the tensorflow dependencies.
-# Copied from tensorflow/WORKSPACE. Updated in v2.5.0:
+# Copied from tensorflow/WORKSPACE. Updated in v2.18.0:
+http_archive(
+    name = "rules_java",
+    sha256 = "c73336802d0b4882e40770666ad055212df4ea62cfa6edf9cb0f9d29828a0934",
+    url = "https://github.com/bazelbuild/rules_java/releases/download/5.3.5/rules_java-5.3.5.tar.gz",
+)
+
 load("@org_tensorflow//tensorflow:workspace3.bzl", "tf_workspace3")
 
 tf_workspace3()
@@ -191,8 +232,49 @@ load("@org_tensorflow//tensorflow:workspace0.bzl", "tf_workspace0")
 
 tf_workspace0()
 
-new_local_repository(
-    name = "clif",
-    build_file = "third_party/clif.BUILD",
-    path = "/usr/local",
+load(
+    "@local_tsl//third_party/gpus/cuda/hermetic:cuda_json_init_repository.bzl",
+    "cuda_json_init_repository",
 )
+
+cuda_json_init_repository()
+
+load(
+    "@cuda_redist_json//:distributions.bzl",
+    "CUDA_REDISTRIBUTIONS",
+    "CUDNN_REDISTRIBUTIONS",
+)
+load(
+    "@local_tsl//third_party/gpus/cuda/hermetic:cuda_redist_init_repositories.bzl",
+    "cuda_redist_init_repositories",
+    "cudnn_redist_init_repository",
+)
+
+cuda_redist_init_repositories(
+    cuda_redistributions = CUDA_REDISTRIBUTIONS,
+)
+
+cudnn_redist_init_repository(
+    cudnn_redistributions = CUDNN_REDISTRIBUTIONS,
+)
+
+load(
+    "@local_tsl//third_party/gpus/cuda/hermetic:cuda_configure.bzl",
+    "cuda_configure",
+)
+
+cuda_configure(name = "local_config_cuda")
+
+load(
+    "@local_tsl//third_party/nccl/hermetic:nccl_redist_init_repository.bzl",
+    "nccl_redist_init_repository",
+)
+
+nccl_redist_init_repository()
+
+load(
+    "@local_tsl//third_party/nccl/hermetic:nccl_configure.bzl",
+    "nccl_configure",
+)
+
+nccl_configure(name = "local_config_nccl")

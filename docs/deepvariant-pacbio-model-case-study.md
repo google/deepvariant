@@ -4,11 +4,17 @@ In this case study we describe applying DeepVariant to PacBio HiFi reads to call
 variants. We will call small variants from a publicly available whole genome
 HiFi dataset from PacBio.
 
+There are two ways to run this case study: a step-by-step process using Docker
+(detailed below), and a
+[streamlined Nextflow pipeline](#running-with-the-deepvariant_nf-nextflow-pipeline)
+(`deepvariant_nf`) that automates data staging, variant calling, and evaluation.
+
 ### Updated dataset
 
-We have updated the PacBio test data from HG003 Sequel-II to
-latest Revio with SPRQ chemistry data to showcase performance on the updated
-platform and chemistry. The full bam data is available [here](https://downloads.pacbcloud.com/public/revio/2024Q4/WGS/GIAB_trio/HG003/analysis/GRCh38.m84039_241002_000337_s3.hifi_reads.bc2020.bam).
+We have updated the PacBio test data from HG003 Sequel-II to latest Revio with
+SPRQ chemistry data to showcase performance on the updated platform and
+chemistry. The full bam data is available
+[here](https://downloads.pacbcloud.com/public/revio/2024Q4/WGS/GIAB_trio/HG003/analysis/GRCh38.m84039_241002_000337_s3.hifi_reads.bc2020.bam).
 
 The dataset used in this case-study has following attributes:
 
@@ -86,8 +92,8 @@ sudo docker run \
   --intermediate_results_dir "${OUTPUT_DIR}/${INTERMEDIATE_DIRECTORY}"
 ```
 
-By specifying `--model_type PACBIO`, you'll be using a model that is best
-suited for PacBio data.
+By specifying `--model_type PACBIO`, you'll be using a model that is best suited
+for PacBio data.
 
 NOTE: If you want to run each of the steps separately, add `--dry_run=true` to
 the command above to figure out what flags you need in each step. Based on the
@@ -142,13 +148,50 @@ sudo docker run \
   -l "${REGION}"
 ```
 
-Output:
+You can view the benchmarking summary with:
 
+```bash
+cat "${OUTPUT_DIR}/hg003.pacbio.chr20.happy.output.summary.csv"
 ```
-Benchmarking Summary:
-Type Filter  TRUTH.TOTAL  TRUTH.TP  TRUTH.FN  QUERY.TOTAL  QUERY.FP  QUERY.UNK  FP.gt  FP.al  METRIC.Recall  METRIC.Precision  METRIC.Frac_NA  METRIC.F1_Score  TRUTH.TOTAL.TiTv_ratio  QUERY.TOTAL.TiTv_ratio  TRUTH.TOTAL.het_hom_ratio  QUERY.TOTAL.het_hom_ratio
-INDEL    ALL        10628     10561        67        22651        70      11605     33     26       0.993696          0.993663        0.512339         0.993679                     NaN                     NaN                   1.748961                   2.152694
-INDEL   PASS        10628     10561        67        22651        70      11605     33     26       0.993696          0.993663        0.512339         0.993679                     NaN                     NaN                   1.748961                   2.152694
-  SNP    ALL        70166     70105        61       103664        70      33396      8      7       0.999131          0.999004        0.322156         0.999067                2.296566                1.713291                   1.883951                   1.420450
-  SNP   PASS        70166     70105        61       103664        70      33396      8      7       0.999131          0.999004        0.322156         0.999067                2.296566                1.713291                   1.883951                   1.420450
+
+## Running with the `deepvariant_nf` nextflow pipeline
+
+You can also run this case study end-to-end using our
+[deepvariant-nf Nextflow pipeline](https://github.com/google/deepvariant/blob/r1.10/pipelines/deepvariant_nf/README.md).
+The pipeline automates data staging, `make_examples`, `call_variants`,
+`postprocess_variants`, and `hap.py` benchmarking in a single workflow.
+
+Running this pipeline requires
+[Nextflow](https://docs.seqera.io/nextflow/install). If executing locally,
+ensure [Docker](https://docs.docker.com/get-started/get-docker/) is also
+installed and running.
+
+Run the pipeline locally with Docker (or use `-profile gcs` to run on Google
+Cloud Batch):
+
+```bash
+NXF_VER=25.04.2 nextflow run pipelines/deepvariant_nf/deepvariant.nf \
+  -config pipelines/nextflow.config \
+  -profile local \
+  --sample_sheet pipelines/deepvariant_nf/case_studies_public/quickstart/quickstart_deepvariant.yaml \
+  --uid_filter pacbio-chr20 \
+  --output_dir ./output_pacbio_chr20
 ```
+
+## Results
+
+After the pipeline completes, you can inspect the accuracy summary table in the
+output directory.
+
+```bash
+cat output_pacbio_chr20/happy.summary.md
+```
+
+<!-- mdformat: keep-sorted start -->
+
+uid          | sample | Type  | TRUTH.TOTAL | TRUTH.TP | TRUTH.FN | QUERY.TOTAL | QUERY.FP | Recall   | Precision | F1_Score
+:----------- | :----- | :---- | ----------: | -------: | -------: | ----------: | -------: | -------: | --------: | -------:
+pacbio-chr20 | HG003  | INDEL | 10628       | 10561    | 67       | 22651       | 70       | 0.993696 | 0.993663  | 0.993679
+pacbio-chr20 | HG003  | SNP   | 70166       | 70105    | 61       | 103664      | 70       | 0.999131 | 0.999004  | 0.999067
+
+<!-- mdformat: keep-sorted end -->

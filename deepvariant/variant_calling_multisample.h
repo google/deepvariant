@@ -34,6 +34,7 @@
 #ifndef LEARNING_GENOMICS_DEEPVARIANT_VARIANT_CALLING_MULTISAMPLE_H_
 #define LEARNING_GENOMICS_DEEPVARIANT_VARIANT_CALLING_MULTISAMPLE_H_
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -45,13 +46,19 @@
 #include <vector>
 
 #include "deepvariant/allelecounter.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "deepvariant/variant_calling_utils.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/util/samplers.h"
 
@@ -68,27 +75,21 @@ using learning::genomics::deepvariant::AlleleCount;
 using learning::genomics::deepvariant::AlleleCounter;
 using learning::genomics::deepvariant::AlleleType;
 using learning::genomics::deepvariant::DeepVariantCall;
+using learning::genomics::deepvariant::DeepVariantCallStruct;
 using learning::genomics::deepvariant::VariantCallerOptions;
 using nucleus::genomics::v1::Variant;
 
-// The alternate allele string for the gVCF "any" alternate allele.
-extern const char* const kGVCFAltAllele;
-
-// In a DeepVariantCall, reads can support an allele that didn't pass our
-// calling thresholds, an so don't appear in the Variant's alternate_bases()
-// list. Such reads are added to the supporting read map keyed to this string
-// value to indicate that they don't support reference but don't support an
-// alternate allele either.
-extern const char* const kSupportingUncalledAllele;
-
-// Constants for the AD (depth by allele), DP (total depth), VAF (variant
-// allele fraction), MF (methylation fraction), and MD (methylation depth)
-// format fields.
-extern const char* const kDPFormatField;
-extern const char* const kADFormatField;
-extern const char* const kVAFFormatField;
-extern const char* const kMFFormatField;
-extern const char* const kMDFormatField;
+// Re-exported from variant_calling_utils for backwards compatibility.
+using variant_calling_utils::kGVCFAltAllele;
+using variant_calling_utils::kSupportingUncalledAllele;
+using variant_calling_utils::kDPFormatField;
+using variant_calling_utils::kADFormatField;
+using variant_calling_utils::kVAFFormatField;
+using variant_calling_utils::kMFFormatField;
+using variant_calling_utils::kMDFormatField;
+using variant_calling_utils::kNoAltAllele;
+using variant_calling_utils::OrderAllele;
+using variant_calling_utils::AlleleMap;
 
 // Constants for:
 // NDP (depth in normal),
@@ -97,20 +98,6 @@ extern const char* const kMDFormatField;
 extern const char* const kDPNormalFormatField;
 extern const char* const kADNormalFormatField;
 extern const char* const kVAFNormalFormatField;
-
-// Implements the less functionality needed to use an Allele as a key in a map.
-struct OrderAllele {
-  bool operator()(const Allele& allele1, const Allele& allele2) const {
-    // Note we ignore count (and other potential fields) because they aren't
-    // relevant in uses of this map.
-    if (allele1.type() != allele2.type()) {
-      return allele1.type() < allele2.type();
-    } else {
-      return allele1.bases() < allele2.bases();
-    }
-  }
-};
-using AlleleMap = std::map<Allele, std::string, OrderAllele>;
 
 // Helper struct to store allele and position.
 struct AlleleAtPosition {
@@ -159,6 +146,22 @@ CreateComplexAllelesSupport(
         read_to_alt_alleles,
     int del_start, int del_len, absl::string_view del_allele_ref_bases);
 
+// Options controlling gVCF block generation in VariantCaller::MakeGvcfs().
+struct MakeGvcfsOptions {
+  // If true, populate the MED_DP (truncated median depth) FORMAT field.
+  bool include_med_dp = false;
+  // Number of leading AlleleCount entries to exclude from the region.
+  int left_padding = 0;
+  // Number of trailing AlleleCount entries to exclude from the region.
+  int right_padding = 0;
+  // If true, memoize reference confidence values up to `max_cache_coverage` and
+  // rescale higher-coverage counts into that range.
+  bool use_cache_table = true;
+  // Maximum total read depth stored in the reference confidence lookup table
+  // when `use_cache_table` is true. Must be >= 0.
+  int max_cache_coverage = 100;
+};
+
 // A very simple but highly sensitive variant caller.
 //
 // This class implements a very simple variant caller using the data
@@ -195,7 +198,9 @@ class VariantCaller {
   explicit VariantCaller(const VariantCallerOptions& options)
       : options_(options),
         sampler_(options.fraction_reference_sites_to_emit(),
-                 options.random_seed()) {
+                 options.random_seed()),
+        haploid_contigs_(options_.haploid_contigs().begin(),
+                         options_.haploid_contigs().end()) {
     CHECK_GE(options_.min_count_snps(), 0) << "min_count_snps must be >= 0";
     CHECK_GE(options_.min_count_indels(), 0) << "min_count_indels must be >= 0";
     CHECK_GE(options_.min_fraction_snps(), 0.0)
@@ -226,7 +231,7 @@ class VariantCaller {
                    ) const;
   // High-level API for calling variants in a region.
   //
-  // Generate DeepVariantCall candidates for each position of the window.
+  // Generate DeepVariantCallStruct candidates for each position of the window.
   // AlleleCount objects from all samples are processed together per position.
   // Candidates are generated for those positions where there is enough support
   // for a candidate. There are two steps:
@@ -235,19 +240,32 @@ class VariantCaller {
   //   read support then another attempt is made to generate candidate from all
   //   the reads of all the samples.
   // Logic is implemented in AlleleFilter() function.
-  std::vector<DeepVariantCall> CallsFromAlleleCounts(
-      const std::unordered_map<std::string, AlleleCounter*>&
-          allele_counters,
-      const std::string& target_sample,
-      const std::string& target_role = "");
+  std::vector<DeepVariantCallStruct> CallsFromAlleleCounts(
+      const std::unordered_map<std::string, AlleleCounter*>& allele_counters,
+      std::string target_sample, std::string target_role = "");
 
   // High-level API for calculating potential variant position in a region.
   // This function is almost identical to CallsFromAlleleCounts except it
   // only calculates candidate positions.
   std::vector<int> CallPositionsFromAlleleCounts(
       const std::unordered_map<std::string, AlleleCounter*>& allele_counters,
-      const std::string& target_sample,
-      const std::string& target_role = "");
+      std::string target_sample, std::string target_role = "");
+
+  // Configures half-open [start, end) pseudoautosomal (PAR) intervals used to
+  // treat positions on configured haploid contigs as diploid in MakeGvcfs().
+  // Empty intervals (start >= end) are ignored; overlapping intervals are
+  // merged.
+  void SetParRegions(absl::Span<const nucleus::RangeStruct> par_regions);
+
+  // Computes contiguous gVCF Variant blocks from `allele_counter` according to
+  // `gvcf_options`. Ambiguous IUPAC reference bases split active blocks without
+  // emitting a record; sites where the homozygous-reference likelihood is not
+  // maximal emit single-base uncalled ("./.") records. Returns InvalidArgument
+  // on invalid padding, cache size, caller configuration, reference bases, or
+  // allele counts.
+  absl::StatusOr<std::vector<Variant>> MakeGvcfs(
+      const AlleleCounter& allele_counter,
+      const MakeGvcfsOptions& gvcf_options = {});
 
   // Iterates allele_counts for all samples and calls specified function F for
   // each candidate. Currently there are 2 use case: generate candidates,
@@ -269,32 +287,32 @@ class VariantCaller {
   // alternate_bases set based on the alleles in allele_count, along with an
   // appropriate end. The genotypes of the VariantCall will be set to -1 and -1
   // (diploid no-call).
-  std::optional<DeepVariantCall> CallVariant(
+  std::optional<DeepVariantCallStruct> CallVariant(
       const absl::node_hash_map<std::string, AlleleCount>&
           allele_counts_per_sample,
       std::vector<AlleleCount>::const_iterator*
           target_sample_allele_count_iterator,
-    int& skip_next_count,
-    int& prev_deletion_end) const;
+      int& skip_next_count, int& prev_deletion_end) const;
 
-  // Adds supporting reads to the DeepVariantCall.
+  // Adds supporting reads to the DeepVariantCallStruct.
   void AddSupportingReads(
       const absl::node_hash_map<std::string, AlleleCount>& allele_counts,
       const AlleleMap& allele_map, absl::string_view target_sample,
-      DeepVariantCall* call) const;
+      DeepVariantCallStruct* call) const;
 
-  // Adds supporting reads to the DeepVariantCall for rejected alleles.
+  // Adds supporting reads to the DeepVariantCallStruct for rejected alleles.
   void AddSupportingReadsForRejectedAlleles(
       const absl::node_hash_map<std::string, AlleleCount>& allele_counts,
       const AlleleMap& allele_map, absl::string_view target_sample,
-      DeepVariantCall* call) const;
+      DeepVariantCallStruct* call) const;
 
-  // Adds allele counts in window around the position of the DeepVariantCall.
+  // Adds allele counts in window around the position of the
+  // DeepVariantCallStruct.
   void AddAdjacentAlleleFractionsAtPosition(
       int window_size,
       std::vector<AlleleCount>::const_iterator
           target_sample_allele_count_iterator,
-      DeepVariantCall* call) const;
+      DeepVariantCallStruct* call) const;
 
   // Helper function to combine the methylated reference sites and keep only the
   // positive strands.
@@ -310,13 +328,13 @@ class VariantCaller {
 
   // Helper function to check if the chromosome should be excluded from
   // methylation-aware phasing.
-  bool IsExcludedMethylationContig(const std::string& chrom) const;
+  bool IsExcludedMethylationContig(absl::string_view chrom) const;
 
   // Computes and adds methylation fraction (MF) and methylation depth (MD)
   // to the INFO field of the variant
-  void ComputeMethylationStats(
-      const AlleleCount& target_sample_allele_count,
-      const AlleleMap& allele_map, Variant* variant) const;
+  void ComputeMethylationStats(const AlleleCount& target_sample_allele_count,
+                               const AlleleMap& allele_map,
+                               nucleus::VariantStruct* variant) const;
 
   void Clear() {
     for (auto& [sample, allele_counter] : allele_counters_per_sample_) {
@@ -349,6 +367,20 @@ class VariantCaller {
     REJECTED_OTHER
   };
 
+  // Precomputed reference confidence entry for MakeGvcfs().
+  struct GvcfRefConf {
+    int raw_gq = 0;
+    int quantized_gq = 0;
+    std::array<double, 3> likelihoods = {0.0, 0.0, 0.0};
+    bool has_valid_gl = true;
+  };
+
+  // Half-open [start, end) pseudoautosomal interval on a single contig.
+  struct ParInterval {
+    int64_t start = 0;
+    int64_t end = 0;
+  };
+
   int min_count(const Allele& allele) const {
     return allele.type() == AlleleType::SUBSTITUTION
                ? options_.min_count_snps()
@@ -358,6 +390,30 @@ class VariantCaller {
     if (allele.type() == AlleleType::SUBSTITUTION) {
       return options_.min_fraction_snps();
     }
+    // Try split insertion/deletion thresholds first.
+    if (allele.type() == AlleleType::INSERTION &&
+        options_.vsc_small_insertion_threshold() > 0 &&
+        options_.vsc_min_fraction_for_small_insertions() > 0.0 &&
+        options_.vsc_min_fraction_for_large_insertions() > 0.0) {
+      if (allele.bases().size() <=
+          options_.vsc_small_insertion_threshold() + 1) {
+        return options_.vsc_min_fraction_for_small_insertions();
+      } else {
+        return options_.vsc_min_fraction_for_large_insertions();
+      }
+    }
+    if (allele.type() == AlleleType::DELETION &&
+        options_.vsc_small_deletion_threshold() > 0 &&
+        options_.vsc_min_fraction_for_small_deletions() > 0.0 &&
+        options_.vsc_min_fraction_for_large_deletions() > 0.0) {
+      if (allele.bases().size() <=
+          options_.vsc_small_deletion_threshold() + 1) {
+        return options_.vsc_min_fraction_for_small_deletions();
+      } else {
+        return options_.vsc_min_fraction_for_large_deletions();
+      }
+    }
+    // Fall back to unified indel thresholds.
     if (options_.vsc_small_indel_threshold() > 0 &&
         options_.vsc_min_indel_fraction_for_small_indels() > 0.0 &&
         options_.vsc_min_indel_fraction_for_large_indels() > 0.0) {
@@ -399,18 +455,9 @@ class VariantCaller {
       int& skip_next_count,
       int& prev_deletion_end) const;
 
-  const VariantCallerOptions options_;
-
-  // Fraction of non-variant sites to emit as DeepVariantCalls.
-  mutable nucleus::FractionalSampler sampler_;
-
-  // AllelCounters hold a large internal vector, so we want to avoid copying
-  // them.
-  std::unordered_map<std::string, AlleleCounter*> allele_counters_per_sample_;
-  // Name of the target sample for multi-allelic variant calling.
-  std::string target_sample_;
-  // Role of the target sample for multi-allelic variant calling.
-  std::string target_role_;
+  absl::StatusOr<GvcfRefConf> CalcReferenceConfidence(int n_ref, int n_total,
+                                                      bool is_haploid) const;
+  absl::Status EnsureGvcfCacheTable(int max_cache_coverage);
 
   // Helper functions for methylation-aware phasing methylation merging
   // (PacBio only).
@@ -429,8 +476,32 @@ class VariantCaller {
   // previous site.
   void TransferMethylationToPrevC(
       AlleleCount& prev_allele_count,
-      const std::vector<std::tuple<std::string, int32_t, bool>>&
-          methylated_reads) const;
+      absl::Span<const std::tuple<std::string, int32_t, bool>> methylated_reads)
+      const;
+
+  const VariantCallerOptions options_;
+
+  // Fraction of non-variant sites to emit as DeepVariantCalls.
+  mutable nucleus::FractionalSampler sampler_;
+
+  // Contigs configured for haploid genotyping outside PAR intervals.
+  const absl::flat_hash_set<std::string> haploid_contigs_;
+
+  // AllelCounters hold a large internal vector, so we want to avoid copying
+  // them.
+  std::unordered_map<std::string, AlleleCounter*> allele_counters_per_sample_;
+  // Name of the target sample for multi-allelic variant calling.
+  std::string target_sample_;
+  // Role of the target sample for multi-allelic variant calling.
+  std::string target_role_;
+
+  // Lazy lookup table indexed by
+  // [is_haploid][n_total * (n_total + 1) / 2 + n_ref].
+  int gvcf_cache_max_coverage_ = -1;
+  std::array<std::vector<GvcfRefConf>, 2> gvcf_cache_table_;
+
+  // Merged, sorted, half-open [start, end) PAR intervals grouped by contig.
+  absl::flat_hash_map<std::string, std::vector<ParInterval>> par_regions_;
 
   FRIEND_TEST(VariantCallingTest, TestMultiAlleleWithDeletion);
   FRIEND_TEST(ComplexVariantTest, ComplexVariantTestCases);
@@ -443,6 +514,7 @@ class VariantCaller {
   FRIEND_TEST(VariantCallingTest, TestRefSitesFraction);
   FRIEND_TEST(VariantCallingTest, TestCallVariantNew);
   FRIEND_TEST(IndelAlleleFractionTest, IndelAlleleFractionTestCases);
+  FRIEND_TEST(SplitIndelAlleleFractionTest, SplitIndelAlleleFractionTestCases);
   friend class VariantCallingTest;
 };
 

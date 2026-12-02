@@ -61,6 +61,7 @@ from third_party.nucleus.util import vcf_constants
 
 FLAGS = flags.FLAGS
 
+
 # Dictionary mapping keys to decoders for decode_example function.
 _EXAMPLE_DECODERS = {
     'locus': dv_utils.example_locus,
@@ -178,13 +179,11 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
       mode,
       num_shards,
       labeler_algorithm=None,
-      use_fast_pass_aligner=True,
       pileup_image_height_child=None,
       pileup_image_height_parent=None,
   ):
     self.assertIn(mode, {'calling', 'training', 'candidate_sweep'})
     region = ranges.parse_literal('20:10,000,000-10,010,000')
-    FLAGS.write_run_info = True
     FLAGS.ref = testdata.CHR20_FASTA
     FLAGS.reads = testdata.HG001_CHR20_BAM
     FLAGS.reads_parent1 = testdata.NA12891_CHR20_BAM
@@ -215,10 +214,9 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
           _sharded('candidate_positions', num_shards)
       )
     FLAGS.regions = [ranges.to_literal(region)]
-    FLAGS.partition_size = 1000
     FLAGS.mode = mode
-    FLAGS.gvcf_gq_binsize = 5
-    FLAGS.use_fast_pass_aligner = use_fast_pass_aligner
+    FLAGS.write_run_info = True
+    FLAGS.deterministic_serialization = True
     if labeler_algorithm is not None:
       FLAGS.labeler_algorithm = labeler_algorithm
 
@@ -310,6 +308,10 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     # seed.
     if mode == 'calling':
       golden_file = _sharded(testdata.GOLDEN_CALLING_EXAMPLES, num_shards)
+    elif labeler_algorithm == 'positional_labeler':
+      golden_file = _sharded(
+          testdata.POSITIONAL_LABELER_GOLDEN_TRAINING_EXAMPLES, num_shards
+      )
     else:
       golden_file = _sharded(testdata.GOLDEN_TRAINING_EXAMPLES, num_shards)
     self.assertDeepVariantExamplesEqual(
@@ -461,18 +463,18 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
             testdata.GOLDEN_ONT_DENOVO_MAKE_EXAMPLES_OUTPUT + '.run_info.pbtxt'
         )
         self.assertEqual(
-            runinfo.stats.num_examples,
-            golden_runinfo.stats.num_examples,
+            runinfo.cnn_stats.num_examples,
+            golden_runinfo.cnn_stats.num_examples,
             msg='ONT denovo golden test: Run info comparison num_examples.',
         )
         self.assertEqual(
-            runinfo.stats.num_denovo,
-            golden_runinfo.stats.num_denovo,
+            runinfo.cnn_stats.num_denovo,
+            golden_runinfo.cnn_stats.num_denovo,
             msg='ONT denovo golden test: Run info comparison num_denovo.',
         )
         self.assertEqual(
-            runinfo.stats.num_nondenovo,
-            golden_runinfo.stats.num_nondenovo,
+            runinfo.cnn_stats.num_nondenovo,
+            golden_runinfo.cnn_stats.num_nondenovo,
             msg='ONT denovo golden test: Run info comparison num_nondenovo.',
         )
 
@@ -605,20 +607,20 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     self.assertDeepVariantExamplesNotEqual(examples1, examples2)
 
   @parameterized.parameters(
-      dict(select_types=None, expected_count=79),
-      dict(select_types='all', expected_count=79),
-      dict(select_types='snps', expected_count=64),
-      dict(select_types='indels', expected_count=12),
-      dict(select_types='snps indels', expected_count=76),
+      dict(select_types=None, expected_count=81),
+      dict(select_types='all', expected_count=81),
+      dict(select_types='snps', expected_count=65),
+      dict(select_types='indels', expected_count=13),
+      dict(select_types='snps indels', expected_count=78),
       dict(select_types='multi-allelics', expected_count=3),
-      dict(select_types=None, keep_legacy_behavior=True, expected_count=79),
-      dict(select_types='all', keep_legacy_behavior=True, expected_count=79),
-      dict(select_types='snps', keep_legacy_behavior=True, expected_count=64),
-      dict(select_types='indels', keep_legacy_behavior=True, expected_count=11),
+      dict(select_types=None, keep_legacy_behavior=True, expected_count=81),
+      dict(select_types='all', keep_legacy_behavior=True, expected_count=81),
+      dict(select_types='snps', keep_legacy_behavior=True, expected_count=65),
+      dict(select_types='indels', keep_legacy_behavior=True, expected_count=12),
       dict(
           select_types='snps indels',
           keep_legacy_behavior=True,
-          expected_count=75,
+          expected_count=77,
       ),
       dict(
           select_types='multi-allelics',
@@ -780,7 +782,7 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
   @parameterized.parameters(
       dict(
           max_reads_per_partition=1500,
-          expected_len_examples1=88,
+          expected_len_examples1=90,
           expected_len_examples2=32,
       ),
       dict(
@@ -867,7 +869,9 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     """
     self.assertEqual(len(actual), len(expected))
     for i in range(len(actual)):
-      self.assertEqual(decode_example(actual[i]), decode_example(expected[i]))
+      actual_example = decode_example(actual[i])
+      expected_example = decode_example(expected[i])
+      self.assertEqual(actual_example, expected_example)
 
   def assertDeepVariantExamplesNotEqual(self, actual, expected):
     """Asserts that actual and expected tf.Examples are not equal.

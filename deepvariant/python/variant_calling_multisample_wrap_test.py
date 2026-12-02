@@ -26,7 +26,7 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for VariantCalling CLIF python wrappers."""
+"""Tests for VariantCalling python wrappers."""
 
 from absl.testing import absltest
 
@@ -84,10 +84,9 @@ class WrapVariantCallingTest(absltest.TestCase):
     # We should have at least some candidates and some gvcf records.
     self.assertNotEmpty(candidates)
 
-    # Each candidate should be a DeepVariantCall.
+    # Each candidate should be a DeepVariantCallStruct.
     for candidate in candidates:
-      # TODO: Change back after we figure out why.
-      self.assertEqual(type(candidate).__name__, 'DeepVariantCall')
+      self.assertEqual(type(candidate).__name__, 'DeepVariantCallStruct')
 
 
 if __name__ == '__main__':

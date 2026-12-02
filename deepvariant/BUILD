@@ -2,6 +2,7 @@
 # load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 # load("@rules_cc//cc:cc_library.bzl", "cc_library")
 # load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
 # Placeholder: load py_binary
 # Placeholder: load py_library
 # Placeholder: load py_test
@@ -16,15 +17,14 @@ filegroup(
     name = "binaries",
     srcs = [
         "call_variants",
-        "load_gbz_into_shared_memory",
         "make_examples",
         "make_examples_pangenome_aware_dv",
         "make_examples_somatic",
-        "multisample_make_examples",
         "runtime_by_region_vis",
         "show_examples",
         "train",
         "vcf_stats_report",
+        "//deepvariant/gbz_base:construct_gbz_base_db",
     ],
 )
 
@@ -35,7 +35,6 @@ filegroup(
         "testdata/input/*",
         "testdata/obsolete/*",
         "testdata/**",
-        "multiallelic_model/**",
     ]),
 )
 
@@ -66,11 +65,14 @@ py_library(
         ":make_examples_lib",
         ":pileup_image",
         "//deepvariant/python:allelecounter",
+        # Runtime deps of the variant_calling pybind modules (OSS strips py_deps).
+        "//deepvariant/python:deep_variant_call_struct",  # buildcleaner: keep
         "//deepvariant/python:direct_phasing",
         "//deepvariant/python:methylation_aware_phasing",
         "//deepvariant/python:variant_calling",
         "//deepvariant/realigner",
         "//third_party/nucleus/io/python:merge_variants",
+        "//third_party/nucleus/io/python:variant_struct",  # buildcleaner: keep
     ],
 )
 
@@ -82,12 +84,12 @@ cc_library(
         ":utils",
         "//deepvariant/channels:base_methylation_channel",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:reference",
         "//third_party/nucleus/io:sam_reader",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
-        "//third_party/nucleus/protos:range_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/util:cpp_utils",
         "//third_party/nucleus/util:proto_ptr",
         "@com_google_absl//absl/log",
@@ -108,16 +110,16 @@ cc_test(
         ":utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
         "//third_party/nucleus/core:statusor",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:reference",
         "//third_party/nucleus/io:sam_reader",
-        "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reference_cc_pb2",
         "//third_party/nucleus/testing:cpp_test_utils",
         "//third_party/nucleus/testing:gunit_extras",
         "//third_party/nucleus/util:cpp_utils",
         "@com_google_absl//absl/container:node_hash_map",
-        "@com_google_absl//absl/memory",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
@@ -131,11 +133,15 @@ cc_library(
     hdrs = ["postprocess_variants.h"],
     deps = [
         "//deepvariant/protos:deepvariant_cc_pb2",
-        "//third_party/nucleus/protos:range_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/protos:reference_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "//third_party/nucleus/util:cpp_utils",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@org_tensorflow//tensorflow/core:lib",
         "@org_tensorflow//tensorflow/core/platform/cloud:gcs_file_system",
     ],
@@ -151,11 +157,13 @@ cc_test(
     deps = [
         ":postprocess_variants_lib",
         "//deepvariant/protos:deepvariant_cc_pb2",
-        "//third_party/nucleus/protos:range_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/protos:reference_cc_pb2",
+        "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "//third_party/nucleus/testing:cpp_test_utils",
-        "//third_party/nucleus/util:cpp_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
@@ -165,16 +173,64 @@ cc_test(
 )
 
 cc_library(
+    name = "deep_variant_call_struct",
+    srcs = ["deep_variant_call_struct.cc"],
+    hdrs = ["deep_variant_call_struct.h"],
+    deps = [
+        "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:variant_struct",
+        "@com_google_absl//absl/container:flat_hash_map",
+    ],
+)
+
+cc_test(
+    name = "deep_variant_call_struct_test",
+    size = "small",
+    srcs = ["deep_variant_call_struct_test.cc"],
+    deps = [
+        ":deep_variant_call_struct",
+        "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:variant_struct",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_googletest//:gtest_main",
+        "@org_tensorflow//tensorflow/core:test",
+    ],
+)
+
+cc_library(
+    name = "variant_calling_utils",
+    srcs = ["variant_calling_utils.cc"],
+    hdrs = ["variant_calling_utils.h"],
+    deps = [
+        ":allelecounter",
+        ":utils",
+        "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:variant_struct",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+        "//third_party/nucleus/util:cpp_utils",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
     name = "variant_calling",
     srcs = ["variant_calling.cc"],
     hdrs = ["variant_calling.h"],
     deps = [
         ":allelecounter",
+        ":deep_variant_call_struct",
         ":utils",
+        ":variant_calling_utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
         "//third_party/nucleus/core:statusor",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:variant_struct",
         "//third_party/nucleus/io:vcf_reader",
-        "//third_party/nucleus/protos:range_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "//third_party/nucleus/util:cpp_math",
         "//third_party/nucleus/util:cpp_utils",
@@ -194,9 +250,12 @@ cc_test(
     srcs = ["variant_calling_test.cc"],
     data = [":testdata"],
     deps = [
+        ":deep_variant_call_struct",
         ":utils",
         ":variant_calling",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:variant_struct",
         "//third_party/nucleus/io:vcf_reader",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "//third_party/nucleus/testing:cpp_test_utils",
@@ -219,17 +278,25 @@ cc_library(
     hdrs = ["variant_calling_multisample.h"],
     deps = [
         ":allelecounter",
+        ":deep_variant_call_struct",
         ":utils",
+        ":variant_calling_utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:variant_struct",
         "//third_party/nucleus/protos:variants_cc_pb2",
+        "//third_party/nucleus/util:cpp_math",
         "//third_party/nucleus/util:cpp_utils",
         "//third_party/nucleus/util:samplers",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/container:node_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
     ],
@@ -241,22 +308,23 @@ cc_test(
     srcs = ["variant_calling_multisample_test.cc"],
     deps = [
         ":allelecounter",
+        ":deep_variant_call_struct",
         ":testing_utils",
         ":utils",
         ":variant_calling_multisample",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/io:reference",
-        "//third_party/nucleus/protos:range_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:reference_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
-        "//third_party/nucleus/testing:cpp_test_utils",
         "//third_party/nucleus/testing:gunit_extras",
         "//third_party/nucleus/util:cpp_utils",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:node_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@org_tensorflow//tensorflow/core:test",
@@ -268,6 +336,7 @@ cc_test(
     size = "small",
     srcs = ["variant_calling_multisample_somatic_test.cc"],
     deps = [
+        ":deep_variant_call_struct",
         ":utils",
         ":variant_calling_multisample",
         "//deepvariant/protos:deepvariant_cc_pb2",
@@ -290,6 +359,7 @@ cc_test(
     srcs = ["variant_calling_multisample_trio_test.cc"],
     deps = [
         ":allelecounter",
+        ":deep_variant_call_struct",
         ":utils",
         ":variant_calling_multisample",
         "//deepvariant/protos:deepvariant_cc_pb2",
@@ -313,10 +383,15 @@ py_library(
     deps = [
         "//deepvariant/protos:deepvariant_py_pb2",
         "//deepvariant/python:allelecounter",
+        # Runtime deps of the variant_calling pybind modules (they import
+        # deep_variant_call_struct, which imports nucleus variant_struct).
+        "//deepvariant/python:deep_variant_call_struct",  # buildcleaner: keep
         "//deepvariant/python:variant_calling",
         "//deepvariant/python:variant_calling_multisample",
+        "//third_party/nucleus/io/python:variant_struct",  # buildcleaner: keep
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/util:genomics_math",
+        "//third_party/nucleus/util:ranges",
         "//third_party/nucleus/util:variant_utils",
         "//third_party/nucleus/util:variantcall_utils",
         "//third_party/nucleus/util:vcf_constants",
@@ -331,7 +406,13 @@ py_test(
         ":py_testdata",
         ":variant_caller",
         "//deepvariant/protos:deepvariant_py_pb2",
+        "//deepvariant/python:allelecounter",
+        "//third_party/nucleus/io:fasta",
+        "//third_party/nucleus/io/python:read_struct",
+        "//third_party/nucleus/testing:py_test_utils",
+        "//third_party/nucleus/util:ranges",
         "//third_party/nucleus/util:variant_utils",
+        "//third_party/nucleus/util:variantcall_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -382,6 +463,8 @@ py_test(
         ":vcf_candidate_importer",
         "//deepvariant/labeler:labeled_examples_to_vcf_main_lib",
         "//deepvariant/protos:deepvariant_py_pb2",
+        "//third_party/nucleus/io:vcf",
+        "//third_party/nucleus/testing:py_test_utils",
         "//third_party/nucleus/util:variant_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
@@ -396,6 +479,7 @@ py_test(
         ":variant_caller",
         "//deepvariant/protos:deepvariant_py_pb2",
         "//third_party/nucleus/util:variant_utils",
+        "//third_party/nucleus/util:variantcall_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -464,12 +548,11 @@ cc_library(
     srcs = ["direct_phasing.cc"],
     hdrs = ["direct_phasing.h"],
     deps = [
+        ":deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
         "//third_party/nucleus/core:statusor",
-        "//third_party/nucleus/protos:reads_cc_pb2",
-        "//third_party/nucleus/protos:struct_cc_pb2",
-        "//third_party/nucleus/protos:variants_cc_pb2",
-        "//third_party/nucleus/util:proto_ptr",
+        "//third_party/nucleus/io:read_struct",
+        "@boost_local//:boost",
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -478,7 +561,6 @@ cc_library(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
-        "@com_google_protobuf//:protobuf",
     ],
 )
 
@@ -487,18 +569,18 @@ cc_test(
     size = "small",
     srcs = ["direct_phasing_test.cc"],
     deps = [
+        ":deep_variant_call_struct",
         ":direct_phasing",
+        ":testing_utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
         "//third_party/nucleus/core:statusor",
-        "//third_party/nucleus/protos:variants_cc_pb2",
-        "//third_party/nucleus/testing:cpp_test_utils",
-        "//third_party/nucleus/util:proto_ptr",
+        "//third_party/nucleus/io:read_struct",
+        "//third_party/nucleus/io:variant_struct",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
-        "@com_google_protobuf//:protobuf_lite",
         "@org_tensorflow//tensorflow/core:test",
     ],
 )
@@ -509,17 +591,14 @@ cc_library(
     hdrs = ["methylation_aware_phasing.h"],
     deps = [
         "//deepvariant/protos:deepvariant_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
-        "//third_party/nucleus/protos:struct_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:variants_cc_pb2",
-        "//third_party/nucleus/util:proto_ptr",
+        "@boost_local//:boost",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
-        "@com_google_protobuf//:protobuf",
     ],
 )
 
@@ -530,7 +609,7 @@ cc_test(
     deps = [
         ":methylation_aware_phasing",
         "//deepvariant/protos:deepvariant_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "@com_google_googletest//:gtest_main",
         "@org_tensorflow//tensorflow/core:test",
@@ -545,39 +624,44 @@ py_library(
         ":calling_regions_utils",
         ":dv_constants",
         ":dv_utils",
-        ":dv_utils_using_clif",
         ":dv_vcf_constants",
         ":pileup_image",
+        ":read_info_utils",
         ":resources_main_lib",
         ":sample",
         ":variant_caller",
         ":vcf_candidate_importer",
         ":very_sensitive_caller",
+        "//deepvariant/gbz_base:gbz_base_reader",
         "//deepvariant/labeler:combined_labeler",
         "//deepvariant/labeler:customized_classes_labeler",
         "//deepvariant/labeler:haplotype_labeler",
+        "//deepvariant/labeler:haplotype_labeler_v2",
         "//deepvariant/labeler:positional_labeler",
         "//deepvariant/labeler:variant_labeler",
         "//deepvariant/protos:deepvariant_py_pb2",
         "//deepvariant/python:allelecounter",
+        "//deepvariant/python:deep_variant_call_struct",
         "//deepvariant/python:direct_phasing",
         "//deepvariant/python:make_examples_native",
         "//deepvariant/python:methylation_aware_phasing",
         "//deepvariant/realigner",
         "//deepvariant/small_model:inference",
         "//deepvariant/small_model:make_small_model_examples",
+        "//deepvariant/small_model:small_model_json",
         "//deepvariant/vendor:timer",
         "//third_party/nucleus/io:fasta",
         "//third_party/nucleus/io:sam",
         "//third_party/nucleus/io:sharded_file_utils",
         "//third_party/nucleus/io:vcf",
         "//third_party/nucleus/io/python:hts_verbose",
-        "//third_party/nucleus/protos:range_py_pb2",
-        "//third_party/nucleus/protos:reads_py_pb2",
+        "//third_party/nucleus/io/python:range_struct",
+        "//third_party/nucleus/io/python:read_struct",
+        # Runtime dep of :deep_variant_call_struct (OSS strips py_deps).
+        "//third_party/nucleus/io/python:variant_struct",  # buildcleaner: keep
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/util:py_utils",
         "//third_party/nucleus/util:ranges",
-        "//third_party/nucleus/util:struct_utils",
         "//third_party/nucleus/util:variant_utils",
         "@absl_py//absl/logging",
         "@com_google_protobuf//:protobuf_python",
@@ -589,22 +673,29 @@ py_test(
     size = "large",
     srcs = ["make_examples_core_test.py"],
     data = [":testdata"],
-    shard_count = 2,
+    shard_count = 8,
     deps = [
         ":dv_constants",
+        ":dv_vcf_constants",
         ":make_examples_core",
         ":make_examples_lib",
         ":py_testdata",
-        "//deepvariant/labeler:variant_labeler",
+        "//deepvariant/gbz_base:gbz_base_reader",
+        "//deepvariant/labeler:haplotype_labeler_v2",
         "//deepvariant/protos:deepvariant_py_pb2",
         "//deepvariant/protos:realigner_py_pb2",
+        "//deepvariant/python:deep_variant_call_struct",
+        "//deepvariant/realigner",
+        "//deepvariant/small_model:make_small_model_examples",
+        "//deepvariant/small_model:small_model_json",
         "//third_party/nucleus/io:fasta",
-        "//third_party/nucleus/io:vcf",
+        "//third_party/nucleus/io/python:read_struct",
+        "//third_party/nucleus/io/python:variant_struct",
         "//third_party/nucleus/protos:reads_py_pb2",
         "//third_party/nucleus/protos:reference_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
+        "//third_party/nucleus/util:errors",
         "//third_party/nucleus/util:ranges",
-        "//third_party/nucleus/util:variant_utils",
         "@absl_py//absl/flags",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:flagsaver",
@@ -623,16 +714,26 @@ py_library(
         ":make_examples_core",
         ":pileup_image",
         "//deepvariant/protos:deepvariant_py_pb2",
-        "//deepvariant/python:allelecounter",
-        "//deepvariant/python:direct_phasing",
-        "//deepvariant/python:methylation_aware_phasing",
         "//deepvariant/realigner",
         "//third_party/nucleus/io:sharded_file_utils",
-        "//third_party/nucleus/io/python:hts_verbose",
         "//third_party/nucleus/protos:reads_py_pb2",
         "//third_party/nucleus/util:errors",
         "@absl_py//absl/flags",
         "@absl_py//absl/logging",
+    ],
+)
+
+py_test(
+    name = "make_examples_options_test",
+    srcs = ["make_examples_options_test.py"],
+    deps = [
+        ":make_examples_options",
+        "//deepvariant/protos:deepvariant_py_pb2",
+        "//third_party/nucleus/util:errors",
+        "@absl_py//absl/flags",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:flagsaver",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 
@@ -750,20 +851,24 @@ py_binary(
     ],
 )
 
-py_binary(
-    name = "load_gbz_into_shared_memory",
+py_library(
+    name = "make_examples_pangenome_aware_dv_lib",
     srcs = [
-        "load_gbz_into_shared_memory.py",
+        "make_examples_pangenome_aware_dv.py",
     ],
-    main = "load_gbz_into_shared_memory.py",
     deps = [
+        ":dv_constants",
         ":logging_level",
+        ":make_examples_core",
+        ":make_examples_options",
         "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/io/python:gbz_reader",
         "//third_party/nucleus/io/python:hts_verbose",
+        "//third_party/nucleus/io/python:read_struct",
         "//third_party/nucleus/util:errors",
+        "//third_party/nucleus/util:proto_utils",
         "@absl_py//absl:app",
         "@absl_py//absl/flags",
+        "@absl_py//absl/testing:parameterized",  # buildcleaner: keep
     ],
 )
 
@@ -774,27 +879,39 @@ py_binary(
     ],
     main = "make_examples_pangenome_aware_dv.py",
     deps = [
-        ":dv_constants",
-        ":logging_level",
-        ":make_examples_core",
-        ":make_examples_options",
-        "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/io/python:hts_verbose",
-        "//third_party/nucleus/util:errors",
-        "//third_party/nucleus/util:proto_utils",
-        "@absl_py//absl/flags",
+        ":make_examples_pangenome_aware_dv_lib",
         "@absl_py//absl/testing:parameterized",  # buildcleaner: keep
-        "@absl_py//absl:app",
+    ],
+)
+
+py_test(
+    name = "make_examples_pangenome_aware_dv_test",
+    size = "small",
+    srcs = ["make_examples_pangenome_aware_dv_test.py"],
+    deps = [
+        ":dv_constants",
+        ":make_examples_pangenome_aware_dv_lib",
+        "//third_party/nucleus/util:errors",
+        "@absl_py//absl/flags",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:flagsaver",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 
 py_test(
     name = "make_examples_somatic_test",
+    size = "large",
     srcs = ["make_examples_somatic_test.py"],
     data = [":testdata"],
     deps = [
+        ":dv_constants",
+        ":dv_utils",
+        ":make_examples_core",
         ":make_examples_somatic_lib",
         ":py_testdata",
+        "//third_party/nucleus/io:tfrecord",
+        "//third_party/nucleus/testing:py_test_utils",
         "@absl_py//absl/flags",
         "@absl_py//absl/logging",
         "@absl_py//absl/testing:absltest",
@@ -807,7 +924,6 @@ py_library(
     name = "allele_frequency",
     srcs = ["allele_frequency.py"],
     deps = [
-        "//deepvariant/protos:deepvariant_py_pb2",
         "//third_party/nucleus/io:vcf",
         "//third_party/nucleus/util:ranges",
         "//third_party/nucleus/util:variant_utils",
@@ -822,10 +938,10 @@ py_test(
     deps = [
         ":allele_frequency",
         ":py_testdata",
-        "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/io:clif_postproc",
+        "//deepvariant/python:deep_variant_call_struct",
         "//third_party/nucleus/io:fasta",
         "//third_party/nucleus/io:vcf",
+        "//third_party/nucleus/io/python:variant_struct",
         "//third_party/nucleus/protos:variants_py_pb2",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
@@ -837,7 +953,7 @@ py_library(
     srcs = ["calling_regions_utils.py"],
     deps = [
         "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/protos:range_py_pb2",
+        "//third_party/nucleus/io/python:range_struct",
         "//third_party/nucleus/protos:reference_py_pb2",
         "//third_party/nucleus/util:ranges",
         "@absl_py//absl/logging",
@@ -850,8 +966,9 @@ py_test(
     srcs = ["calling_regions_utils_test.py"],
     deps = [
         ":calling_regions_utils",
-        "//third_party/nucleus/protos:range_py_pb2",
+        "//third_party/nucleus/io/python:range_struct",
         "//third_party/nucleus/protos:reference_py_pb2",
+        "//third_party/nucleus/util:ranges",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -862,7 +979,7 @@ py_test(
     size = "large",
     srcs = ["make_examples_test.py"],
     data = [":testdata"],
-    shard_count = 2,
+    shard_count = 8,
     deps = [
         ":dv_constants",
         ":dv_utils",
@@ -873,11 +990,11 @@ py_test(
         "//third_party/nucleus/io:sharded_file_utils",
         "//third_party/nucleus/io:tfrecord",
         "//third_party/nucleus/io:vcf",
-        "//third_party/nucleus/protos:reads_py_pb2",
-        "//third_party/nucleus/protos:reference_py_pb2",
+        "//third_party/nucleus/io/python:read_struct",
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
         "//third_party/nucleus/util:ranges",
+        "//third_party/nucleus/util:struct_utils",
         "//third_party/nucleus/util:variant_utils",
         "//third_party/nucleus/util:variantcall_utils",
         "//third_party/nucleus/util:vcf_constants",
@@ -896,8 +1013,6 @@ py_library(
     deps = [
         ":dv_constants",
         ":dv_utils",
-        ":dv_utils_using_clif",
-        ":metrics",
         "@absl_py//absl/logging",
     ],
 )
@@ -906,6 +1021,7 @@ py_test(
     name = "keras_modeling_test",
     size = "large",
     srcs = ["keras_modeling_test.py"],
+    shard_count = 4,
     deps = [
         ":dv_config",
         ":dv_constants",
@@ -921,15 +1037,42 @@ py_library(
     srcs = ["metrics.py"],
 )
 
+py_test(
+    name = "metrics_test",
+    srcs = ["metrics_test.py"],
+    deps = [
+        ":dv_config",
+        ":metrics",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
+    ],
+)
+
 py_binary(
     name = "call_variants",
     srcs = ["call_variants.py"],
-    data = [
-       "examples_from_stream.so",
-    ],
     deps = [
         "call_variants_lib",
         ":dv_config",
+        "@absl_py//absl/testing:parameterized",  # buildcleaner: keep
+    ],
+)
+
+py_library(
+    name = "train_lib",
+    srcs = [
+        "train.py",
+    ],
+    deps = [
+        ":data_providers",
+        ":dv_constants",
+        ":dv_utils",
+        ":keras_modeling",
+        ":metrics",
+        "//deepvariant/protos:deepvariant_py_pb2",
+        "@absl_py//absl:app",
+        "@absl_py//absl/flags",
+        "@absl_py//absl/logging",
         "@absl_py//absl/testing:parameterized",  # buildcleaner: keep
     ],
 )
@@ -941,35 +1084,27 @@ py_binary(
     ],
     main = "train.py",
     deps = [
-        ":data_providers",
-        ":dv_constants",
-        ":dv_utils",
-        ":keras_modeling",
-        "//deepvariant/protos:deepvariant_py_pb2",
-        "@absl_py//absl:app",
-        "@absl_py//absl/flags",
-        "@absl_py//absl/logging",
-        "@absl_py//absl/testing:parameterized",  # buildcleaner: keep
+        ":train_lib",
     ],
 )
 
-# py_test(
-#     name = "train_test",
-#     size = "large",
-#     srcs = ["train_test.py"],
-#     data = [":testdata"],
-#     python_version = "PY3",
-#     srcs_version = "PY3",
-#     deps = [
-#         ":dv_config",
-#         ":py_testdata",
-#         ":train",
-#         "//third_party/nucleus/testing:py_test_utils",
-#         "@absl_py//absl/testing:flagsaver",
-#         "@absl_py//absl/testing:parameterized",
-#         "//third_party/py/tensorflow:tensorflow_no_contrib",
-#     ],
-# )
+py_test(
+    name = "train_test",
+    size = "large",
+    srcs = ["train_test.py"],
+    data = [":testdata"],
+    shard_count = 3,
+    deps = [
+        ":dv_config",
+        ":keras_modeling",
+        ":py_testdata",
+        ":train_lib",
+        "//deepvariant/protos:deepvariant_py_pb2",
+        "@absl_py//absl/testing:flagsaver",
+        "@absl_py//absl/testing:parameterized",
+        "@com_google_protobuf//:protobuf_python",
+    ],
+)
 
 py_library(
     name = "call_variants_lib",
@@ -986,6 +1121,7 @@ py_library(
         "//third_party/nucleus/util:errors",
         "//third_party/nucleus/util:proto_utils",
         "//third_party/nucleus/util:variant_utils",
+        "//third_party/nucleus/util:variantcall_utils",
         "//third_party/nucleus/util:vis",
         "@absl_py//absl/flags",
         "@absl_py//absl/logging",
@@ -997,6 +1133,7 @@ py_test(
     size = "large",
     srcs = ["call_variants_test.py"],
     data = [":testdata"],
+    shard_count = 6,
     deps = [
         ":call_variants_lib",
         ":dv_utils",
@@ -1022,6 +1159,7 @@ py_library(
         "//deepvariant/python:pileup_image_native",
         "//third_party/nucleus/io:fasta",
         "//third_party/nucleus/io:sam",
+        "//third_party/nucleus/io/python:read_struct",
         "//third_party/nucleus/protos:reads_py_pb2",
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/util:ranges",
@@ -1038,11 +1176,13 @@ py_test(
         ":dv_constants",
         ":make_examples_core",
         ":pileup_image",
-        ":py_testdata",
+        ":read_info_utils",
         "//deepvariant/protos:deepvariant_py_pb2",
         "//deepvariant/python:pileup_image_native",
-        "//third_party/nucleus/io:fasta",
+        "//third_party/nucleus/io/python:read_struct",
+        "//third_party/nucleus/protos:reads_py_pb2",
         "//third_party/nucleus/protos:variants_py_pb2",
+        "//third_party/nucleus/testing:py_test_utils",
         "//third_party/nucleus/util:ranges",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
@@ -1099,15 +1239,16 @@ cc_test(
 cc_library(
     name = "pileup_image_native",
     srcs = ["pileup_image_native.cc"],
-    hdrs = ["pileup_image_native.h"],
+    hdrs = [
+        "libstdcxx_shuffle.h",
+        "pileup_image_native.h",
+    ],
     deps = [
+        ":deep_variant_call_struct",
         ":pileup_channel_lib",
         ":sampling_util",
         "//deepvariant/protos:deepvariant_cc_pb2",
-        "//third_party/nucleus/protos:cigar_cc_pb2",
-        "//third_party/nucleus/protos:position_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
-        "//third_party/nucleus/protos:struct_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "//third_party/nucleus/util:proto_ptr",
         "@com_google_absl//absl/algorithm:container",
@@ -1127,6 +1268,7 @@ cc_library(
     srcs = ["pileup_channel_lib.cc"],
     hdrs = ["pileup_channel_lib.h"],
     deps = [
+        ":deep_variant_call_struct",
         "//deepvariant/channels:allele_frequency_channel",
         "//deepvariant/channels:allele_sample_probability_channel",
         "//deepvariant/channels:avg_base_quality_channel",
@@ -1145,6 +1287,7 @@ cc_library(
         "//deepvariant/channels:homopolymer_weighted_channel",
         "//deepvariant/channels:identity_channel",
         "//deepvariant/channels:insert_size_channel",
+        "//deepvariant/channels:insertion_length_base_differs_from_ref_channel",
         "//deepvariant/channels:inter_homopolymer_insertion_quality_channel",
         "//deepvariant/channels:is_homopolymer_channel",
         "//deepvariant/channels:mapping_quality_channel",
@@ -1155,9 +1298,9 @@ cc_library(
         "//deepvariant/channels:strand_channel",
         "//deepvariant/channels:supplementary_alignment_channel",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -1172,6 +1315,7 @@ cc_test(
     name = "pileup_channel_lib_test",
     srcs = ["pileup_channel_lib_test.cc"],
     deps = [
+        ":deep_variant_call_struct",
         ":pileup_channel_lib",
         ":testing_utils",
         "//deepvariant/channels:allele_frequency_channel",
@@ -1193,10 +1337,9 @@ cc_test(
         "//deepvariant/channels:strand_channel",
         "//deepvariant/channels:supplementary_alignment_channel",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
-        "//third_party/nucleus/testing:cpp_test_utils",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_googletest//:gtest_main",
         "@org_tensorflow//tensorflow/core:test",
@@ -1206,28 +1349,24 @@ cc_test(
 py_library(
     name = "postprocess_variants_py_lib",
     srcs = ["postprocess_variants.py"],
-    data = glob([
-        "multiallelic_model/**",
-    ]),
     deps = [
-        # END_INTERNAL
-        ":dv_vcf_constants",
-        ":logging_level",
-        ":dv_utils",
-        ":dv_constants",
-        ":haplotypes",
         ":calling_regions_utils",
+        ":dv_constants",
+        ":dv_utils",
+        ":dv_vcf_constants",
+        ":haplotypes",
+        ":logging_level",
         "//deepvariant/protos:deepvariant_py_pb2",
-        "//deepvariant/python:postprocess_variants",
         "//deepvariant/python:merge_phased_reads",
+        "//deepvariant/python:postprocess_variants",
         "//deepvariant/small_model:inference",
         "//third_party/nucleus/io:sharded_file_utils",
         "//third_party/nucleus/io:tabix",
         "//third_party/nucleus/io:tfrecord",
         "//third_party/nucleus/io:vcf",
         "//third_party/nucleus/io/python:merge_variants",
+        "//third_party/nucleus/io/python:range_struct",
         "//third_party/nucleus/io/python:vcf_concat",
-        "//third_party/nucleus/protos:range_py_pb2",
         "//third_party/nucleus/protos:reference_py_pb2",
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/util:errors",
@@ -1265,6 +1404,7 @@ py_test(
     tags = ["requires-net:external"],
     deps = [
         ":dv_constants",
+        ":dv_utils",
         ":dv_vcf_constants",
         ":postprocess_variants_py_lib",
         ":py_testdata",
@@ -1272,9 +1412,7 @@ py_test(
         "//third_party/nucleus/io:fasta",
         "//third_party/nucleus/io:tfrecord",
         "//third_party/nucleus/io:vcf",
-        "//third_party/nucleus/protos:range_py_pb2",
-        "//third_party/nucleus/protos:reference_py_pb2",
-        "//third_party/nucleus/protos:struct_py_pb2",
+        "//third_party/nucleus/io/python:range_struct",
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
         "//third_party/nucleus/util:genomics_math",
@@ -1306,7 +1444,7 @@ py_library(
         ":dv_utils",
         "//deepvariant/protos:deepvariant_py_pb2",
         "//third_party/nucleus/io:sharded_file_utils",
-        "//third_party/nucleus/util:variant_utils",
+        "@absl_py//absl/logging",
         "@com_google_protobuf//:protobuf_python",
     ],
 )
@@ -1321,8 +1459,8 @@ py_library(
         ":dv_constants",
         ":dv_utils",
         ":py_testdata",
+        "//deepvariant/protos:deepvariant_py_pb2",
         "//third_party/nucleus/io:tfrecord",
-        "//third_party/nucleus/testing:py_test_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -1369,9 +1507,10 @@ py_library(
     name = "dv_utils",
     srcs = ["dv_utils.py"],
     deps = [
+        ":dv_vcf_constants",
         "//deepvariant/protos:deepvariant_py_pb2",
         "//third_party/nucleus/io:sharded_file_utils",
-        "//third_party/nucleus/io:tfrecord",
+        "//third_party/nucleus/io:tfrecord",  # build_cleaner: keep
         "//third_party/nucleus/protos:variants_py_pb2",
         "@absl_py//absl/logging",
     ],
@@ -1384,33 +1523,10 @@ py_test(
     deps = [
         ":dv_utils",
         ":py_testdata",
+        "//deepvariant/protos:deepvariant_py_pb2",
         "//third_party/nucleus/io:tfrecord",
         "//third_party/nucleus/protos:variants_py_pb2",
-        "@absl_py//absl/testing:absltest",
-        "@absl_py//absl/testing:parameterized",
-    ],
-)
-
-py_library(
-    name = "dv_utils_using_clif",
-    srcs = ["dv_utils_using_clif.py"],
-    deps = [
-        ":dv_utils",
-        "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/protos:variants_py_pb2",
-        "//third_party/nucleus/util:ranges",
-        "//third_party/nucleus/util:variant_utils",
-    ],
-)
-
-py_test(
-    name = "dv_utils_using_clif_test",
-    size = "small",
-    srcs = ["dv_utils_using_clif_test.py"],
-    deps = [
-        ":dv_utils_using_clif",
-        ":py_testdata",
-        "//third_party/nucleus/protos:variants_py_pb2",
+        "//third_party/nucleus/testing:py_test_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -1462,6 +1578,8 @@ py_test(
     deps = [
         ":dv_vcf_constants",
         "//third_party/nucleus/protos:reference_py_pb2",
+        "//third_party/nucleus/protos:variants_py_pb2",
+        "//third_party/nucleus/util:variantcall_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -1506,6 +1624,7 @@ py_library(
         ":vcf_stats",
         "//third_party/nucleus/io:vcf",
         "//third_party/nucleus/util:errors",
+        "@absl_py//absl/flags",
     ],
 )
 
@@ -1516,7 +1635,6 @@ py_library(
         ":vcf_stats_vis",
         "//third_party/nucleus/util:variant_utils",
         "//third_party/nucleus/util:variantcall_utils",
-        "@absl_py//absl/logging",
     ],
 )
 
@@ -1529,6 +1647,8 @@ py_test(
         ":vcf_stats",
         "//third_party/nucleus/io:vcf",
         "//third_party/nucleus/testing:py_test_utils",
+        "//third_party/nucleus/util:variant_utils",
+        "//third_party/nucleus/util:variantcall_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
     ],
@@ -1537,6 +1657,11 @@ py_test(
 py_library(
     name = "vcf_stats_vis",
     srcs = ["vcf_stats_vis.py"],
+)
+
+py_library(
+    name = "read_info_utils",
+    srcs = ["read_info_utils.py"],
 )
 
 py_test(
@@ -1631,26 +1756,6 @@ py_library(
     ],
 )
 
-py_binary(
-    name = "multisample_make_examples",
-    srcs = [
-        "multisample_make_examples.py",
-    ],
-    main = "multisample_make_examples.py",
-    deps = [
-        ":logging_level",
-        ":make_examples_core",
-        ":make_examples_options",
-        "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/io/python:hts_verbose",
-        "//third_party/nucleus/util:errors",
-        "//third_party/nucleus/util:proto_utils",
-        "@absl_py//absl/flags",
-        "@absl_py//absl/testing:parameterized",  # buildcleaner: keep
-        "@absl_py//absl:app",
-    ],
-)
-
 py_library(
     name = "sample",
     srcs = ["sample.py"],
@@ -1659,8 +1764,9 @@ py_library(
         "//deepvariant/protos:deepvariant_py_pb2",
         "//deepvariant/python:allelecounter",
         "//deepvariant/small_model:inference",
+        "//deepvariant/small_model:make_small_model_examples",
         "//third_party/nucleus/io:sam",
-        "//third_party/nucleus/protos:reads_py_pb2",
+        "//third_party/nucleus/io/python:read_struct",
     ],
 )
 
@@ -1689,17 +1795,17 @@ cc_library(
     hdrs = ["make_examples_native.h"],
     deps = [
         ":alt_aligned_pileup_lib",
+        ":deep_variant_call_struct",
         ":pileup_image_native",
-        ":stream_examples",
         "//deepvariant/protos:deepvariant_cc_pb2",
         "//third_party/nucleus/io:example_writer",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:reference",
+        "//third_party/nucleus/io:variant_struct",
         "//third_party/nucleus/protos:fasta_cc_pb2",
-        "//third_party/nucleus/protos:range_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
-        "//third_party/nucleus/util:cpp_utils",
-        "//third_party/nucleus/util:proto_ptr",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
@@ -1717,14 +1823,16 @@ cc_test(
     srcs = ["make_examples_native_test.cc"],
     deps = [
         ":make_examples_native",
+        ":pileup_image_native",
         ":testing_utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//deepvariant/protos:realigner_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:reference",
-        "//third_party/nucleus/protos:range_cc_pb2",
         "//third_party/nucleus/protos:reference_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
-        "//third_party/nucleus/util:proto_ptr",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
@@ -1739,8 +1847,9 @@ cc_test(
         ":pileup_image_native",
         ":testing_utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:position_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
+        "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/types:span",
@@ -1757,8 +1866,10 @@ cc_library(
     deps = [
         ":pileup_image_native",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
+        "//third_party/nucleus/protos:cigar_cc_pb2",
+        "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:range_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:reference_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
@@ -1778,15 +1889,13 @@ cc_library(
         "//deepvariant/protos:deepvariant_cc_pb2",
         "//deepvariant/protos:realigner_cc_pb2",
         "//deepvariant/realigner:fast_pass_aligner",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:reference",
+        "//third_party/nucleus/io:variant_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
-        "//third_party/nucleus/protos:position_cc_pb2",
-        "//third_party/nucleus/protos:range_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
-        "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
@@ -1801,10 +1910,10 @@ cc_test(
         ":alt_aligned_pileup_lib",
         ":testing_utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:reference",
         "//third_party/nucleus/protos:cigar_cc_pb2",
-        "//third_party/nucleus/protos:range_cc_pb2",
-        "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:reference_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "//third_party/nucleus/testing:cpp_test_utils",
@@ -1814,47 +1923,5 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@com_google_protobuf//:protobuf_lite",
         "@org_tensorflow//tensorflow/core:test",
-    ],
-)
-
-cc_library(
-    name = "stream_examples",
-    srcs = ["stream_examples.cc"],
-    hdrs = ["stream_examples.h"],
-    deps = [
-        ":fast_pipeline_utils",
-        ":pileup_image_native",
-        "//deepvariant/protos:deepvariant_cc_pb2",
-        "//third_party/nucleus/protos:variants_cc_pb2",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_binary(
-    name = "fast_pipeline",
-    srcs = [
-        "fast_pipeline.cc",
-        "fast_pipeline.h",
-    ],
-    deps = [
-        ":fast_pipeline_utils",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/flags:parse",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_library(
-    name = "fast_pipeline_utils",
-    srcs = ["fast_pipeline_utils.h"],
-    hdrs = ["fast_pipeline_utils.h"],
-    deps = [
-        "@com_google_absl//absl/strings",
     ],
 )

@@ -2,9 +2,9 @@ contextlib2
 intervaltree
 absl-py
 mock
-numpy
+numpy>=2.1.0
 six
-protobuf==3.19.4
-Pillow==9.5.0
+protobuf==5.28.3
+Pillow>=9.5.0
 ipython
 apache-beam

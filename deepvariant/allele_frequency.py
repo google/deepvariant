@@ -34,7 +34,6 @@ from typing import DefaultDict, Optional, Sequence
 
 from absl import logging
 
-from deepvariant.protos import deepvariant_pb2
 from third_party.nucleus.io import vcf
 from third_party.nucleus.util import ranges
 from third_party.nucleus.util import variant_utils
@@ -364,7 +363,9 @@ def make_population_vcf_readers(
     )
 
   # If more than one VCF files are provided.
-  population_vcf_readers = DefaultDict(lambda: None)
+  population_vcf_readers: DefaultDict[str, Optional[vcf.VcfReader]] = (
+      collections.defaultdict(lambda: None)
+  )
 
   for vcf_filename in population_vcf_filenames:
     population_vcf_reader = vcf.VcfReader(vcf_filename, header=None)
@@ -375,7 +376,7 @@ def make_population_vcf_readers(
       break
     # There should not be more than one VCFs including variants in
     # reference_name.
-    if population_vcf_readers.get(reference_name):
+    if population_vcf_readers.get(reference_name):  # pyrefly: ignore[unbound-name]
       raise ValueError(
           'Variants on %s are included in multiple VCFs' % reference_name
       )
@@ -390,14 +391,14 @@ def add_allele_frequencies_to_candidates(
   """Adds allele frequencies for candidate variants.
 
   Args:
-    candidates: Iterable of DeepVariantCall protos that are the candidates we
-      want to process.
+    candidates: Iterable of DeepVariantCallStruct objects that are the
+      candidates we want to process.
     population_vcf_reader: A VcfReader object that reads the associated
       population VCF file for candidates. None if the contig is not found.
     ref_reader: A fasta.IndexedFastaReader.
 
   Yields:
-    DeepVariantCall protos. The same set of input candidates, with field
+    DeepVariantCallStruct objects. The same set of input candidates, with field
       allele_frequency filled.
   """
   for candidate in candidates:
@@ -414,8 +415,5 @@ def add_allele_frequencies_to_candidates(
       for alt in candidate.variant.alternate_bases:
         dict_allele_frequency[alt] = 0
 
-    new_candidate = deepvariant_pb2.DeepVariantCall()
-    new_candidate.CopyFrom(candidate)
-    new_candidate.allele_frequency.clear()
-    new_candidate.allele_frequency.update(dict_allele_frequency)
-    yield new_candidate
+    candidate.allele_frequency = dict_allele_frequency
+    yield candidate

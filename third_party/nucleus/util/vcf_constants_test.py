@@ -28,17 +28,11 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 """Tests for third_party.nucleus.util.vcf_constants."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 from absl.testing import absltest
 from absl.testing import parameterized
 from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.util import struct_utils
 from third_party.nucleus.util import vcf_constants
-
 
 class VcfConstantsTest(parameterized.TestCase):
 
@@ -115,6 +109,8 @@ class VcfConstantsTest(parameterized.TestCase):
       'MF',
       'MD',
       'MT',
+      'AD_HP1',
+      'AD_HP2',
   )
   def test_get_reserved_format(self, field_id):
     fmt = vcf_constants.reserved_format_field(field_id)
@@ -231,6 +227,8 @@ class VcfConstantsTest(parameterized.TestCase):
       dict(field='MF', expected=struct_utils.set_number_field),
       dict(field='MD', expected=struct_utils.set_int_field),
       dict(field='MT', expected=struct_utils.set_string_field),
+      dict(field='AD_HP1', expected=struct_utils.set_int_field),
+      dict(field='AD_HP2', expected=struct_utils.set_int_field),
   )
   def test_reserved_format_field_set_fn(self, field, expected):
     actual = vcf_constants.reserved_format_field_set_fn(field)
@@ -262,7 +260,6 @@ class VcfConstantsTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError,
                                  'Unknown reserved FORMAT field to get:'):
       vcf_constants.reserved_format_field_get_fn(field)
-
 
 if __name__ == '__main__':
   absltest.main()

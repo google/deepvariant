@@ -125,15 +125,11 @@ http://www.htslib.org/doc/samtools.html#REFERENCE_SEQUENCES
 * Finally, benchmarking of different CRAM options
 http://www.htslib.org/benchmarks/CRAM.html
 """
+import functools
+
 # pylint: enable=line-too-long
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
 from third_party.nucleus.io import genomics_reader
 from third_party.nucleus.io import genomics_writer
-from third_party.nucleus.io.python import gbz_reader
 from third_party.nucleus.io.python import sam_reader
 from third_party.nucleus.io.python import sam_writer
 from third_party.nucleus.protos import reads_pb2
@@ -160,6 +156,7 @@ class NativeSamReader(genomics_reader.GenomicsReader):
       random_seed=None,
       use_original_base_quality_scores=False,
       aux_fields_to_keep=None,
+      strip_base_quality_scores=False,
   ):
     """Initializes a NativeSamReader.
 
@@ -194,6 +191,10 @@ class NativeSamReader(genomics_reader.GenomicsReader):
       aux_fields_to_keep: None or list[str]. If None, we keep all aux fields if
         they are parsed. If set, we only keep the aux fields with the names in
         this list.
+      strip_base_quality_scores: optional bool, defaulting to False. If True,
+        quality scores are replaced with zeros at read time (aligned_quality
+        is filled with zeros matching aligned_sequence length). Functionally
+        equivalent to preprocessing the BAM/CRAM to set QUAL='*'.
 
     Raises:
       ValueError: If downsample_fraction is not None and not in the interval
@@ -245,12 +246,13 @@ class NativeSamReader(genomics_reader.GenomicsReader):
               downsample_fraction=downsample_fraction,
               random_seed=random_seed,
               use_original_base_quality_scores=use_original_base_quality_scores,
+              strip_base_quality_scores=strip_base_quality_scores,
           ),
       )
 
       self.header = self._reader.header
 
-    super(NativeSamReader, self).__init__()
+    super().__init__()
 
   def iterate(self):
     """Returns an iterable of Read protos in the file."""
@@ -267,33 +269,7 @@ class NativeSamReader(genomics_reader.GenomicsReader):
 class SamReader(genomics_reader.DispatchingGenomicsReader):
   """Class for reading Read protos from SAM/BAM/CRAM or TFRecord files."""
 
-  def _native_reader(
-      self,
-      input_path,
-      ref_name='',
-      context=1000,
-      chrom_prefix='',
-      shared_memory_name='GBZ_SHARED_MEMORY',
-      create_shared_memory=False,
-      use_loaded_shared_memory=False,
-      shared_memory_size_gb=12,
-      num_processes=0,
-      **kwargs
-  ):
-    if input_path.endswith('.gbz'):
-      print('gbzReader python')
-      return gbz_reader.GbzReader(
-          input_path,
-          ref_name,
-          context,
-          chrom_prefix,
-          shared_memory_name,
-          create_shared_memory,
-          use_loaded_shared_memory,
-          shared_memory_size_gb,
-          num_processes,
-      )
-
+  def _native_reader(self, input_path, **kwargs):
     return NativeSamReader(input_path, **kwargs)
 
   def _record_proto(self):
@@ -318,7 +294,7 @@ class NativeSamWriter(genomics_writer.GenomicsWriter):
       header: A nucleus.SamHeader proto.  The header is used both for writing
         the header, and to control the sorting applied to the rest of the file.
     """
-    super(NativeSamWriter, self).__init__()
+    super().__init__()
     self._writer = sam_writer.SamWriter.to_file(
         output_path,
         ref_path.encode('utf8') if ref_path is not None else '',
@@ -336,7 +312,6 @@ class NativeSamWriter(genomics_writer.GenomicsWriter):
   def __exit__(self, exit_type, exit_value, exit_traceback):
     self._writer.__exit__(exit_type, exit_value, exit_traceback)
 
-
 class SamWriter(genomics_writer.DispatchingGenomicsWriter):
   """Class for writing Read protos to SAM or TFRecord files."""
 
@@ -344,7 +319,7 @@ class SamWriter(genomics_writer.DispatchingGenomicsWriter):
     return NativeSamWriter(output_path, **kwargs)
 
 
-class InMemorySamReader(object):
+class InMemorySamReader:
   """Python interface class for in-memory SAM/BAM/CRAM reader.
 
   Attributes:
@@ -381,3 +356,16 @@ class InMemorySamReader(object):
     return (
         read for read in self.reads if utils.read_overlaps_region(read, region)
     )
+
+
+@functools.lru_cache(maxsize=25)
+def parse_sam_header(input_path):
+  """Parses only the SAM header from a SAM/BAM/CRAM file without loading index.
+
+  Args:
+    input_path: str. A path to a SAM/BAM/CRAM file.
+
+  Returns:
+    A nucleus.genomics.v1.SamHeader proto message.
+  """
+  return sam_reader.parse_sam_header(input_path)

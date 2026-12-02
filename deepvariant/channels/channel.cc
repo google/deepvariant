@@ -31,6 +31,10 @@
 
 #include "deepvariant/channels/channel.h"
 
+#include <string>
+#include <vector>
+
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 
 namespace learning {
@@ -41,6 +45,16 @@ Channel::Channel(
     const learning::genomics::deepvariant::PileupImageOptions& options)
     : width_(width), options_(options) {}
 Channel::~Channel() = default;
+
+void Channel::FillReadBase(std::vector<unsigned char>& data, int col,
+                           char read_base, char ref_base, int base_quality,
+                           const Read& read, int read_index,
+                           const DeepVariantCallStruct& dv_call,
+                           const std::vector<std::string>& alt_alleles,
+                           bool is_scaled_mismatch, int op_len) {
+  FillReadBase(data, col, read_base, ref_base, base_quality, read, read_index,
+               dv_call, alt_alleles);
+}
 
 }  // namespace deepvariant
 }  // namespace genomics

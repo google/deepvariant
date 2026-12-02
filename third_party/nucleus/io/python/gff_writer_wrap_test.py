@@ -26,12 +26,7 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-"""Tests for GffWriter CLIF python wrappers."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+"""Tests for GffWriter python wrappers."""
 from absl.testing import absltest
 from absl.testing import parameterized
 
@@ -44,7 +39,6 @@ from third_party.nucleus.util import ranges
 _DOUBLE_CLOSE_ERROR = 'Cannot close an already closed GffWriter'
 _WRITE_TO_CLOSED_ERROR = 'Cannot write to closed GFF stream'
 
-
 class WrapGffWriterTest(parameterized.TestCase):
 
   def setUp(self):
@@ -54,9 +48,11 @@ class WrapGffWriterTest(parameterized.TestCase):
     self.expected_gff_content = open(
         test_utils.genomics_core_testdata('test_features.gff')).readlines()
     self.header = gff_pb2.GffHeader(
-        sequence_regions=[ranges.make_range('ctg123', 0, 1497228)])
+        sequence_regions=[ranges.make_range_proto('ctg123', 0, 1497228)]
+    )
     self.record = gff_pb2.GffRecord(
-        range=ranges.make_range('ctg123', 1000, 1100))
+        range=ranges.make_range_proto('ctg123', 1000, 1100)
+    )
 
   def test_writing_canned_records(self):
     """Tests writing all the records that are 'canned' in our tfrecord file."""
@@ -93,7 +89,6 @@ class WrapGffWriterTest(parameterized.TestCase):
       # Entering the closed writer should be fine.
       with self.writer:
         pass  # We want to raise an error on exit, so nothing to do in context.
-
 
 if __name__ == '__main__':
   absltest.main()

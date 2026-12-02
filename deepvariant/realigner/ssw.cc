@@ -42,9 +42,7 @@ namespace deepvariant {
 
 using std::string;
 
-Filter::Filter()
-    : StripedSmithWaterman::Filter()
-    {}
+Filter::Filter() : StripedSmithWaterman::Filter() { score_filter = 1; }
 
 // NOLINTNEXTLINE: const bool& is silly; just mirroring the API in superclass.
 Filter::Filter(const bool& pos, const bool& cigar, const uint16_t score,

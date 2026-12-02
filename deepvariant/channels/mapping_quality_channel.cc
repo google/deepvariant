@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 namespace learning {
 namespace genomics {
@@ -43,9 +44,9 @@ namespace deepvariant {
 void MappingQualityChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
-  const int mapping_quality = read.alignment().mapping_quality();
+  const int mapping_quality = read.alignment.mapping_quality;
 
   data[col] = ScaleColor(mapping_quality, options_.mapping_quality_cap());
 }

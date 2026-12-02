@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 
 namespace learning {
@@ -54,7 +55,7 @@ GcContentChannel::GcContentChannel(
 void GcContentChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!read_gc_content_color_.has_value()) {
     read_gc_content_color_ = std::optional<unsigned char>{
@@ -68,7 +69,7 @@ void GcContentChannel::FillRefBase(std::vector<unsigned char>& ref_data,
                                    const std::string& ref_bases) {
   if (!ref_gc_content_color_.has_value()) {
     Read refRead;
-    refRead.set_aligned_sequence(ref_bases);
+    refRead.aligned_sequence = ref_bases;
     ref_gc_content_color_ = std::optional<unsigned char>{
         ScaleColor(GcContent(refRead), kMaxGcContent)};
   }
@@ -78,14 +79,14 @@ void GcContentChannel::FillRefBase(std::vector<unsigned char>& ref_data,
 int GcContentChannel::GcContent(const Read& read) {
   int gc_count{};
 
-  for (const auto& base : read.aligned_sequence()) {
+  for (const auto& base : read.aligned_sequence) {
     if (base == 'G' || base == 'C') {
       gc_count += 1;
     }
   }
 
   return static_cast<int>((static_cast<float>(gc_count) /
-                           static_cast<float>(read.aligned_sequence().size())) *
+                           static_cast<float>(read.aligned_sequence.size())) *
                           100);
 }
 

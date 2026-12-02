@@ -27,6 +27,7 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 import io
+import os
 from unittest import mock
 from absl import flags
 from absl.testing import absltest
@@ -43,6 +44,9 @@ class RunDeeptrioTest(parameterized.TestCase):
   def setUp(self):
     super().setUp()
     self._saved_flags = flagsaver.save_flag_values()
+    self.enter_context(mock.patch.dict(os.environ, {}, clear=False))
+    for var in ('DV_BIN_PATH', 'DV_MODELS_PATH', 'DV_SMALLMODELS_PATH'):
+      os.environ.pop(var, None)
 
   def tearDown(self):
     super().tearDown()
@@ -1055,6 +1059,92 @@ class RunDeeptrioTest(parameterized.TestCase):
           ' --resolve_call_variants_outputs_by_model'
           f' --small_model_gq_threshold "{gq}"',
       )
+
+  def test_model_exists_multishard(self):
+    temp_dir = self.create_tempdir().full_path
+    prefix = os.path.join(temp_dir, 'model.ckpt-1000')
+    self.assertFalse(run_deeptrio.model_exists(prefix))
+    with open(f'{prefix}.data-00000-of-00002', 'w') as f:
+      f.write('')
+    with open(f'{prefix}.data-00001-of-00002', 'w') as f:
+      f.write('')
+    with open(f'{prefix}.index', 'w') as f:
+      f.write('')
+    self.assertTrue(run_deeptrio.model_exists(prefix))
+
+  @flagsaver.flagsaver
+  def test_env_path_overrides(self):
+    FLAGS.model_type = 'WGS'
+    FLAGS.ref = 'your_ref'
+    FLAGS.reads_child = 'your_bam_child'
+    FLAGS.reads_parent1 = 'your_bam_parent1'
+    FLAGS.reads_parent2 = 'your_bam_parent2'
+    FLAGS.output_vcf_child = 'your_vcf_child.vcf.gz'
+    FLAGS.output_vcf_parent1 = 'your_vcf_parent1.vcf.gz'
+    FLAGS.output_vcf_parent2 = 'your_vcf_parent2.vcf.gz'
+    FLAGS.vcf_stats_report = True
+    FLAGS.logging_dir = self.create_tempdir().full_path
+    FLAGS.runtime_report = True
+    with mock.patch.dict(
+        os.environ,
+        {
+            'DV_BIN_PATH': '/custom/bin/',
+            'DV_MODELS_PATH': '/custom/models/',
+            'DV_SMALLMODELS_PATH': '/custom/smallmodels/',
+        },
+        clear=True,
+    ):
+      commands, postprocess_cmds, report_commands = (
+          self._create_all_commands_and_check_stdout()
+      )
+    self.assertLen(commands, 4)
+    self.assertIn('/custom/bin/deeptrio/make_examples', commands[0])
+    self.assertIn(
+        '--checkpoint "/custom/models/deeptrio/wgs/child"', commands[0]
+    )
+    self.assertIn(
+        '--small_model_path_child'
+        ' "/custom/smallmodels/deeptrio/wgs/child/model.keras"',
+        commands[0],
+    )
+    self.assertIn(
+        '--small_model_path_parent'
+        ' "/custom/smallmodels/deeptrio/wgs/parent/model.keras"',
+        commands[0],
+    )
+    for cmd in commands[1:]:
+      self.assertIn('/custom/bin/call_variants', cmd)
+    self.assertIn(
+        '--checkpoint "/custom/models/deeptrio/wgs/child"', commands[1]
+    )
+    self.assertIn(
+        '--checkpoint "/custom/models/deeptrio/wgs/parent"', commands[2]
+    )
+    self.assertIn(
+        '--checkpoint "/custom/models/deeptrio/wgs/parent"', commands[3]
+    )
+    self.assertLen(postprocess_cmds, 3)
+    for cmd in postprocess_cmds:
+      self.assertIn('/custom/bin/postprocess_variants', cmd)
+    self.assertLen(report_commands, 4)
+    for cmd in report_commands[:3]:
+      self.assertIn('/custom/bin/vcf_stats_report', cmd)
+    self.assertIn('/custom/bin/runtime_by_region_vis', report_commands[3])
+
+  @flagsaver.flagsaver
+  def test_env_bin_path_bazel_bin_layout(self):
+    bazel_bin = self.create_tempdir()
+    dv_bin = os.path.join(bazel_bin.full_path, 'deepvariant')
+    os.makedirs(dv_bin)
+    dt_make_examples = bazel_bin.create_file('deeptrio/make_examples')
+    FLAGS.model_type = 'WGS'
+    FLAGS.ref = 'your_ref'
+    FLAGS.reads_child = 'your_bam_child'
+    FLAGS.output_vcf_child = 'your_vcf_child.vcf.gz'
+    with mock.patch.dict(os.environ, {'DV_BIN_PATH': dv_bin}, clear=True):
+      commands, _, _ = self._create_all_commands_and_check_stdout()
+    self.assertIn(dt_make_examples.full_path, commands[0])
+    self.assertIn(f'{dv_bin}/call_variants', commands[1])
 
 
 if __name__ == '__main__':

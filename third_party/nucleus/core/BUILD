@@ -17,7 +17,7 @@ cc_library(
         "status.h",
     ],
     deps = [
-        "//third_party/nucleus/core:macros",
+        ":macros",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:optional",
@@ -38,9 +38,12 @@ cc_library(
         "statusor.h",
     ],
     deps = [
-        "//third_party/nucleus/core:status",
+        ":status",
         "//third_party/nucleus/platform:types",
-        "@org_tensorflow//tensorflow/core:lib",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
     ],
 )
 
@@ -49,9 +52,7 @@ cc_library(
     testonly = True,
     hdrs = ["status_matchers.h"],
     deps = [
-        ":statusor",
         "@com_google_googletest//:gtest_main",
-        "@org_tensorflow//tensorflow/core:lib",
         "@org_tensorflow//tensorflow/core:test",
     ],
 )
@@ -73,8 +74,8 @@ cc_library(
     name = "statusor_examples",
     hdrs = ["statusor_examples.h"],
     deps = [
+        ":status",
         ":statusor",
-        "//third_party/nucleus/core:status",
         "//third_party/nucleus/platform:types",
     ],
 )

@@ -204,44 +204,56 @@ filegroup(
     srcs = cram_hdrs,
 )
 
-# Genrules in lieu of ./configure.  Minimum viable linux.
+# Genrules in lieu of ./configure. Supports Linux and macOS on x86_64 and ARM64.
 genrule(
     name = "config_h",
     outs = ["config.h"],
     cmd = """
-        exec > "$@"
-        echo '#define HAVE_DRAND48 1'
-        echo '#define HAVE_FDATASYNC 1'
-        echo '#define HAVE_FSYNC 1'
-        echo '#define HAVE_GETPAGESIZE 1'
-        echo '#define HAVE_GMTIME_R 1'
-        echo '#define HAVE_INTTYPES_H 1'
-        echo '#define HAVE_LIBBZ2 1'
-        echo '#define HAVE_LIBLZMA 1'
-        echo '#define HAVE_LIBZ 1'
-        echo '#define HAVE_MEMORY_H 1'
-        echo '#define HAVE_MMAP 1'
-        echo '#define HAVE_POPCNT 1'
-        echo '#define HAVE_SSE4_1 1'
-        echo '#define HAVE_SSSE3 1'
-        echo '#define HAVE_STDINT_H 1'
-        echo '#define HAVE_STDLIB_H 1'
-        echo '#define HAVE_STRING_H 1'
-        echo '#define HAVE_STRINGS_H 1'
-        echo '#define HAVE_SYS_PARAM_H 1'
-        echo '#define HAVE_SYS_STAT_H 1'
-        echo '#define HAVE_SYS_TYPES_H 1'
-        echo '#define HAVE_UNISTD_H 1'
-        echo '#define _XOPEN_SOURCE 600'
-        echo '#define UBSAN 1'
-        echo '#define PACKAGE_BUGREPORT "samtools-help@lists.sourceforge.net"'
-        echo '#define PACKAGE_NAME "HTSlib"'
-        echo '#define PACKAGE_STRING "HTSlib %s"'
-        echo '#define PACKAGE_TARNAME "htslib"'
-        echo '#define PACKAGE_URL "http://www.htslib.org/"'
-        echo '#define PACKAGE_VERSION "%s"'
-        echo '#define PLUGIN_EXT ".so"'
-        echo '#define STDC_HEADERS 1'
+        cat << 'EOF' > "$@"
+#define HAVE_DRAND48 1
+#ifndef __APPLE__
+#define HAVE_FDATASYNC 1
+#endif
+#define HAVE_FSYNC 1
+#define HAVE_GETPAGESIZE 1
+#define HAVE_GMTIME_R 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_LIBBZ2 1
+#define HAVE_LIBLZMA 1
+#define HAVE_LIBZ 1
+#define HAVE_LIBDEFLATE 1
+#define HAVE_MEMORY_H 1
+#define HAVE_MMAP 1
+#if defined(__SSE4_1__) && defined(__SSSE3__) && defined(__POPCNT__)
+#define HAVE_POPCNT 1
+#define HAVE_SSE4_1 1
+#define HAVE_SSSE3 1
+#endif
+#define HAVE_STDINT_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRING_H 1
+#define HAVE_STRINGS_H 1
+#define HAVE_SYS_PARAM_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_UNISTD_H 1
+#ifndef __APPLE__
+#define _XOPEN_SOURCE 600
+#endif
+#define UBSAN 1
+#define PACKAGE_BUGREPORT "samtools-help@lists.sourceforge.net"
+#define PACKAGE_NAME "HTSlib"
+#define PACKAGE_STRING "HTSlib %s"
+#define PACKAGE_TARNAME "htslib"
+#define PACKAGE_URL "http://www.htslib.org/"
+#define PACKAGE_VERSION "%s"
+#ifdef __APPLE__
+#define PLUGIN_EXT ".bundle"
+#else
+#define PLUGIN_EXT ".so"
+#endif
+#define STDC_HEADERS 1
+EOF
     """ % (version, version),
 )
 
@@ -273,7 +285,10 @@ cc_library(
     linkopts = extra_libs,
     textual_hdrs = textual_hdrs,
     visibility = ["//visibility:public"],
-    deps = [":htslib_deps"],
+    deps = [
+        ":htslib_deps",
+        "@libdeflate",
+    ],
 )
 
 # Misc binaries that might be exported.

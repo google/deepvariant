@@ -3453,6 +3453,7 @@ options {
     channels: "read_supports_variant"
     channels: "base_differs_from_ref"
     channels: "insert_size"
+    base_differs_from_ref_max_insertion_length: 10
   }
   read_requirements {
     min_mapping_quality: 5
@@ -3548,12 +3549,9 @@ options {
     name: "NA12878"
   }
   sample_role_to_train: "main_sample"
-  min_length_for_sv: 25
   phase_reads_region_padding_pct: 20
   phase_max_candidates: 5000
   deterministic_serialization: true
-  trim_reads_for_pileup: true
-  shm_buffer_size: 10485760
   exclude_variants_af_threshold: 0.05
   small_model_inference_batch_size: 128
   small_model_vaf_context_window_size: 51
@@ -3569,13 +3567,15 @@ options {
   low_vaf_threshold: 0.05
   low_vaf_max_base_quality: 30
   low_vaf_max_mapping_quality: 30
+  customized_classes_labeler_filter_unmatched_indels_only: true
+  intersect_calling_regions_with_confident_regions: true
 }
 labeling_metrics {
   n_truth_variant_sites: 48
   n_truth_variant_alleles: 48
   n_candidate_variant_sites: 49
   n_candidate_variant_alleles: 49
-  n_non_confident_candidate_variant_sites: 29
+  n_non_confident_candidate_variant_sites: 27
   n_true_positive_sites: 48
   n_true_positive_alleles: 84
   n_false_positive_sites: 1
@@ -3586,16 +3586,17 @@ labeling_metrics {
 }
 resource_metrics {
   host_name: "host"
-  physical_core_count: 12
-  cpu_frequency_mhz: 3617.4391249999994
-  total_memory_mb: 128665
-  wall_time_seconds: 1.086782455444336
-  cpu_user_time_seconds: 5.196222
-  cpu_system_time_seconds: 3.206002
-  memory_peak_rss_mb: 916
-  write_bytes: 282624
+  physical_core_count: 24
+  cpu_frequency_mhz: 2600.032000000003
+  total_memory_mb: 120734
+  wall_time_seconds: 1.3088040351867676
+  cpu_user_time_seconds: 5.96725
+  cpu_system_time_seconds: 2.873909
+  memory_peak_rss_mb: 895
+  read_bytes: 299008
+  write_bytes: 278528
 }
-stats {
+cnn_stats {
   num_examples: 49
   num_indels: 4
   num_snps: 45
@@ -3603,4 +3604,10 @@ stats {
   num_class_1: 12
   num_class_2: 36
   num_nondenovo: 49
+}
+small_model_stats {
+}
+candidate_metrics {
+  n_regions: 11
+  n_candidates: 76
 }

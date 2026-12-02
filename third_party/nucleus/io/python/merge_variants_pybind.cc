@@ -38,9 +38,13 @@
 
 #include <pybind11/stl.h>
 
+#include <string>
+#include <vector>
+
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
 #include "third_party/nucleus/io/merge_variants.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
 #include "pybind11_protobuf/native_proto_caster.h"
 
@@ -50,16 +54,16 @@ PYBIND11_MODULE(merge_variants, m) {
   pybind11_protobuf::ImportNativeProtoCasters();
   using namespace ::nucleus;  // NOLINT
 
-  m.def(
-      "merge_and_write_variants_and_nonvariants",
-      py::overload_cast<bool, const std::string&,
-                        const std::vector<std::string>&, const std::string&,
-                        const std::string&, const std::string&,
-                        const nucleus::genomics::v1::VcfHeader&,
-                        const std::vector<nucleus::genomics::v1::Range>&, bool>(
-          &MergeAndWriteVariantsAndNonVariants),
-      py::arg("only_keep_pass"), py::arg("variant_file_path"),
-      py::arg("non_variant_file_paths"), py::arg("fasta_path"),
-      py::arg("vcf_out_file_path"), py::arg("gvcf_out_file_path"),
-      py::arg("header"), py::arg("ranges"), py::arg("process_somatic") = false);
+  m.def("merge_and_write_variants_and_nonvariants",
+        py::overload_cast<bool, const std::string&,
+                          const std::vector<std::string>&, const std::string&,
+                          const std::string&, const std::string&,
+                          const nucleus::genomics::v1::VcfHeader&,
+                          const std::vector<nucleus::RangeStruct>&, bool>(
+            &MergeAndWriteVariantsAndNonVariants),
+        py::arg("only_keep_pass"), py::arg("variant_file_path"),
+        py::arg("non_variant_file_paths"), py::arg("fasta_path"),
+        py::arg("vcf_out_file_path"), py::arg("gvcf_out_file_path"),
+        py::arg("header"), py::arg("ranges"),
+        py::arg("process_somatic") = false);
 }

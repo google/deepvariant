@@ -55,7 +55,11 @@ pybind_extension(
     srcs = ["utils_pybind.cc"],
     deps = [
         ":type_caster_nucleus_proto_ptr",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
+        "//third_party/nucleus/platform:types",
         "//third_party/nucleus/util:cpp_utils",
+        "//third_party/nucleus/util:proto_ptr",
     ],
 )
 
@@ -64,7 +68,11 @@ pybind_library(
     srcs = ["utils_pybind.cc"],
     deps = [
         ":type_caster_nucleus_proto_ptr",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
+        "//third_party/nucleus/platform:types",
         "//third_party/nucleus/util:cpp_utils",
+        "//third_party/nucleus/util:proto_ptr",
     ],
 )
 
@@ -74,7 +82,6 @@ py_test(
     srcs = ["utils_wrap_test.py"],
     deps = [
         ":utils",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/protos:range_py_pb2",
         "//third_party/nucleus/protos:reads_py_pb2",
         "@absl_py//absl/testing:absltest",

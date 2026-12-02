@@ -28,12 +28,12 @@
 # POSSIBILITY OF SUCH DAMAGE.
 """Determine genomic ranges to perform local assembly."""
 
-from third_party.nucleus.protos import reads_pb2
-from third_party.nucleus.util import ranges
 from deepvariant.protos import deepvariant_pb2
 from deepvariant.protos import realigner_pb2
 from deepvariant.python import allelecounter
 from deepvariant.realigner.python import window_selector as cpp_window_selector
+from third_party.nucleus.protos import reads_pb2
+from third_party.nucleus.util import ranges
 
 
 def _candidates_from_reads(config, ref_reader, reads, region):
@@ -57,16 +57,19 @@ def _candidates_from_reads(config, ref_reader, reads, region):
   allele_counter_options = deepvariant_pb2.AlleleCounterOptions(
       read_requirements=reads_pb2.ReadRequirements(
           min_mapping_quality=config.min_mapq,
-          min_base_quality=config.min_base_quality),
-      keep_legacy_behavior=config.keep_legacy_behavior)
+          min_base_quality=config.min_base_quality,
+      ),
+      keep_legacy_behavior=config.keep_legacy_behavior,
+  )
   expanded_region = ranges.expand(
       region,
       config.region_expansion_in_bp,
-      contig_map=ranges.contigs_dict(ref_reader.header.contigs))
+      contig_map=ranges.contigs_dict(ref_reader.header.contigs),
+  )
 
-  allele_counter = allelecounter.AlleleCounter(ref_reader.c_reader,
-                                               expanded_region, [],
-                                               allele_counter_options)
+  allele_counter = allelecounter.AlleleCounter(
+      ref_reader.c_reader, expanded_region, [], allele_counter_options
+  )
 
   for read in reads:
     allele_counter.add(read, 'placeholder_sample_id')
@@ -81,9 +84,11 @@ def _candidates_from_reads(config, ref_reader, reads, region):
         allele_counter, config, expanded_region
     )
   else:
-    raise ValueError('Unknown enum option "{}" for '
-                     'WindowSelectorModel.model_type'.format(
-                         config.window_selector_model.model_type))
+    raise ValueError(
+        'Unknown enum option "{}" for WindowSelectorModel.model_type'.format(
+            config.window_selector_model.model_type
+        )
+    )
 
 
 def _variant_reads_threshold_selector(allele_counter, config, expanded_region):
@@ -119,8 +124,10 @@ def _variant_reads_threshold_selector(allele_counter, config, expanded_region):
   return [
       expanded_region.start + i
       for i, count in enumerate(counts_vec)
-      if (count >= model_conf.min_num_supporting_reads and
-          count <= model_conf.max_num_supporting_reads)
+      if (
+          count >= model_conf.min_num_supporting_reads
+          and count <= model_conf.max_num_supporting_reads
+      )
   ]
 
 
@@ -151,7 +158,9 @@ def _allele_count_linear_selector(allele_counter, config, expanded_region):
   model_conf = config.window_selector_model.allele_count_linear_model
   scores_vec = (
       cpp_window_selector.allele_count_linear_candidates_from_allele_counter(
-          allele_counter, model_conf))
+          allele_counter, model_conf
+      )
+  )
 
   return [
       expanded_region.start + i
@@ -161,7 +170,7 @@ def _allele_count_linear_selector(allele_counter, config, expanded_region):
 
 
 def _candidates_to_windows(config, candidate_pos, ref_name):
-  """"Process candidate positions to determine windows for local assembly.
+  """Process candidate positions to determine windows for local assembly.
 
   Windows are within range of
     [min(pos) - config.min_windows_distance,
@@ -181,8 +190,12 @@ def _candidates_to_windows(config, candidate_pos, ref_name):
 
   def _add_window(start_pos, end_pos):
     windows.append(
-        ranges.make_range(ref_name, start_pos - config.min_windows_distance,
-                          end_pos + config.min_windows_distance))
+        ranges.make_range(
+            ref_name,
+            start_pos - config.min_windows_distance,
+            end_pos + config.min_windows_distance,
+        )
+    )
 
   start_pos, end_pos = None, None
   for pos in sorted(candidate_pos):
@@ -210,7 +223,7 @@ def _candidates_to_windows(config, candidate_pos, ref_name):
 
 
 def select_windows(config, ref_reader, reads, region):
-  """"Process reads to determine candidate windows for local assembly.
+  """Process reads to determine candidate windows for local assembly.
 
   Windows are within range of
     [0 - config.min_windows_distance, ref_len + config.min_windows_distance)

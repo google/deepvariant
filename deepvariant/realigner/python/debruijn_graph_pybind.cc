@@ -49,7 +49,9 @@ PYBIND11_MODULE(debruijn_graph, m) {
   using namespace ::learning::genomics::deepvariant;  // NOLINT
   py::classh<DeBruijnGraph>(m, "DeBruijnGraph")
       .def("graphviz", &DeBruijnGraph::GraphViz)
-      .def("candidate_haplotypes", &DeBruijnGraph::CandidateHaplotypes)
+      .def("candidate_haplotypes", &DeBruijnGraph::CandidateHaplotypes,
+         py::arg("min_haplotype_len") = 0)
+      .def("collapse", &DeBruijnGraph::Collapse)
       .def_property_readonly("kmer_size", &DeBruijnGraph::KmerSize);
   m.def("build", &DeBruijnGraph::Build, py::arg("ref"), py::arg("reads"),
         py::arg("options"));

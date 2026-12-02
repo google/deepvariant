@@ -29,10 +29,15 @@
 """variant_labeler for DeepVariant."""
 
 import abc
+from collections.abc import Iterable, Sequence
+from typing import Any, Optional
 
 from absl import logging
 
 from deepvariant import dv_utils
+from third_party.nucleus.io import fasta
+from third_party.nucleus.protos import variants_pb2
+from third_party.nucleus.util import ranges
 from third_party.nucleus.util import variant_utils
 from third_party.nucleus.util import variantcall_utils
 
@@ -52,9 +57,18 @@ class VariantLabel(object):
       the standard nucleus.proto.VariantCall style. Genotype can be None if the
       labeler doesn't have any genotype to assign. If Genotype is not None, the
       genotype of variant will be set to genotype.
+    is_denovo: bool. True if the variant is a de novo mutation.
   """
 
-  def __init__(self, is_confident, variant, genotype=None):
+  def __init__(
+      self,
+      is_confident: bool,
+      variant: Any,
+      genotype: Optional[Sequence[int]] = None,
+      is_denovo: bool = False,
+  ):
+    if hasattr(variant, 'to_proto'):
+      variant = variant.to_proto()
     if genotype is not None:
       if not variant.calls:
         variant.calls.add(genotype=genotype)
@@ -64,6 +78,7 @@ class VariantLabel(object):
     self.is_confident = is_confident
     self.variant = variant
     self.genotype = genotype
+    self.is_denovo = is_denovo
 
   def label_for_alt_alleles(self, alt_alleles_indices):
     """Computes the label value for an example using alt_alleles_indices.
@@ -98,12 +113,13 @@ class VariantLabel(object):
     return self.label_for_alt_alleles(alt_alleles_indices)
 
   def get_class(self):
-    """Returns the class of a given label.
+    """Returns the number of alt alleles in the genotype (0, 1, or 2).
 
-    This function does not consider multi-allelic variants. It is used for the
-    purpose of downsampling.
+    This is `label_for_alt_alleles` with all alt alleles combined, so it does
+    not consider which alt allele is present at multi-allelic sites. It is used
+    by `--downsample_classes`.
     """
-    raise NotImplementedError
+    return sum(1 for gt in self.genotype or () if gt > 0)
 
   def set_variant_genotype(self, variant):
     if not variant.calls:
@@ -139,7 +155,23 @@ class VariantLabeler(object):
 
   __metaclass__ = abc.ABCMeta
 
-  def __init__(self, truth_vcf_reader, confident_regions=None):
+  def __init__(
+      self,
+      truth_vcf_reader: Any,
+      confident_regions: ranges.RangeSet | ranges.CompactRangeSet | None = None,
+      ref_reader: Any = None,
+  ):
+    """Initializes a VariantLabeler.
+
+    Args:
+      truth_vcf_reader: A VcfReader object pointing to our truth variant set.
+      confident_regions: An optional RangeSet of confident regions.
+      ref_reader: An optional IndexedFastaReader (or InMemoryFastaReader) used
+        by `make_labeler_ref` to query reference bases.
+
+    Raises:
+      ValueError: If truth_vcf_reader is None.
+    """
     if truth_vcf_reader is None:
       raise ValueError('truth_vcf_reader cannot be None')
     if confident_regions is None:
@@ -150,6 +182,42 @@ class VariantLabeler(object):
       )
     self._truth_vcf_reader = truth_vcf_reader
     self._confident_regions = confident_regions
+    self._ref_reader = ref_reader
+
+  def make_labeler_ref(
+      self,
+      candidates: Iterable[variants_pb2.Variant],
+      true_variants: Iterable[variants_pb2.Variant],
+      bufsize: int = 20,
+  ) -> 'ReferenceRegion':
+    """Returns a ReferenceRegion covering candidates and true_variants.
+
+    The region spans [min(start) - 1, max(end) + bufsize), clipped to the
+    contig. Requires that the labeler was constructed with a ref_reader.
+
+    Args:
+      candidates: Iterable of candidate Variant protos.
+      true_variants: Iterable of truth Variant protos.
+      bufsize: Number of extra reference bases to fetch past max(end).
+
+    Returns:
+      A ReferenceRegion spanning the combined variants.
+
+    Raises:
+      ValueError: If the labeler was not constructed with a ref_reader.
+    """
+    if self._ref_reader is None:
+      raise ValueError('make_labeler_ref requires a ref_reader.')
+    all_variants = list(candidates) + list(true_variants)
+    contig = all_variants[0].reference_name
+    start = min(x.start for x in all_variants)
+    end = max(x.end for x in all_variants)
+    contig_nbp = self._ref_reader.contig(contig).n_bases
+    region = ranges.make_range(
+        contig, max(start - 1, 0), min(end + bufsize, contig_nbp)
+    )
+    ref_bases = self._ref_reader.query(region)
+    return ReferenceRegion(ref_bases, start=region.start)
 
   @property
   def metrics(self):
@@ -211,6 +279,26 @@ class VariantLabeler(object):
           )
       ):
         yield variant
+
+
+class ReferenceRegion(fasta.InMemoryFastaReader):
+  """Allows us to get bases from a cached reference interval."""
+
+  # We don't want to worry about the chromosome we are working on for code
+  # clarity, so we create an InMemoryFastaReader that has a single chromosome
+  # named _PLACEHOLDER_CHROM_NAME which allows us to provide a bases(start, end)
+  # function for convenient reading of bases.
+  _PLACEHOLDER_CHROM_NAME = '*'
+
+  def __init__(self, bases: str, start: int):
+    super().__init__([(self._PLACEHOLDER_CHROM_NAME, start, bases)])
+    self.start = start
+    self.end = start + len(bases)
+
+  def bases(self, start: int, end: int) -> str:
+    return self.query(
+        ranges.make_range(self._PLACEHOLDER_CHROM_NAME, start, end)
+    )
 
 
 def _genotype_from_matched_truth(candidate_variant, truth_variant):

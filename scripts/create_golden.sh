@@ -65,10 +65,7 @@ find "${TESTDATA_DIR}" -maxdepth 1 -type f -delete
 # Inputs
 REF=${TESTDATA_DIR}/input/ucsc.hg19.chr20.unittest.fasta.gz
 READS=${TESTDATA_DIR}/input/NA12878_S1.chr20.10_10p1mb.bam
-# Created using:
-# samtools view -h -b ~/data/pacbio/aligned.sorted.hg002.m84034_240730_194815_s1.hifi_reads.ccs.bam "chr20:9000000-9100000" > ~/data/aligned.sorted.hg002.m84034_240730_194815_s1.hifi_reads.ccs.chr20_100kbp_at_9mb.bam
-# samtools index ~/data/aligned.sorted.hg002.m84034_240730_194815_s1.hifi_reads.ccs.chr20_100kbp_at_9mb.bam
-READS_PACBIO=${TESTDATA_DIR}/input/aligned.sorted.hg002.m84034_240730_194815_s1.hifi_reads.ccs.chr20_100kbp_at_9mb.bam
+READS_PACBIO=${TESTDATA_DIR}/input/test_pacbio.chr20_100kbp_at_9mb.bam
 # CRAM_READS=${TESTDATA_DIR}/NA12878_S1.chr20.10_10p1mb.cram
 # Here is how I prepared the CRAM file:
 # samtools view -Ch -T /brain-genomics/biotf/pfda/ucsc_hg19.fa ${READS} > ${CRAM_READS}
@@ -93,33 +90,36 @@ GOLDEN_TRAINING_EXAMPLES=${TESTDATA_DIR}/golden.training_examples.tfrecord.gz
 GOLDEN_TRAINING_EXAMPLES_VCF=${TESTDATA_DIR}/golden.training_examples.vcf
 GOLDEN_CALLING_CANDIDATES=${TESTDATA_DIR}/golden.calling_candidates.tfrecord.gz
 GOLDEN_CALLING_EXAMPLES=${TESTDATA_DIR}/golden.calling_examples.tfrecord.gz
-GOLDEN_CALLING_EXAMPLES_PACBIO=${TESTDATA_DIR}/golden.calling_examples_pacbio.tfrecord.gz
+GOLDEN_CALLING_EXAMPLES_PACBIO=${TESTDATA_DIR}/golden.pacbio_examples@3.tfrecord.gz
+GOLDEN_PACBIO_READ_PHASING=${TESTDATA_DIR}/golden.pacbio_read_phasing@3.tsv
 GOLDEN_CALLING_EMPTY_EXAMPLES=${TESTDATA_DIR}/golden.calling_examples_empty.tfrecord.gz
 CALLING_EXAMPLES_TEMP=${TESTDATA_DIR}/tmp.examples.tfrecord.gz
 GOLDEN_CANDIDATE_POSITIONS="${TESTDATA_DIR}"/golden.candidate_positions
 GOLDEN_POSTPROCESS_INPUT=${TESTDATA_DIR}/golden.postprocess_single_site_input.tfrecord.gz
 GOLDEN_POSTPROCESS_INPUT_EMPTY=${TESTDATA_DIR}/golden.postprocess_empty_input.tfrecord.gz
-GOLDEN_POSTPROCESS_INPUT_PACBIO=${TESTDATA_DIR}/golden.postprocess_single_site_input_pacbio.tfrecord.gz
+GOLDEN_POSTPROCESS_INPUT_PACBIO=${TESTDATA_DIR}/golden.postprocess_pacbio_input.tfrecord.gz
 GOLDEN_POSTPROCESS_OUTPUT=${TESTDATA_DIR}/golden.postprocess_single_site_output.vcf
 GOLDEN_POSTPROCESS_OUTPUT_PACBIO=${TESTDATA_DIR}/golden.postprocess_single_site_output_pacbio.vcf
 GOLDEN_POSTPROCESS_OUTPUT_PASS_ONLY=${TESTDATA_DIR}/golden.postprocess_single_site_output.pass_only.vcf
 GOLDEN_POSTPROCESS_OUTPUT_SMALL_MODEL=${TESTDATA_DIR}/golden.postprocess_single_site_output_with_small_model.vcf
 GOLDEN_POSTPROCESS_OUTPUT_EMPTY=${TESTDATA_DIR}/golden.postprocess_empty_output.vcf.gz
 GOLDEN_POSTPROCESS_GVCF_INPUT=${TESTDATA_DIR}/golden.postprocess_gvcf_input.tfrecord.gz
+GOLDEN_POSTPROCESS_PACBIO_GVCF_INPUT=${TESTDATA_DIR}/golden.postprocess_pacbio_gvcf_input@3.tfrecord.gz
 GOLDEN_POSTPROCESS_GVCF_OUTPUT=${TESTDATA_DIR}/golden.postprocess_gvcf_output.g.vcf
+GOLDEN_POSTPROCESS_PACBIO_GVCF_OUTPUT=${TESTDATA_DIR}/golden.postprocess_gvcf_output_pacbio.g.vcf
 GOLDEN_VCF_CANDIDATE_IMPORTER_TRAINING_EXAMPLES=${TESTDATA_DIR}/golden.vcf_candidate_importer.training_examples.tfrecord.gz
 
 MODEL=gs://deepvariant/models/DeepVariant/1.6.0/savedmodels/deepvariant.wgs.savedmodel
 MODEL_PACBIO=gs://deepvariant/models/DeepVariant/1.10.0/savedmodels/deepvariant.pacbio.savedmodel
 # Speed up by copying to /tmp/
-rm -rf /tmp/deepvariant.wgs.savedmodel
-gsutil -m cp -R ${MODEL} /tmp/
+rm -rf /tmp/deepvariant.wgs.savedmodel /tmp/deepvariant.pacbio.savedmodel
+gcloud storage cp -R "${MODEL}" /tmp/
+gcloud storage cp -R "${MODEL_PACBIO}" /tmp/
 MODEL=/tmp/deepvariant.wgs.savedmodel
+MODEL_PACBIO=/tmp/deepvariant.pacbio.savedmodel
 
 source settings.sh
 
-# Need to run this first, otherwise the bazel build command below will complain
-# about deepvariant/examples_from_stream.so.
 ./build_release_binaries.sh
 
 # shellcheck disable=SC2086
@@ -179,25 +179,35 @@ time ./bazel-bin/deepvariant/make_examples \
   --gvcf "${GOLDEN_POSTPROCESS_GVCF_INPUT}" \
   --deterministic_serialization
 
-time ./bazel-bin/deepvariant/make_examples \
-  --mode calling \
-  --ref "${REF}" \
-  --reads "${READS_PACBIO}" \
-  --regions chr20:9000000-9100000 \
-  --examples "${GOLDEN_CALLING_EXAMPLES_PACBIO}" \
-  --nosplit_skip_reads \
-  --alt_aligned_pileup "diff_channels" \
-  --max_reads_per_partition "600" \
-  --min_mapping_quality "1" \
-  --parse_sam_aux_fields \
-  --partition_size "25000" \
-  --phase_reads \
-  --pileup_image_width 147 \
-  --sort_by_haplotypes \
-  --track_ref_reads \
-  --trim_reads_for_pileup \
-  --vsc_min_fraction_indels "0.12" \
-  --channel_list="BASE_CHANNELS,haplotype"
+# Generate PacBio golden set with phasing output (3 shards).
+for i in $(seq 0 2); do
+  time ./bazel-bin/deepvariant/make_examples \
+    --mode calling \
+    --ref "${GRCH38_FASTA}" \
+    --reads "${READS_PACBIO}" \
+    --regions chr20:9000000-9100000 \
+    --examples "${GOLDEN_CALLING_EXAMPLES_PACBIO}" \
+    --gvcf "${GOLDEN_POSTPROCESS_PACBIO_GVCF_INPUT}" \
+    --output_local_read_phasing "${GOLDEN_PACBIO_READ_PHASING}" \
+    --nosplit_skip_reads \
+    --alt_aligned_pileup "diff_channels" \
+    --max_reads_per_partition "600" \
+    --min_mapping_quality "1" \
+    --parse_sam_aux_fields \
+    --partition_size "25000" \
+    --phase_reads \
+    --pileup_image_width 147 \
+    --norealign_reads \
+    --sort_by_haplotypes \
+    --track_ref_reads \
+    --trim_reads_for_pileup \
+    --vsc_min_fraction_indels "0.12" \
+    --output_phase_info \
+    --nocall_small_model_examples \
+    --checkpoint "${MODEL_PACBIO}" \
+    --task "${i}" \
+    --deterministic_serialization
+done
 
 # Generate make_examples output for candidate_sweep mode
 time ./bazel-bin/deepvariant/make_examples \
@@ -267,7 +277,6 @@ time ./bazel-bin/deepvariant/postprocess_variants \
   --ref "${REF}" \
   --nonvariant_site_tfrecord_path "${GOLDEN_POSTPROCESS_GVCF_INPUT}" \
   --gvcf_outfile "${GOLDEN_POSTPROCESS_GVCF_OUTPUT}" \
-  --novcf_stats_report \
   --cpus 0
 
 # Create a VCF with the small model, which specifies a FORMAT field the header.
@@ -276,17 +285,16 @@ time ./bazel-bin/deepvariant/postprocess_variants \
   --small_model_cvo_records "${GOLDEN_POSTPROCESS_INPUT_EMPTY}" \
   --outfile "${GOLDEN_POSTPROCESS_OUTPUT_SMALL_MODEL}.gz" \
   --ref "${REF}" \
-  --novcf_stats_report \
   --cpus 0
 
 time ./bazel-bin/deepvariant/postprocess_variants \
   --infile "${GOLDEN_POSTPROCESS_INPUT_PACBIO}" \
   --outfile "${GOLDEN_POSTPROCESS_OUTPUT_PACBIO}.gz" \
-  --ref "${REF}" \
+  --ref "${GRCH38_FASTA}" \
   --nonvariant_site_tfrecord_path "${GOLDEN_POSTPROCESS_PACBIO_GVCF_INPUT}" \
+  --phased_reads_input_path "${GOLDEN_PACBIO_READ_PHASING}" \
   --gvcf_outfile "${GOLDEN_POSTPROCESS_PACBIO_GVCF_OUTPUT}" \
   --multiallelic_mode "product" \
-  --novcf_stats_report \
   --cpus 0
 
 # Make a version where we make all chr20 a haploid contig.
@@ -300,7 +308,6 @@ time ./bazel-bin/deepvariant/postprocess_variants \
   --nonvariant_site_tfrecord_path "${GOLDEN_POSTPROCESS_GVCF_INPUT}" \
   --gvcf_outfile "${GOLDEN_POSTPROCESS_GVCF_OUTPUT_HAPLOID}" \
   --haploid_contigs chr20 \
-  --novcf_stats_report \
   --cpus 0
 
 # The VCF version is also used in our unit test.
@@ -311,7 +318,6 @@ time ./bazel-bin/deepvariant/postprocess_variants \
   --infile "${GOLDEN_POSTPROCESS_INPUT}" \
   --outfile "${GOLDEN_POSTPROCESS_OUTPUT_PASS_ONLY}" \
   --ref "${REF}" \
-  --novcf_stats_report \
   --only_keep_pass \
   --cpus 0
 
@@ -387,7 +393,6 @@ time ./bazel-bin/deepvariant/postprocess_variants \
   --outfile "${GOLDEN_VCF_CANDIDATE_IMPORTER_POSTPROCESS_OUTPUT}" \
   --nogroup_variants \
   --ref "${REF}" \
-  --novcf_stats_report \
   --cpus 0
 
 # Run with --alt_aligned_pileup "rows"
@@ -466,7 +471,6 @@ time ./bazel-bin/deepvariant/postprocess_variants \
   --ref "${REF}" \
   --nonvariant_site_tfrecord_path "${GOLDEN_POSTPROCESS_GVCF_INPUT_WITH_MED_DP}" \
   --gvcf_outfile "${GOLDEN_POSTPROCESS_GVCF_OUTPUT_WITH_MED_DP}" \
-  --novcf_stats_report \
   --cpus 0
 
 GOLDEN_CALLING_EXAMPLES_WITH_FLAGS=${TESTDATA_DIR}/golden.calling_examples.with_flags.tfrecord.gz

@@ -1,4 +1,4 @@
-// Copyright 2017 Google LLC.
+// Copyright 2026 Google LLC.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions
@@ -30,18 +30,6 @@
 syntax = "proto3";
 
 package learning.genomics.deepvariant;
-
-import "third_party/nucleus/protos/range.proto";
-
-// Encapsulates a list of candidate haplotype sequences for a genomic region.
-message CandidateHaplotypes {
-  // The genomic region containing the candidate haplotypes.
-  nucleus.genomics.v1.Range span = 1;
-
-  // The list of candidate haplotype sequences.  Each individual haplotype
-  // is represented by its nucleotide sequence.
-  repeated string haplotypes = 2;
-}
 
 // Config parameters for the selection of candidate location in the
 // "window selector (ws)" phase.
@@ -172,6 +160,13 @@ message DeBruijnGraphOptions {
 
   // If True, graph pruning will be disabled.
   bool disable_graph_pruning = 8;
+
+  // If True, use the experimental de Bruijn graph implementation.
+  bool use_exp_debruijn_graph = 9;
+
+  // Minimum length of a haplotype to be considered for realignment. Only used
+  // for the experimental de Bruijn graph implementation.
+  int32 min_haplotype_len = 10;
 }
 
 // Config parameters for "alignment (aln)" phase.
@@ -227,9 +222,17 @@ message AlignerOptions {
   // If True, realign all regions. With this options window selector is not
   // used.
   bool realign_all = 13;
+
+  bool use_dbg_exp = 14;
+
+  // Use global alignment for haplotype to reference alignment.
+  bool global_haplotype_alignment = 15;
+
+  // Use global-like alignment for read to haplotype alignment (penalize
+  // unaligned ends).
+  bool global_read_alignment = 16;
 }
 
-// Config parameters for "alignment (aln)" phase.
 message Diagnostics {
   // Enable runtime diagnostic outputs.
   bool enabled = 1;

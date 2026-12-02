@@ -32,22 +32,18 @@
 #ifndef THIRD_PARTY_NUCLEUS_IO_BED_READER_H_
 #define THIRD_PARTY_NUCLEUS_IO_BED_READER_H_
 
-
 #include <memory>
-#include <string>
-
 
 #include "htslib/hts.h"
 #include "htslib/tbx.h"
-
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/reader_base.h"
 #include "third_party/nucleus/io/text_reader.h"
 #include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/bed.pb.h"
-#include "third_party/nucleus/core/statusor.h"
-#include "third_party/nucleus/core/status.h"
 #include "third_party/nucleus/protos/range.pb.h"
-
 
 namespace nucleus {
 
@@ -102,6 +98,10 @@ class BedReader : public Reader {
   // If range isn't a valid interval in this BED file a non-OK status value will
   // be returned.
   StatusOr<std::shared_ptr<BedIterable>> Query(const Range& region);
+
+  // Overload of Query accepting RangeStruct to avoid protobuf conversion
+  // overhead.
+  StatusOr<std::shared_ptr<BedIterable>> Query(const RangeStruct& region);
 
   // Returns True if this BedReader loaded an index file.
   bool HasIndex() const { return idx_ != nullptr; }

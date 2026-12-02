@@ -95,9 +95,8 @@ PYBIND11_MODULE(pileup_image_native, m) {
              const nucleus::ConstProtoPtr<const DeepVariantCall>&
                  wrapped_dv_call,
              absl::string_view ref_bases,
-             const nucleus::ConstProtoPtr<const nucleus::genomics::v1::Read>&
-                 wrapped_read,
-             int image_start_pos, const std::vector<std::string>& alt_alleles) {
+             const nucleus::ReadStruct* wrapped_read, int image_start_pos,
+             const std::vector<std::string>& alt_alleles) {
             std::unique_ptr<ImageRow> cpp_result =
                 self->EncodeReadPython(wrapped_dv_call, ref_bases, wrapped_read,
                                        image_start_pos, alt_alleles);

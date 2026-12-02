@@ -1,0 +1,42 @@
+# DeepVariant T2T Case Studies — Complete Genomics WGS (HG002, GIAB v5.0q)
+
+# Complete Genomics (T7+)
+uid: complete-t7plus
+sample: HG002
+bam: gs://deepvariant/complete-case-study-testdata/complete-t7plus/bam/T7plus_WGS_HG002.40x.bam
+model_type: WGS
+model: ''
+truth_vcf: gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.vcf.gz
+truth_bed: gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.benchmark.bed
+docker_image: google/deepvariant:1.10.0
+regions: ''
+ref: gs://deepvariant/case-study-testdata/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna
+# For male samples.
+haploid_contigs: 'chrX,chrY'
+par_regions_bed: 'gs://deepvariant/case-study-testdata/GRCh38_PAR.bed'
+# Because the BAM is mapped by VG Giraffe.
+make_examples_args:
+  min_mapping_quality: 0
+  keep_legacy_allele_counter_behavior: true
+  normalize_reads: true
+---
+
+# Complete Genomics (T1+)
+uid: complete-t1plus
+sample: HG002
+bam: gs://deepvariant/complete-case-study-testdata/complete-t1plus/bam/T1plus_WGS_HG002.bam
+model_type: WGS
+model: ''
+truth_vcf: gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.vcf.gz
+truth_bed: gs://deepvariant/GIAB_v5q0/HG002_GRCh38_v5.0q_smvar.benchmark.bed
+docker_image: google/deepvariant:1.10.0
+regions: ''
+ref: gs://deepvariant/case-study-testdata/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna
+# For male samples.
+haploid_contigs: 'chrX,chrY'
+par_regions_bed: 'gs://deepvariant/case-study-testdata/GRCh38_PAR.bed'
+# Because the BAM is mapped by VG Giraffe.
+make_examples_args:
+  min_mapping_quality: 0
+  keep_legacy_allele_counter_behavior: true
+  normalize_reads: true

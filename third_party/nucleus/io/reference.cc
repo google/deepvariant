@@ -42,14 +42,15 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "htslib/tbx.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
 #include "third_party/nucleus/io/hts_path.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/reader_base.h"
 #include "third_party/nucleus/protos/fasta.pb.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/util/utils.h"
-#include "third_party/nucleus/core/status.h"
-#include "third_party/nucleus/core/statusor.h"
 
 namespace nucleus {
 
@@ -99,6 +100,19 @@ bool GenomeReference::IsValidInterval(const Range& range) const {
   const int64 n_bases = contig_status.ValueOrDie()->n_bases();
   return range.start() >= 0 && range.start() <= range.end() &&
          range.start() < n_bases && range.end() <= n_bases;
+}
+
+bool GenomeReference::IsValidInterval(const RangeStruct& range) const {
+  StatusOr<const nucleus::genomics::v1::ContigInfo*> contig_status =
+      Contig(range.reference_name);
+  if (!contig_status.ok()) return false;
+  const int64 n_bases = contig_status.ValueOrDie()->n_bases();
+  return range.start >= 0 && range.start <= range.end &&
+         range.start < n_bases && range.end <= n_bases;
+}
+
+StatusOr<string> GenomeReference::GetBases(const Range& range) const {
+  return GetBases(ProtoToRangeStruct(range));
 }
 
 // ###########################################################################
@@ -182,7 +196,7 @@ IndexedFastaReader::~IndexedFastaReader() {
   }
 }
 
-StatusOr<string> IndexedFastaReader::GetBases(const Range& range) const {
+StatusOr<string> IndexedFastaReader::GetBases(const RangeStruct& range) const {
   if (faidx_ == nullptr) {
     return ::nucleus::FailedPrecondition(
         "can't read from closed IndexedFastaReader object.");
@@ -191,29 +205,29 @@ StatusOr<string> IndexedFastaReader::GetBases(const Range& range) const {
     return ::nucleus::InvalidArgument(
         absl::StrCat("Invalid interval: ", range.ShortDebugString()));
 
-  if (range.start() == range.end()) {
+  if (range.start == range.end) {
     // We are requesting an empty string. faidx_fetch_seq does not allow this,
     // so we have to special case it here.
     return string("");
   }
 
   bool use_cache = (cache_size_bases_ > 0) &&
-                   (range.end() - range.start() <= cache_size_bases_);
-  Range range_to_fetch;
+                   (range.end - range.start <= cache_size_bases_);
+  RangeStruct range_to_fetch;
 
   if (use_cache) {
     if (cached_range_ && RangeContains(*cached_range_, range)) {
       // Get from cache!
       string result = small_read_cache_.substr(
-          range.start() - cached_range_->start(), range.end() - range.start());
+          range.start - cached_range_->start, range.end - range.start);
       return result;
     } else {
       // Prepare to fetch a sizeable chunk from the FASTA.
       int64 contig_n_bases =
-          Contig(range.reference_name()).ValueOrDie()->n_bases();
-      range_to_fetch = MakeRange(
-          range.reference_name(), range.start(),
-          std::min(static_cast<int64>(range.start() + cache_size_bases_),
+          Contig(range.reference_name).ValueOrDie()->n_bases();
+      range_to_fetch = RangeStruct(
+          range.reference_name, range.start,
+          std::min(static_cast<int64>(range.start + cache_size_bases_),
                    contig_n_bases));
       CHECK(IsValidInterval(range_to_fetch));
     }
@@ -229,8 +243,8 @@ StatusOr<string> IndexedFastaReader::GetBases(const Range& range) const {
   // since end is exclusive in GenomeReference but faidx has an inclusive one.
   int len;
   char* bases =
-      faidx_fetch_seq(faidx_, range_to_fetch.reference_name().c_str(),
-                      range_to_fetch.start(), range_to_fetch.end() - 1, &len);
+      faidx_fetch_seq(faidx_, range_to_fetch.reference_name.c_str(),
+                      range_to_fetch.start, range_to_fetch.end - 1, &len);
   if (len <= 0)
     return ::nucleus::InvalidArgument(
         absl::StrCat("Couldn't fetch bases for ", range.ShortDebugString()));
@@ -245,9 +259,13 @@ StatusOr<string> IndexedFastaReader::GetBases(const Range& range) const {
     small_read_cache_ = result;
     cached_range_ = range_to_fetch;
     // Return the requested substring.
-    result = small_read_cache_.substr(0, range.end() - range.start());
+    result = small_read_cache_.substr(0, range.end - range.start);
   }
   return result;
+}
+
+StatusOr<string> IndexedFastaReader::GetBases(const Range& range) const {
+  return GetBases(ProtoToRangeStruct(range));
 }
 
 StatusOr<std::shared_ptr<GenomeReferenceRecordIterable>>
@@ -277,7 +295,7 @@ StatusOr<bool> IndexedFastaReaderIterable::Next(GenomeReferenceRecord* out) {
   const string& reference_name = contig.name();
   out->first = reference_name;
   out->second =
-      fasta_reader->GetBases(MakeRange(reference_name, 0, contig.n_bases()))
+      fasta_reader->GetBases(RangeStruct(reference_name, 0, contig.n_bases()))
           .ValueOrDie();
   pos_++;
   return true;
@@ -343,9 +361,14 @@ UnindexedFastaReader::Contigs() const {
   return contigs_;
 }
 
-StatusOr<string> UnindexedFastaReader::GetBases(const Range& range) const {
+StatusOr<string> UnindexedFastaReader::GetBases(
+    const RangeStruct& range) const {
   LOG(FATAL) << "Unimplemented function invoked : " << __func__;
   return ::nucleus::Unimplemented("");
+}
+
+StatusOr<string> UnindexedFastaReader::GetBases(const Range& range) const {
+  return GetBases(ProtoToRangeStruct(range));
 }
 
 StatusOr<std::shared_ptr<GenomeReferenceRecordIterable>>
@@ -500,23 +523,27 @@ InMemoryFastaReader::Iterate() const {
       MakeIterable<FastaFullFileIterable>(this));
 }
 
-StatusOr<string> InMemoryFastaReader::GetBases(const Range& range) const {
+StatusOr<string> InMemoryFastaReader::GetBases(const RangeStruct& range) const {
   if (!IsValidInterval(range))
     return ::nucleus::InvalidArgument(
         absl::StrCat("Invalid interval: ", range.ShortDebugString()));
 
-  const ReferenceSequence& seq = seqs_.at(range.reference_name());
+  const ReferenceSequence& seq = seqs_.at(range.reference_name);
 
-  if (range.start() < seq.region().start() ||
-      range.end() > seq.region().end()) {
+  if (range.start < seq.region().start() ||
+      range.end > seq.region().end()) {
     return ::nucleus::InvalidArgument(absl::StrCat(
         "Cannot query range=", range.ShortDebugString(),
         " as this InMemoryFastaReader only has bases in the interval=",
         seq.region().ShortDebugString()));
   }
-  const int64 pos = range.start() - seq.region().start();
-  const int64 len = range.end() - range.start();
+  const int64 pos = range.start - seq.region().start();
+  const int64 len = range.end - range.start;
   return seq.bases().substr(pos, len);
+}
+
+StatusOr<string> InMemoryFastaReader::GetBases(const Range& range) const {
+  return GetBases(ProtoToRangeStruct(range));
 }
 
 StatusOr<bool> FastaFullFileIterable::Next(GenomeReferenceRecord* out) {

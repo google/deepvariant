@@ -37,7 +37,9 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 
 namespace learning {
 namespace genomics {
@@ -53,7 +55,7 @@ GapCompressedIdentityChannel::GapCompressedIdentityChannel(
 void GapCompressedIdentityChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!gap_compressed_identity_color_.has_value()) {
     gap_compressed_identity_color_ = std::optional<unsigned char>{
@@ -73,23 +75,23 @@ int GapCompressedIdentityChannel::GapCompressedIdentity(const Read& read) {
   // Calculates percentage of the read mapped to the reference
   int match_len = 0;
   int gap_compressed_len = 0;
-  for (const auto& cigar_elt : read.alignment().cigar()) {
-    const CigarUnit::Operation& op = cigar_elt.operation();
-    int op_len = cigar_elt.operation_length();
+  for (const auto& cigar_elt : read.alignment.cigar) {
+    const nucleus::CigarOpType& op = cigar_elt.operation;
+    int op_len = cigar_elt.operation_length;
     switch (op) {
-      case CigarUnit::SEQUENCE_MATCH:
-      case CigarUnit::ALIGNMENT_MATCH:
+      case nucleus::CigarOpType::SEQUENCE_MATCH:
+      case nucleus::CigarOpType::ALIGNMENT_MATCH:
         match_len += op_len;
         gap_compressed_len += op_len;
         break;
-      case CigarUnit::SEQUENCE_MISMATCH:
+      case nucleus::CigarOpType::SEQUENCE_MISMATCH:
         gap_compressed_len += op_len;
         break;
-      case CigarUnit::INSERT:
+      case nucleus::CigarOpType::INSERT:
         // Add a single event for insertion.
         gap_compressed_len += 1;
         break;
-      case CigarUnit::DELETE:
+      case nucleus::CigarOpType::DELETE:
         // Add a single event for a deletion.
         gap_compressed_len += 1;
         break;

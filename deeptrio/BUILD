@@ -8,6 +8,8 @@ package(
     ],
 )
 
+exports_files(["make_examples.py"])
+
 filegroup(
     name = "binaries",
     srcs = [
@@ -84,8 +86,6 @@ py_test(
         "//deepvariant:dv_utils",
         "//deepvariant:make_examples_core",
         "//deepvariant/protos:deepvariant_py_pb2",
-        # BEGIN_INTERNAL
-        "//net/proto2/contrib/pyutil:compare",
         "//third_party/nucleus/io:fasta",
         "//third_party/nucleus/io:sharded_file_utils",
         "//third_party/nucleus/io:tfrecord",

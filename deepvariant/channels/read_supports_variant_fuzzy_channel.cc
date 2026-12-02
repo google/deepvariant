@@ -50,11 +50,12 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/log/check.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "google/protobuf/repeated_ptr_field.h"
 namespace learning {
 namespace genomics {
 namespace deepvariant {
@@ -75,19 +76,20 @@ ReadSupportsVariantFuzzyChannel::ReadSupportsVariantFuzzyChannel(
   supports_variant_color_ = std::nullopt;
 }
 
-
 std::vector<int> CalculateAlelePhases(absl::string_view alt_ps_key,
-                                 int num_alt_alleles,
-                                 const DeepVariantCall& dv_call) {
+                                      int num_alt_alleles,
+                                      const DeepVariantCallStruct& dv_call) {
   std::vector<int> alt_allele_phases(num_alt_alleles, 0);
-  if (dv_call.variant().info().contains(alt_ps_key)) {
-    const auto& alt_ps = dv_call.variant().info().at(alt_ps_key).values();
+  auto it = dv_call.variant.info.find(alt_ps_key);
+  if (it != dv_call.variant.info.end()) {
+    const auto& alt_ps = it->second;
     int allele_number = 0;
-    for (int alt_allele_index = 0; alt_allele_index <  num_alt_alleles;
-        alt_allele_index++) {
-      if (alt_ps.size() > alt_allele_index+1) {
-        alt_allele_phases[allele_number] =
-            alt_ps[alt_allele_index+1].int_value();
+    for (int alt_allele_index = 0; alt_allele_index < num_alt_alleles;
+         alt_allele_index++) {
+      int phase_val = 0;
+      if (alt_ps.size() > alt_allele_index + 1 &&
+          absl::SimpleAtoi(alt_ps[alt_allele_index + 1], &phase_val)) {
+        alt_allele_phases[allele_number] = phase_val;
       } else {
         alt_allele_phases[allele_number] = 0;
       }
@@ -100,7 +102,7 @@ std::vector<int> CalculateAlelePhases(absl::string_view alt_ps_key,
 void ReadSupportsVariantFuzzyChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!supports_variant_color_.has_value()) {
     int read_supports_alt = ReadSupportsAlt(dv_call, read, alt_alleles);
@@ -116,21 +118,21 @@ void ReadSupportsVariantFuzzyChannel::FillRefBase(
   ref_data[col] = SupportsAltColor(0);
 }
 
-int CalculateReadSupport(
-    const ::google::protobuf::RepeatedPtrField<std::string>& all_alt_alleles,
-    const ::google::protobuf::Map<std::string, DeepVariantCall_SupportingReads>&
-        allele_support,
-    absl::string_view alt_allele, absl::Span<const std::string> alt_alleles,
-    absl::string_view key, const Read& read, absl::string_view alt_ps_key,
-    absl::Span<const int> alt_allele_phases) {
+int CalculateReadSupport(absl::Span<const std::string> all_alt_alleles,
+                         absl::Span<const std::string> supp_read_names,
+                         absl::string_view alt_allele,
+                         absl::Span<const std::string> alt_alleles,
+                         absl::string_view key, const Read& read,
+                         absl::string_view alt_ps_key,
+                         absl::Span<const int> alt_allele_phases) {
   // Candidate may have many alt alleles, but pileup image is created with only
   // one or two alt alleles. Here we try to find alt alleles from the candidate
   // that are close to the alt alleles in the pileup image.
   // alt_allele is one of many alt alleles of the candidate.
   // alt_alleles is the list of one or two alt allele in the pileup image.
   // all_alt_alleles is the list of all alt alleles of the candidate.
+  // supp_read_names are the reads supporting alt_allele.
   CHECK_EQ(alt_allele_phases.size(), all_alt_alleles.size());
-  const auto& supp_read_names = allele_support.at(alt_allele).read_names();
   for (const std::string& read_name : supp_read_names) {
     const bool alt_in_alt_alleles =
         std::find(alt_alleles.begin(), alt_alleles.end(), alt_allele) !=
@@ -157,10 +159,10 @@ int CalculateReadSupport(
         CHECK_LT(image_alt_allele_global_index, alt_allele_phases.size());
         // Find the phase assigned to this read.
         int hp_value = 0;
-        if (read.info().contains("HP")) {
-          const auto& hp_values = read.info().at("HP").values();
+        if (read.info.count("HP") > 0) {
+          const auto& hp_values = read.info.at("HP");
           if (!hp_values.empty()) {
-            hp_value = hp_values[0].int_value();
+            hp_value = hp_values[0].int_value;
           }
         }
         // If allele has phase 0 it means that allele may belong to both
@@ -203,17 +205,16 @@ int CalculateReadSupport(
 // * Other Alt Support (returns 2): The read supports a different alternate
 //   allele that does not qualify for fuzzy matching.
 int ReadSupportsVariantFuzzyChannel::ReadSupportsAlt(
-     const DeepVariantCall& dv_call, const Read& read,
-     absl::Span<const std::string> alt_alleles) {
+    const DeepVariantCallStruct& dv_call, const Read& read,
+    absl::Span<const std::string> alt_alleles) {
   std::string key =
-       (read.fragment_name() + "/" + std::to_string(read.read_number()));
+      (read.fragment_name + "/" + std::to_string(read.read_number));
 
-  const int num_alt_alleles = dv_call.variant().alternate_bases().size();
+  const int num_alt_alleles = dv_call.variant.alternate_bases.size();
   // Store haplotag value for each alt allele in the candidate.
   std::vector<int> alt_allele_phases =
       CalculateAlelePhases("ALT_PS", num_alt_alleles, dv_call);
-  const int num_alt_alleles_rejected =
-      dv_call.variant().alternate_bases().size();
+  const int num_alt_alleles_rejected = dv_call.variant.alternate_bases.size();
   // Store haplotag value for each rejected alt allele in the candidate.
   std::vector<int> rejected_allele_phases =
       CalculateAlelePhases("ALT_PS_EXT", num_alt_alleles_rejected, dv_call);
@@ -221,21 +222,12 @@ int ReadSupportsVariantFuzzyChannel::ReadSupportsAlt(
   // Candidate may have many alt alleles, but pileup image is created with only
   // one or two alt alleles. Here we try to find alt alleles from the candidate
   // that are close to the alt alleles in the pileup image.
-  for (const std::string& alt_allele : dv_call.variant().alternate_bases()) {
-    const auto& allele_support = dv_call.allele_support();
-    const bool alt_allele_present_in_call =
-        allele_support.find(alt_allele) != allele_support.cend();
-
-    if (alt_allele_present_in_call) {
+  for (const std::string& alt_allele : dv_call.variant.alternate_bases) {
+    auto it = dv_call.allele_support.find(alt_allele);
+    if (it != dv_call.allele_support.end()) {
       int read_support = CalculateReadSupport(
-          dv_call.variant().alternate_bases(),
-          dv_call.allele_support(),
-          alt_allele,
-          alt_alleles,
-          key,
-          read,
-          "ALT_PS",
-          alt_allele_phases);
+          dv_call.variant.alternate_bases, it->second, alt_allele, alt_alleles,
+          key, read, "ALT_PS", alt_allele_phases);
       if (read_support == 1 ||
         read_support == kFuzzySupportValueOneBaseDifference ||
         read_support == kFuzzySupportValueTwoBasesDifference) {
@@ -244,39 +236,25 @@ int ReadSupportsVariantFuzzyChannel::ReadSupportsAlt(
     }
   }
   for (const std::string& alt_allele :
-           dv_call.variant().alternate_bases_rejected()) {
-    const auto& allele_support = dv_call.rejected_allele_support();
-    const bool alt_allele_present_in_call =
-        allele_support.find(alt_allele) != allele_support.cend();
-        if (alt_allele_present_in_call) {
-          int read_support = CalculateReadSupport(
-            dv_call.variant().alternate_bases(),
-              dv_call.rejected_allele_support(),
-              alt_allele,
-              alt_alleles,
-              key,
-              read,
-              "ALT_PS_EXT",
-              alt_allele_phases);
-          if (read_support != 0) {
-            return read_support;
-          }
-        }
+       dv_call.variant.alternate_bases_rejected) {
+    auto it = dv_call.rejected_allele_support.find(alt_allele);
+    if (it != dv_call.rejected_allele_support.end()) {
+      int read_support = CalculateReadSupport(
+          dv_call.variant.alternate_bases, it->second, alt_allele, alt_alleles,
+          key, read, "ALT_PS_EXT", alt_allele_phases);
+      if (read_support != 0) {
+        return read_support;
+      }
+    }
   }
   // Check reads supporting reference allele for fuzzy match.
-  if (!dv_call.ref_support().empty()) {
-    ::google::protobuf::Map<std::string, DeepVariantCall_SupportingReads>
-        ref_allele_support_map;
-    *ref_allele_support_map[dv_call.variant().reference_bases()]
-         .mutable_read_names() = dv_call.ref_support();
-    int read_support =
-        CalculateReadSupport(dv_call.variant().alternate_bases(),
-                                ref_allele_support_map,
-                                dv_call.variant().reference_bases(),
-                                alt_alleles, key, read,
-                                "ALT_PS", alt_allele_phases);
-    if (read_support == kFuzzySupportValueOneBaseDifference
-      || read_support == kFuzzySupportValueTwoBasesDifference) {
+  if (!dv_call.ref_support.empty()) {
+    int read_support = CalculateReadSupport(
+        dv_call.variant.alternate_bases, dv_call.ref_support,
+        dv_call.variant.reference_bases, alt_alleles, key, read, "ALT_PS",
+        alt_allele_phases);
+    if (read_support == kFuzzySupportValueOneBaseDifference ||
+        read_support == kFuzzySupportValueTwoBasesDifference) {
       return read_support;
     }
   }

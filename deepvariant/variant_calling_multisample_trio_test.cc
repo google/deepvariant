@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "deepvariant/allelecounter.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "deepvariant/utils.h"
 #include "deepvariant/variant_calling_multisample.h"
@@ -200,14 +201,12 @@ Variant NoVariant(absl::string_view ref = "A") {
 class VariantCallingTest : public ::testing::Test {
  protected:
   // Checks the result of CallVariant on an AlleleCount with the requested
-  // properties from the arguments. Returns the resulting DeepVariantCall
+  // properties from the arguments. Returns the resulting DeepVariantCallStruct
   // produced by CallVariants for further testing in the callee.
-  std::optional<DeepVariantCall> CheckCall(const std::string& ref,
-                                           const int expected_len,
-                                           const VariantCallerOptions& options,
-                                           absl::Span<const Allele> alleles,
-                                           const ExpectedVariant expect_variant,
-                                           const Variant& expected_variant) {
+  std::optional<DeepVariantCallStruct> CheckCall(
+      const std::string& ref, const int expected_len,
+      const VariantCallerOptions& options, absl::Span<const Allele> alleles,
+      const ExpectedVariant expect_variant, const Variant& expected_variant) {
     std::string sample_id = "sample_id";
     absl::node_hash_map<std::string, AlleleCount> allele_count_per_sample;
     AlleleCount allele_count = ConstructAlleleCount(ref, alleles, sample_id);
@@ -223,11 +222,10 @@ class VariantCallingTest : public ::testing::Test {
     allele_counter_iterators[sample_id] =
         caller->allele_counters_per_sample_[sample_id]->Counts().begin();
 
-    const std::optional<DeepVariantCall> optional_variant =
+    const std::optional<DeepVariantCallStruct> optional_variant =
         caller->CallVariant(allele_count_per_sample,
                             &allele_counter_iterators[sample_id],
-                            skip_next_count,
-                            prev_deletion_end);
+                            skip_next_count, prev_deletion_end);
     CheckVariant(optional_variant, expect_variant, expected_variant);
     caller->Clear();
     return optional_variant;
@@ -235,14 +233,11 @@ class VariantCallingTest : public ::testing::Test {
 
   // This version of CheckCall is used for tests that need to call the same
   // instance of VariantCaller multiple times. For example TestRefSitesFraction.
-  std::optional<DeepVariantCall> CheckCall(
-      const std::string& ref,
-      const int expected_len,
-      VariantCaller* caller,
+  std::optional<DeepVariantCallStruct> CheckCall(
+      const std::string& ref, const int expected_len, VariantCaller* caller,
       absl::node_hash_map<std::string, std::vector<AlleleCount>::const_iterator>
           allele_counter_iterators,
-      absl::Span<const Allele> alleles,
-      const ExpectedVariant expect_variant,
+      absl::Span<const Allele> alleles, const ExpectedVariant expect_variant,
       const Variant& expected_variant) {
     std::string sample_id = "sample_id";
     AlleleCount allele_count = ConstructAlleleCount(ref, alleles, sample_id);
@@ -254,11 +249,10 @@ class VariantCallingTest : public ::testing::Test {
     allele_counter_iterators[sample_id] =
         caller->allele_counters_per_sample_[sample_id]->Counts().begin();
 
-    const std::optional<DeepVariantCall> optional_variant =
+    const std::optional<DeepVariantCallStruct> optional_variant =
         caller->CallVariant(allele_count_per_sample,
                             &allele_counter_iterators[sample_id],
-                            skip_next_count,
-                            prev_deletion_end);
+                            skip_next_count, prev_deletion_end);
     CheckVariant(optional_variant, expect_variant, expected_variant);
     return optional_variant;
   }
@@ -294,9 +288,10 @@ class VariantCallingTest : public ::testing::Test {
     return allele_count;
   }
 
-  void CheckVariant(const std::optional<DeepVariantCall> optional_variant,
-                    const ExpectedVariant expect_variant,
-                    const Variant& partial_expected_variant) {
+  void CheckVariant(
+      const std::optional<DeepVariantCallStruct>& optional_variant,
+      const ExpectedVariant expect_variant,
+      const Variant& partial_expected_variant) {
     switch (expect_variant) {
       case ExpectedVariant::kNoVariantExpected: {
         EXPECT_FALSE(static_cast<bool>(optional_variant));
@@ -308,7 +303,7 @@ class VariantCallingTest : public ::testing::Test {
           // Checking optional_variant deals with our case where we really want
           // to ASSERT_THAT but ASSERT cannot be used in a helper with a
           // non-void return.
-          EXPECT_THAT(optional_variant->variant(),
+          EXPECT_THAT(optional_variant->variant.ToProto(),
                       EqualsProto(partial_expected_variant));
         }
         break;
@@ -771,14 +766,13 @@ TEST_F(VariantCallingTest, TestKitchenSink) {
 
 // Extracts the read_names from the map value of call.allele_support at key,
 // returning them as a vector of strings.
-std::vector<std::string> SupportingReadNames(const DeepVariantCall& call,
-                                             const std::string& key) {
-  std::vector<std::string> names;
-  for (const std::string& read_name :
-       call.allele_support().at(key).read_names()) {
-    names.push_back(read_name);
+std::vector<std::string> SupportingReadNames(const DeepVariantCallStruct& call,
+                                             absl::string_view key) {
+  auto it = call.allele_support.find(key);
+  if (it != call.allele_support.end()) {
+    return it->second;
   }
-  return names;
+  return {};
 }
 
 TEST_F(VariantCallingTest, TestReadSupport) {
@@ -797,7 +791,7 @@ TEST_F(VariantCallingTest, TestReadSupport) {
   const std::string alt3 = "G";
   const Variant variant = MakeExpectedVariant("ATG", {"A", "ACTTG"});
 
-  const std::optional<DeepVariantCall> optional_call =
+  const std::optional<DeepVariantCallStruct> optional_call =
       CheckCall(ref, 1, MakeOptions(count, 0.1),
                 {
                     MakeAllele(ref, AlleleType::REFERENCE, count),
@@ -808,7 +802,7 @@ TEST_F(VariantCallingTest, TestReadSupport) {
                 ExpectedVariant::kVariantExpected,
                 WithCounts(variant, {count, count + 1, count}, 4 * count));
   ASSERT_TRUE(optional_call);
-  const DeepVariantCall& call = *optional_call;
+  const DeepVariantCallStruct& call = *optional_call;
 
   // These inline read names implicitly know how the read names are generated in
   // CheckCall. Slightly ugly but allows us to very explicitly test the values
@@ -816,7 +810,7 @@ TEST_F(VariantCallingTest, TestReadSupport) {
   // calculations that are hard to do given the complex mapping between input
   // read alleles and output variant alleles.
   std::vector<std::string> keys;
-  for (auto& entry : call.allele_support()) {
+  for (const auto& entry : call.allele_support) {
     keys.push_back(entry.first);
   }
 
@@ -839,7 +833,7 @@ TEST_F(VariantCallingTest, TestRefSites) {
   const std::string alt = "C";
   const Variant variant = MakeExpectedVariant("A", {"."});
 
-  const std::optional<DeepVariantCall> optional_call = CheckCall(
+  const std::optional<DeepVariantCallStruct> optional_call = CheckCall(
       ref, 1, MakeOptions(count, 0.1, kSampleName, 1.0),
       {
           MakeAllele(ref, AlleleType::REFERENCE, count),
@@ -848,7 +842,7 @@ TEST_F(VariantCallingTest, TestRefSites) {
       ExpectedVariant::kVariantExpected, WithCounts(variant, {}, count + 1));
   ASSERT_TRUE(optional_call);
 
-  const DeepVariantCall& call = *optional_call;
+  const DeepVariantCallStruct& call = *optional_call;
   EXPECT_THAT(SupportingReadNames(call, kSupportingUncalledAllele),
               UnorderedElementsAre(absl::StrCat("read_", count + 1)));
 }
@@ -878,10 +872,9 @@ TEST_F(VariantCallingTest, TestRefSitesFraction) {
       caller->allele_counters_per_sample_[sample_id]->Counts().begin();
 
   for (int i = 0; i < tries; ++i) {
-    const std::optional<DeepVariantCall> optional_call = CheckCall(
-        ref, 1, caller.get(), allele_counter_iterators,
-        alleles,
-        ExpectedVariant::kMaybeExpected, variant);
+    const std::optional<DeepVariantCallStruct> optional_call =
+        CheckCall(ref, 1, caller.get(), allele_counter_iterators, alleles,
+                  ExpectedVariant::kMaybeExpected, variant);
     if (optional_call) {
       ++successes;
     }
@@ -911,15 +904,20 @@ TEST_F(VariantCallingTest, TestCallsFromAlleleCounts) {
             MakeTestAlleleCount(11, 9, "sample_id", "T", "C", 14)})}};
 
   VariantCaller caller(MakeOptions());
-  std::vector<DeepVariantCall> candidates =
+  std::vector<DeepVariantCallStruct> candidates =
       caller.CallsFromAlleleCounts(allele_counters, "sample_id");
 
   // We expect our candidates to have 2 and 5 in order.
   Variant variant2 = WithCounts(MakeExpectedVariant("G", {"C"}, 11), {0, 10});
   Variant variant5 = WithCounts(MakeExpectedVariant("T", {"C"}, 14), {2, 9});
   ASSERT_THAT(candidates.size(), Eq(2));
-  EXPECT_THAT(candidates[0].variant(), EqualsProto(variant2));
-  EXPECT_THAT(candidates[1].variant(), EqualsProto(variant5));
+  EXPECT_THAT(candidates[0].variant.ToProto(), EqualsProto(variant2));
+  EXPECT_THAT(candidates[1].variant.ToProto(), EqualsProto(variant5));
+  VariantCaller caller_with_ref(MakeOptions(
+      0, 0.0, kSampleName, /*fraction_reference_sites_to_emit=*/1.0));
+  EXPECT_THAT(
+      caller_with_ref.CallsFromAlleleCounts(allele_counters, "sample_id"),
+      testing::SizeIs(5));
   ReleaseAlleleCounterPointers(allele_counters);
 }
 
@@ -949,14 +947,14 @@ TEST_F(VariantCallingTest, TestCallsFromAlleleCountsUnevenCoverage) {
                        {MakeTestAlleleCount(3, 0, "parent_2", "A", "A", 10)})}};
 
   VariantCaller caller(MakeOptions(0, 0.2));
-  std::vector<DeepVariantCall> candidates =
+  std::vector<DeepVariantCallStruct> candidates =
       caller.CallsFromAlleleCounts(allele_counters, "parent_1");
 
   // We expect one candidate with 2 reads supporting alt and 2 reads supporting
   // ref.
   Variant variant = WithCounts(MakeExpectedVariant("A", {"T"}, 10), {2, 2});
   EXPECT_EQ(candidates.size(), 1);
-  EXPECT_THAT(candidates[0].variant(), EqualsProto(variant));
+  EXPECT_THAT(candidates[0].variant.ToProto(), EqualsProto(variant));
   ReleaseAlleleCounterPointers(allele_counters);
 }
 
@@ -989,7 +987,7 @@ TEST_F(VariantCallingTest,
   VariantCallerOptions options = MakeOptions(0, 0.226);
   options.set_min_fraction_multiplier(1.0);
   VariantCaller caller(options);
-  std::vector<DeepVariantCall> candidates =
+  std::vector<DeepVariantCallStruct> candidates =
       caller.CallsFromAlleleCounts(allele_counters, "parent_1");
   EXPECT_EQ(candidates.size(), 0);
 
@@ -1000,10 +998,10 @@ TEST_F(VariantCallingTest,
   VariantCaller caller2(options2);
   Variant variant = WithCounts(MakeExpectedVariant("A", {"T"}, 10), {18, 2});
 
-  std::vector<DeepVariantCall> candidates2 =
+  std::vector<DeepVariantCallStruct> candidates2 =
       caller2.CallsFromAlleleCounts(allele_counters, "parent_1");
   EXPECT_EQ(candidates2.size(), 1);
-  EXPECT_THAT(candidates2[0].variant(), EqualsProto(variant));
+  EXPECT_THAT(candidates2[0].variant.ToProto(), EqualsProto(variant));
 
   ReleaseAlleleCounterPointers(allele_counters);
 }
@@ -1035,14 +1033,14 @@ TEST_F(VariantCallingTest,
                        10, 0, "parent_2", "A", "A", 10)})}};
 
   VariantCaller caller(MakeOptions(0, 0.1999));
-  std::vector<DeepVariantCall> candidates =
+  std::vector<DeepVariantCallStruct> candidates =
       caller.CallsFromAlleleCounts(allele_counters, "parent_1");
 
   // We expect our candidate to have 2 reads supporting alt and 18 reads
   // supporting ref.
   Variant variant = WithCounts(MakeExpectedVariant("A", {"T"}, 10), {18, 2});
   EXPECT_EQ(candidates.size(), 1);
-  EXPECT_THAT(candidates[0].variant(), EqualsProto(variant));
+  EXPECT_THAT(candidates[0].variant.ToProto(), EqualsProto(variant));
   ReleaseAlleleCounterPointers(allele_counters);
 }
 
@@ -1087,14 +1085,14 @@ TEST_F(VariantCallingTest,
                        10, 0, "parent_2", "A", "A", 10)})}};
 
   VariantCaller caller(MakeOptions(0, 0.1999));
-  std::vector<DeepVariantCall> candidates =
+  std::vector<DeepVariantCallStruct> candidates =
       caller.CallsFromAlleleCounts(allele_counters, "parent_1");
 
   // We expect our candidate to have 2 reads supporting alt and 18 reads
   // supporting ref.
   Variant variant = WithCounts(MakeExpectedVariant("A", {"T"}, 10), {18, 2});
   EXPECT_EQ(candidates.size(), 1);
-  EXPECT_THAT(candidates[0].variant(), EqualsProto(variant));
+  EXPECT_THAT(candidates[0].variant.ToProto(), EqualsProto(variant));
   ReleaseAlleleCounterPointers(allele_counters);
 }
 
@@ -1120,7 +1118,7 @@ TEST_F(VariantCallingTest, TestCallsFromAlleleCountsDuplicateReadIds) {
                        {MakeTestAlleleCount(3, 0, "parent_2", "A", "A", 10)})}};
 
   VariantCaller caller(MakeOptions());
-  std::vector<DeepVariantCall> candidates =
+  std::vector<DeepVariantCallStruct> candidates =
       caller.CallsFromAlleleCounts(allele_counters, "child");
 
   // We expect one candidate with 3 reads (instead of 5) supporting alt.

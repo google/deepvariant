@@ -29,12 +29,13 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from third_party.nucleus.io import fasta
-from third_party.nucleus.io import vcf
-from third_party.nucleus.protos import variants_pb2
 from deepvariant import allele_frequency
 from deepvariant import testdata
-from deepvariant.protos import deepvariant_pb2
+from deepvariant.python import deep_variant_call_struct
+from third_party.nucleus.io import fasta
+from third_party.nucleus.io import vcf
+from third_party.nucleus.io.python import variant_struct
+from third_party.nucleus.protos import variants_pb2
 
 
 def setUpModule():
@@ -168,37 +169,35 @@ class AlleleFrequencyTest(parameterized.TestCase):
     )
     self.assertListEqual(list_hap_obj, expected_return)
 
-  @parameterized.parameters(
-      [
-          dict(
-              dv_variant=variants_pb2.Variant(
+  @parameterized.parameters([
+      dict(
+          dv_variant=variants_pb2.Variant(
+              reference_name='chr20',
+              start=60284,
+              end=60291,
+              reference_bases='ATTCCAG',
+              alternate_bases=['AT'],
+          ),
+          cohort_variants=[
+              variants_pb2.Variant(
                   reference_name='chr20',
-                  start=60284,
-                  end=60291,
-                  reference_bases='ATTCCAG',
-                  alternate_bases=['AT'],
+                  start=60279,
+                  end=60285,
+                  reference_bases='TTTCCA',
+                  alternate_bases=['T', 'TTTCCATTCCA'],
               ),
-              cohort_variants=[
-                  variants_pb2.Variant(
-                      reference_name='chr20',
-                      start=60279,
-                      end=60285,
-                      reference_bases='TTTCCA',
-                      alternate_bases=['T', 'TTTCCATTCCA'],
-                  ),
-                  variants_pb2.Variant(
-                      reference_name='chr20',
-                      start=60285,
-                      end=60291,
-                      reference_bases='TTTCCA',
-                      alternate_bases=['T'],
-                  ),
-              ],
-              expected_ref_haplotype='TTTCCATTCCAG',
-              expected_ref_offset=60279,
-          )
-      ]
-  )
+              variants_pb2.Variant(
+                  reference_name='chr20',
+                  start=60285,
+                  end=60291,
+                  reference_bases='TTTCCA',
+                  alternate_bases=['T'],
+              ),
+          ],
+          expected_ref_haplotype='TTTCCATTCCAG',
+          expected_ref_offset=60279,
+      )
+  ])
   def test_get_ref_haplotype_and_offset(
       self,
       dv_variant,
@@ -471,38 +470,32 @@ class AlleleFrequencyTest(parameterized.TestCase):
 
   @parameterized.parameters(
       dict(
-          dv_calls=iter(
-              [
-                  deepvariant_pb2.DeepVariantCall(
-                      variant=variants_pb2.Variant(
-                          reference_name='chr20',
-                          start=60168,
-                          end=60169,
-                          reference_bases='C',
-                          alternate_bases=['T'],
-                      ),
-                      allele_support=None,
-                  )
-              ]
-          ),
+          dv_calls=iter([
+              deep_variant_call_struct.DeepVariantCallStruct(
+                  variant=variant_struct.VariantStruct(
+                      reference_name='chr20',
+                      start=60168,
+                      end=60169,
+                      reference_bases='C',
+                      alternate_bases=['T'],
+                  ),
+              )
+          ]),
           expected_return=dict(C=0.9998, T=0.0002),
           testcase='valid',
       ),
       dict(
-          dv_calls=iter(
-              [
-                  deepvariant_pb2.DeepVariantCall(
-                      variant=variants_pb2.Variant(
-                          reference_name='chrM',
-                          start=10000,
-                          end=10001,
-                          reference_bases='T',
-                          alternate_bases=['G'],
-                      ),
-                      allele_support=None,
-                  )
-              ]
-          ),
+          dv_calls=iter([
+              deep_variant_call_struct.DeepVariantCallStruct(
+                  variant=variant_struct.VariantStruct(
+                      reference_name='chrM',
+                      start=10000,
+                      end=10001,
+                      reference_bases='T',
+                      alternate_bases=['G'],
+                  ),
+              )
+          ]),
           expected_return=dict(T=1, G=0),
           testcase='no VCF',
       ),
@@ -535,18 +528,18 @@ class AlleleFrequencyTest(parameterized.TestCase):
   def test_add_allele_frequencies_to_candidates_preserves_allele_support_ext(
       self,
   ):
-    variant = variants_pb2.Variant(
+    variant = variant_struct.VariantStruct(
         reference_name='chr20',
         start=60168,
         end=60169,
         reference_bases='C',
         alternate_bases=['T'],
     )
-    candidate = deepvariant_pb2.DeepVariantCall(
+    candidate = deep_variant_call_struct.DeepVariantCallStruct(
         variant=variant,
         allele_support_ext={
-            'C': deepvariant_pb2.DeepVariantCall.SupportingReadsExt(),
-            'T': deepvariant_pb2.DeepVariantCall.SupportingReadsExt(),
+            'C': [deep_variant_call_struct.ReadSupportStruct(read_name='r1')],
+            'T': [deep_variant_call_struct.ReadSupportStruct(read_name='r2')],
         },
     )
     candidates = [candidate]

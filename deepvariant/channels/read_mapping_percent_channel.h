@@ -40,7 +40,9 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/position.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
@@ -52,8 +54,8 @@ namespace genomics {
 namespace deepvariant {
 
 using learning::genomics::deepvariant::DeepVariantCall;
-using nucleus::genomics::v1::CigarUnit;
-using nucleus::genomics::v1::Read;
+using nucleus::CigarOp;
+using Read = nucleus::ReadStruct;
 
 class ReadMappingPercentChannel : public Channel {
  public:
@@ -63,7 +65,7 @@ class ReadMappingPercentChannel : public Channel {
 
   void FillReadBase(std::vector<unsigned char>& data, int col, char read_base,
                     char ref_base, int base_quality, const Read& read,
-                    int read_index, const DeepVariantCall& dv_call,
+                    int read_index, const DeepVariantCallStruct& dv_call,
                     const std::vector<std::string>& alt_alleles) override;
 
   void FillRefBase(std::vector<unsigned char>& ref_data, int col, char ref_base,

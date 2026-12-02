@@ -40,6 +40,7 @@
 #include <gmock/gmock-more-matchers.h>
 
 #include "tensorflow/core/platform/test.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/testing/protocol-buffer-matchers.h"
 #include "third_party/nucleus/testing/test_utils.h"
@@ -130,6 +131,14 @@ TEST_F(BedReaderTest, TabixQueryWorks) {
   EXPECT_THAT(as_vector(reader->Query(range)), Pointwise(EqualsProto(), tabix_query_));
 }
 
+TEST_F(BedReaderTest, TabixQueryRangeStructWorks) {
+  auto opts = nucleus::genomics::v1::BedReaderOptions();
+  std::unique_ptr<BedReader> reader = std::move(
+      BedReader::FromFile(GetTestData(kBedTabixFilename), opts).ValueOrDie());
+  RangeStruct range("chr2", 19, 31);
+  EXPECT_THAT(as_vector(reader->Query(range)),
+              Pointwise(EqualsProto(), tabix_query_));
+}
 
 TEST_F(BedReaderTest, FieldRestrictionWorks) {
   auto opts = nucleus::genomics::v1::BedReaderOptions();

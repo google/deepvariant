@@ -14,7 +14,7 @@ py_binary(
     deps = [
         ":labeled_examples_to_vcf_main_lib",
         "@absl_py//absl:app",
-        # TODO: Figure out why we need this dep.
+        # Required by tensorflow in the OSS environment.
         "@absl_py//absl/testing:parameterized",  # buildcleaner: keep
     ],
 )
@@ -31,6 +31,7 @@ py_library(
         "//third_party/nucleus/io:vcf",
         "//third_party/nucleus/util:variant_utils",
         "//third_party/nucleus/util:variantcall_utils",
+        "@absl_py//absl:app",
         "@absl_py//absl/flags",
         "@absl_py//absl/logging",
     ],
@@ -43,6 +44,8 @@ py_test(
     deps = [
         ":labeled_examples_to_vcf_main_lib",
         "//deepvariant:py_testdata",
+        "//deepvariant/protos:deepvariant_py_pb2",
+        "//third_party/nucleus/io:tfrecord",
         "//third_party/nucleus/io:vcf",
         "//third_party/nucleus/testing:py_test_utils",
         "@absl_py//absl/flags",
@@ -57,6 +60,9 @@ py_library(
     srcs = ["variant_labeler.py"],
     deps = [
         "//deepvariant:dv_utils",
+        "//third_party/nucleus/io:fasta",
+        "//third_party/nucleus/protos:variants_py_pb2",
+        "//third_party/nucleus/util:ranges",
         "//third_party/nucleus/util:variant_utils",
         "//third_party/nucleus/util:variantcall_utils",
         "@absl_py//absl/logging",
@@ -111,10 +117,10 @@ py_library(
     deps = [
         ":variant_labeler",
         "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/io:fasta",
-        "//third_party/nucleus/util:ranges",
+        "//third_party/nucleus/util:struct_utils",
         "//third_party/nucleus/util:variant_utils",
         "//third_party/nucleus/util:variantcall_utils",
+        "@absl_py//absl/logging",
     ],
 )
 
@@ -124,6 +130,8 @@ py_library(
     deps = [
         ":positional_labeler",
         ":variant_labeler",
+        "//third_party/nucleus/io/python:range_struct",
+        "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/util:struct_utils",
     ],
 )
@@ -158,6 +166,7 @@ py_test(
         "//third_party/nucleus/protos:reference_py_pb2",
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/util:ranges",
+        "//third_party/nucleus/util:struct_utils",
         "//third_party/nucleus/util:variant_utils",
         "@absl_py//absl/testing:absltest",
         "@absl_py//absl/testing:parameterized",
@@ -197,8 +206,6 @@ py_library(
     deps = [
         ":variant_labeler",
         "//deepvariant/protos:deepvariant_py_pb2",
-        "//third_party/nucleus/io:fasta",
-        "//third_party/nucleus/util:ranges",
         "//third_party/nucleus/util:variant_utils",
         "//third_party/nucleus/util:variantcall_utils",
         "@absl_py//absl/logging",
@@ -228,5 +235,33 @@ py_binary(
         "//third_party/nucleus/util:errors",
         "//third_party/nucleus/util:variant_utils",
         "@absl_py//absl/flags",
+    ],
+)
+
+py_library(
+    name = "haplotype_labeler_v2",
+    srcs = ["haplotype_labeler_v2.py"],
+    deps = [
+        ":variant_labeler",
+        "//third_party/nucleus/protos:range_py_pb2",
+        "//third_party/nucleus/protos:variants_py_pb2",
+        "//third_party/nucleus/util:ranges",
+        "//third_party/nucleus/util:variant_utils",
+        "//third_party/nucleus/util:variantcall_utils",
+        "//third_party/nucleus/util:vcf_constants",
+    ],
+)
+
+py_test(
+    name = "haplotype_labeler_v2_test",
+    srcs = ["haplotype_labeler_v2_test.py"],
+    deps = [
+        ":haplotype_labeler_v2",
+        "//third_party/nucleus/protos:reference_py_pb2",
+        "//third_party/nucleus/protos:variants_py_pb2",
+        "//third_party/nucleus/util:ranges",
+        "//third_party/nucleus/util:variantcall_utils",
+        "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:parameterized",
     ],
 )

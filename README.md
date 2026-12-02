@@ -21,9 +21,10 @@ DeepVariant supports germline variant-calling in diploid organisms.
 *   Oxford Nanopore R10.4.1
     [Simplex case study](docs/deepvariant-ont-r104-simplex-case-study.md).
 *   Complete Genomics
-    [T7 case study](docs/deepvariant-complete-t7-case-study.md);
+    [T7+ case study](docs/deepvariant-complete-t7plus-case-study.md);
     [G400 case study](docs/deepvariant-complete-g400-case-study.md).
-*   [Roche SBX case study](docs/roche-sbx-case-study.md) for SBX-D and SBX-Fast data.
+*   [Roche SBX case study](docs/roche-sbx-case-study.md) for SBX-D and SBX-Fast
+    data.
 *   Pangenome-mapping-based case-study:
     [vg case study](docs/deepvariant-vg-case-study.md).
 *   RNA data for
@@ -78,7 +79,10 @@ Please also note:
 
 ## How to run DeepVariant
 
-We recommend using our Docker solution. The command will look like this:
+We recommend using our Docker solution. You can also adapt the DeepVariant-nf
+pipeline below to run DeepVariant on your own samples.
+
+An example command is shown below:
 
 ```
 BIN_VERSION="1.10.0"
@@ -115,11 +119,6 @@ google/deepvariant:"${BIN_VERSION}"`
 If you're using GPUs, or want to use Singularity instead, see
 [Quick Start](docs/deepvariant-quick-start.md) for more details.
 
-If you are running on a machine with a GPU, an experimental mode is available
-that enables running the `make_examples` stage on the CPU while the
- `call_variants` stage runs on the GPU simultaneously.
-For more details, refer to the [Fast Pipeline case study](docs/deepvariant-fast-pipeline-case-study.md).
-
 For more information, also see:
 
 *   [Full documentation list](docs/README.md)
@@ -128,6 +127,15 @@ For more information, also see:
 *   [Best practices for multi-sample variant calling with DeepVariant](docs/trio-merge-case-study.md)
 *   [(Advanced) Training tutorial](docs/deepvariant-training-case-study.md)
 *   [DeepVariant's Frequently Asked Questions, FAQ](docs/FAQ.md)
+*   [Build local hap.py v0.3.9](docs/build-local-happy-v0.3.9.md)
+
+## Pipelines
+
+*   [`deepvariant-nf`](pipelines/deepvariant_nf/README.md) - Nextflow pipeline
+    for running DeepVariant and Pangenome-aware DeepVariant across one or more
+    analysis runs (sample sheets) and benchmark case studies, supporting
+    parallel execution and automated benchmarking with hap.py. Our team uses
+    `deepvariant-nf` to perform all DeepVariant benchmarking.
 
 ## How to cite
 
@@ -141,8 +149,7 @@ Additionally, if you are generating multi-sample calls using our
 [DeepVariant and GLnexus Best Practices](docs/trio-merge-case-study.md), please
 cite:
 
-[Accurate, scalable cohort variant calls using DeepVariant and GLnexus.
-_Bioinformatics_ (2021).](https://doi.org/10.1093/bioinformatics/btaa1081)<br/>
+[Accurate, scalable cohort variant calls using DeepVariant and GLnexus. *Bioinformatics* (2021).](https://doi.org/10.1093/bioinformatics/btaa1081)<br/>
 Taedong Yun, Helen Li, Pi-Chuan Chang, Michael F. Lin, Andrew Carroll, and Cory
 Y. McLean.<br/>
 doi: https://doi.org/10.1093/bioinformatics/btaa1081
@@ -204,18 +211,18 @@ post on
 ### Prerequisites
 
 *   Unix-like operating system (cannot run on Windows)
-*   Python 3.10
+*   Python 3.12
 
 ### Official Solutions
 
-Below are the official solutions provided by the
-[Genomics team in Google Health](https://health.google/health-research/).
+Below are the official solutions provided by the Genomics team in Google
+Research.
 
-Name                                                                                                | Description
-:-------------------------------------------------------------------------------------------------: | -----------
-[Docker](docs/deepvariant-quick-start.md)           | This is the recommended method.
-[Build from source](docs/deepvariant-build-test.md) | DeepVariant comes with scripts to build it on Ubuntu 20.04. To build and run on other Unix-based systems, you will need to modify these scripts.
-Prebuilt Binaries                                                                                   | Available at [`gs://deepvariant/`](https://console.cloud.google.com/storage/browser/deepvariant). These are compiled to use SSE4 and AVX instructions, so you will need a CPU (such as Intel Sandy Bridge) that supports them. You can check the `/proc/cpuinfo` file on your computer, which lists these features under "flags".
+| Name | Description |
+| :---: | --- |
+| [Docker](docs/deepvariant-quick-start.md) | This is the recommended method. |
+| [Build from source](docs/deepvariant-build-test.md) | DeepVariant includes scripts to build it on Ubuntu 22.04 (`x86_64` and `aarch64`), with non-root `DV_*_PATH` runner overrides for custom environments. |
+| Prebuilt Binaries | Available at [`gs://deepvariant/`](https://console.cloud.google.com/storage/browser/deepvariant). These are compiled to use SSE4 and AVX instructions, so you will need a CPU (such as Intel Sandy Bridge) that supports them. You can check the `/proc/cpuinfo` file on your computer, which lists these features under "flags". |
 
 ## Contribution Guidelines
 

@@ -28,13 +28,13 @@
 # POSSIBILITY OF SUCH DAMAGE.
 """A prototype to create pangenome-aware deepvariant images (tf.Example protos)."""
 
+from collections.abc import Sequence
 import os
 
 from absl import app
 from absl import flags
 
 from deepvariant import dv_constants
-
 from deepvariant import logging_level
 from deepvariant import make_examples_core
 from deepvariant import make_examples_options
@@ -73,11 +73,8 @@ _PANGENOME = flags.DEFINE_string(
     None,
     (
         'Required. Pangenome haplotypes to aid the variant calling process.'
-        'Aligned, sorted, indexed BAM file. It can also be a gbz file. If'
-        'a gbz file is used make sure to set --sample_name_pangenome and '
-        '--ref_name_pangenome'
-        'Should be aligned to a reference genome compatible with --ref. '
-        'Can provide multiple BAMs (comma-separated).'
+        ' Must be a pangenome GBZ file (.gbz) or a GBZ-base SQLite database'
+        ' file (.gbz.db or .db).'
     ),
 )
 _SAMPLE_NAME_READS = flags.DEFINE_string(
@@ -94,20 +91,21 @@ _SAMPLE_NAME_PANGENOME = flags.DEFINE_string(
     'pangenome',
     (
         'Sample name for pangenome panel to use for our sample_name in the'
-        'output Variant/DeepVariantCall protos. If not specified, will be'
-        'inferred from the header information from --pangenome'
-        '(if the pangenome is saved as a bam file).'
+        ' output Variant/DeepVariantCall protos.'
     ),
 )
-_DOWNSAMPLE_FRACTION_READS = flags.DEFINE_float(
+make_examples_options.define_downsample_fraction_flag(
     'downsample_fraction_reads',
     NO_DOWNSAMPLING,
     'If not '
     + str(NO_DOWNSAMPLING)
-    + ' must be a value between 0.0 and 1.0. '
-    'Reads will be kept (randomly) with a probability of downsample_fraction '
-    'from the input BAM containing reads. This argument makes it easy to create'
-    ' examples as though the input BAM had less coverage.',
+    + ' must be a value between 0.0 and 1.0 or a uniform distribution '
+    'U(min, max) with 0.0 < min <= max <= 1.0. '
+    'Reads will be kept (randomly) with a probability of '
+    'downsample_fraction from the input BAM containing reads (drawn per '
+    'region when U(min, max) is specified). Reads spanning a region boundary '
+    'are sampled independently in each region. This argument makes it easy to '
+    'create examples as though the input BAM had less coverage.',
 )
 
 _PILEUP_IMAGE_HEIGHT_READS = flags.DEFINE_integer(
@@ -115,14 +113,14 @@ _PILEUP_IMAGE_HEIGHT_READS = flags.DEFINE_integer(
     0,
     (
         'Height for the part of the pileup image showing reads from the sample.'
-        'If 0, uses the default height'
+        ' If 0, uses the default height'
     ),
 )
 _PILEUP_IMAGE_HEIGHT_PANGENOME = flags.DEFINE_integer(
     'pileup_image_height_pangenome',
     0,
     (
-        'Height for the part of the pileup image showing haplotypes from the '
+        'Height for the part of the pileup image showing haplotypes from the'
         ' pangenome panel. If 0, uses the default height'
     ),
 )
@@ -131,9 +129,9 @@ _KEEP_ONLY_WINDOW_SPANNING_HAPLOTYPES = flags.DEFINE_bool(
     True,
     (
         '[optional] If True, it will trim all haplotypes overlapping the'
-        'candidate variant and keep only the haplotypes that fully span'
-        'the whole example window. This is an option for the pangenome-aware '
-        'model.'
+        ' candidate variant and keep only the haplotypes that fully span'
+        ' the whole example window. This is an option for the pangenome-aware'
+        ' model.'
     ),
 )
 _VARIANT_TYPES_TO_BLANK = flags.DEFINE_list(
@@ -150,11 +148,11 @@ _REF_NAME_PANGENOME = flags.DEFINE_string(
     'ref_name_pangenome',
     'GRCh38',
     (
-        'The name of the reference genome in the pangenome gbz file.'
-        'This reference should match the reference used for the reads. This'
-        'flag is added since the exact name assigned to the pangenome reference'
-        'can be different from the name of the reference fasta used for '
-        'the reads.'
+        'The name of the reference genome in the pangenome GBZ or .gbz.db file.'
+        ' This reference should match the reference used for the reads. This'
+        ' flag is added since the exact name assigned to the pangenome'
+        ' reference can be different from the name of the reference fasta used'
+        ' for the reads.'
     ),
 )
 
@@ -162,31 +160,40 @@ _REF_CHROM_PREFIX = flags.DEFINE_string(
     'ref_chrom_prefix',
     '',
     (
-        'The prefix to add to the chromosome name in the pangenome gbz file. It'
-        'is empty by default. However sometimes we need to add a prefix '
-        '(like "GRCh38.") to the chromosome name in the pangenome gbz file to '
-        'match the chromosome name in the reads.'
+        'The prefix to add to the chromosome name in the pangenome GBZ or'
+        ' .gbz.db file. It is empty by default. However sometimes we need to'
+        ' add a prefix (like "GRCh38.") to the chromosome name in the pangenome'
+        ' graph to match the chromosome name in the reads.'
     ),
 )
 
-_USE_LOADED_GBZ_SHARED_MEMORY = flags.DEFINE_bool(
-    'use_loaded_gbz_shared_memory',
-    False,
+_USE_GBZ_BASE = flags.DEFINE_bool(
+    'use_gbz_base',
+    True,
     (
-        'If enabled, the sequences of the gbz file are already loaded into'
-        'shared memory using load_gbz_into_shared_memory.py and the SamReader'
-        'reads the sequences from the shared memory.'
+        'Deprecated (GBZ-base is now always used). If true, use GbzBaseReader'
+        ' to query from an indexed GBZ-base SQLite database (.gbz.db) on disk'
+        ' (constructing the .db file from a .gbz --pangenome if it does not'
+        ' already exist).'
     ),
 )
 
-_GBZ_SHARED_MEMORY_NAME = flags.DEFINE_string(
-    'gbz_shared_memory_name',
-    'GBZ_SHARED_MEMORY',
+_GBZ_BASE_DB = flags.DEFINE_string(
+    'gbz_base_db',
+    '',
     (
-        'Name of the shared memory segment that contains the sequences of the'
-        'gbz format. If --use_loaded_gbz_shared_memory is enabled, this flag '
-        'must be set based on the name of the shared memory created by'
-        'load_gbz_into_shared_memory.py'
+        'Path to the GBZ-base SQLite database file (.gbz.db or .db). If empty,'
+        ' defaults to --pangenome (adding a .db suffix if --pangenome does not'
+        ' already end with .db).'
+    ),
+)
+
+_MAX_PANGENOME_HAPLOTYPES = flags.DEFINE_integer(
+    'max_pangenome_haplotypes',
+    0,
+    (
+        'Maximum number of non-reference pangenome haplotypes allowed in the'
+        ' pangenome database. If 0, no limit is enforced.'
     ),
 )
 
@@ -200,11 +207,18 @@ _TRAINED_SMALL_MODEL_PATH = flags.DEFINE_string(
 # I'm setting this to float('inf') because we don't want to include any
 # candidates from the non-target (i.e., pangenome) sample.
 FLAGS.set_default('vsc_min_fraction_multiplier', float('inf'))
+# When a model.example_info.json sets a finite vsc_min_fraction_multiplier
+# (e.g. 0.5 on ONT), require non-zero pangenome support before rescuing
+# low-VAF target alleles so pure sequencing errors do not bloat candidates.
+FLAGS.set_default('vsc_require_non_target_allele_for_multiplier', True)
 # trim_reads_for_pileup is always needed for the Pangenome input.
 FLAGS.set_default('trim_reads_for_pileup', True)
 
 
-def reads_and_pangenome_samples_from_flags(add_flags=True, flags_obj=None):
+def reads_and_pangenome_samples_from_flags(
+    add_flags: bool = True,
+    flags_obj: flags.FlagValues | None = None,
+) -> tuple[list[deepvariant_pb2.SampleOptions], str]:
   """Collects sample-related options into a list of samples."""
   # Sample-specific options.
   reads_sample_name = make_examples_core.assign_sample_name(
@@ -212,10 +226,7 @@ def reads_and_pangenome_samples_from_flags(add_flags=True, flags_obj=None):
       reads_filenames=flags_obj.reads,
   )
 
-  pangenome_sample_name = make_examples_core.assign_sample_name(
-      sample_name_flag=flags_obj.sample_name_pangenome,
-      reads_filenames=flags_obj.pangenome,
-  )
+  pangenome_sample_name = flags_obj.sample_name_pangenome or 'pangenome'
 
   reads_sample_options = deepvariant_pb2.SampleOptions(
       role='reads',
@@ -236,6 +247,13 @@ def reads_and_pangenome_samples_from_flags(add_flags=True, flags_obj=None):
     else:
       raise ValueError('Invalid variant type: %s' % variant_type_string)
 
+  # Structural per-sample defaults for the pangenome sample. These define
+  # invariant behavior for pangenome-aware DeepVariant and are not user-
+  # configurable. User-tunable per-sample options (e.g. sort_by_alt_allele_
+  # support) are handled separately via --per_sample_overrides; see
+  # SUPPORTED_PER_SAMPLE_OVERRIDES in make_examples_options.py.
+  skip_candidate_calling = not flags_obj.assign_phase_from_pangenome
+
   pangenome_sample_options = deepvariant_pb2.SampleOptions(
       role='pangenome',
       name=pangenome_sample_name,
@@ -245,8 +263,9 @@ def reads_and_pangenome_samples_from_flags(add_flags=True, flags_obj=None):
       skip_output_generation=True,
       pileup_height=dv_constants.PILEUP_DEFAULT_HEIGHT,
       keep_only_window_spanning_reads=flags_obj.keep_only_window_spanning_haplotypes,
-      skip_phasing=True,
-      skip_normalization=True,
+      skip_phasing=not flags_obj.assign_phase_from_pangenome,
+      skip_candidate_calling=skip_candidate_calling,
+      skip_normalization=False,
       channels_enum_to_blank=[
           deepvariant_pb2.CH_HAPLOTYPE_TAG,
           deepvariant_pb2.CH_DIFF_CHANNELS_ALTERNATE_ALLELE_1,
@@ -270,8 +289,8 @@ def reads_and_pangenome_samples_from_flags(add_flags=True, flags_obj=None):
       )
 
     if flags_obj.downsample_fraction_reads != NO_DOWNSAMPLING:
-      reads_sample_options.downsample_fraction = (
-          flags_obj.downsample_fraction_reads
+      make_examples_options.apply_downsample_fraction_to_sample_options(
+          reads_sample_options, flags_obj.downsample_fraction_reads
       )
     if flags_obj.pileup_image_height_reads:
       reads_sample_options.pileup_height = flags_obj.pileup_image_height_reads
@@ -287,7 +306,10 @@ def reads_and_pangenome_samples_from_flags(add_flags=True, flags_obj=None):
   return samples_in_order, sample_role_to_train
 
 
-def default_options(add_flags=True, flags_obj=None):
+def default_options(
+    add_flags: bool = True,
+    flags_obj: flags.FlagValues | None = None,
+) -> deepvariant_pb2.MakeExamplesOptions:
   """Creates a MakeExamplesOptions proto populated with reasonable defaults.
 
   Args:
@@ -325,12 +347,12 @@ def default_options(add_flags=True, flags_obj=None):
     options.ref_name_pangenome = flags_obj.ref_name_pangenome
   if flags_obj.ref_chrom_prefix:
     options.ref_chrom_prefix = flags_obj.ref_chrom_prefix
-  if flags_obj.use_loaded_gbz_shared_memory:
-    options.use_loaded_gbz_shared_memory = (
-        flags_obj.use_loaded_gbz_shared_memory
-    )
-  if flags_obj.gbz_shared_memory_name:
-    options.gbz_shared_memory_name = flags_obj.gbz_shared_memory_name
+  options.use_gbz_base = True
+  if flags_obj.gbz_base_db:
+    options.gbz_base_db = flags_obj.gbz_base_db
+  max_pangenome_haplotypes = getattr(flags_obj, _MAX_PANGENOME_HAPLOTYPES.name)
+  if max_pangenome_haplotypes:
+    options.max_pangenome_haplotypes = max_pangenome_haplotypes
 
   if add_flags:
     options.bam_fname = f'{os.path.basename(flags_obj.reads)}|{os.path.basename(flags_obj.pangenome)}'
@@ -338,7 +360,9 @@ def default_options(add_flags=True, flags_obj=None):
   return options
 
 
-def check_options_are_valid(options):
+def check_options_are_valid(
+    options: deepvariant_pb2.MakeExamplesOptions,
+) -> None:
   """Checks that all the options chosen make sense together."""
 
   # Check for general flags (shared for DeepVariant and DeepTrio).
@@ -348,6 +372,37 @@ def check_options_are_valid(options):
 
   reads = options.sample_options[MAIN_SAMPLE_INDEX]
   pangenome = options.sample_options[PANGENOME_SAMPLE_INDEX]
+
+  if not pangenome.reads_filenames:
+    errors.log_and_raise(
+        'pangenome argument is required.', errors.CommandLineError
+    )
+  if (
+      len(pangenome.reads_filenames) != 1
+      or ',' in pangenome.reads_filenames[0]
+      or not pangenome.reads_filenames[0].endswith(('.gbz', '.db'))
+  ):
+    pangenome_str = ','.join(pangenome.reads_filenames)
+    errors.log_and_raise(
+        (
+            f'Unsupported --pangenome file {pangenome_str!r}. Expected a .gbz'
+            ' or .gbz.db (or .db) file.'
+        ),
+        errors.CommandLineError,
+    )
+  if pangenome.reads_filenames[0].endswith('.db') and options.gbz_base_db:
+    errors.log_and_raise(
+        (
+            '--gbz_base_db cannot be set when --pangenome already ends with .db'
+            ' (e.g. .gbz.db).'
+        ),
+        errors.CommandLineError,
+    )
+  if options.max_pangenome_haplotypes < 0:
+    errors.log_and_raise(
+        '--max_pangenome_haplotypes must be >= 0.',
+        errors.CommandLineError,
+    )
 
   if (
       reads.variant_caller_options.sample_name
@@ -363,7 +418,7 @@ def check_options_are_valid(options):
     )
 
 
-def main(argv=()):
+def main(argv: Sequence[str] = ()) -> None:
   with errors.clean_commandline_error_exit():
     if len(argv) > 1:
       errors.log_and_raise(
@@ -389,10 +444,10 @@ def main(argv=()):
 
 if __name__ == '__main__':
   flags.mark_flags_as_required([
-      'examples',
       'mode',
       'reads',
       'pangenome',
       'ref',
   ])
+  make_examples_options.register_examples_or_candidates_tsv_validator(FLAGS)
   app.run(main)

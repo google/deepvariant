@@ -37,10 +37,18 @@ build --define=use_fast_cpp_protos=true
 # own build.
 # build --copt="-Wno-sign-compare"
 
-# These are essentially all false positives from our CLIF bindings, we disable
-# them in our own build.
+# These are essentially all false positives from our Python bindings, we disable
+# them in our own build. -Wno-maybe-uninitialized is GCC-only, so ignore unknown
+# warning options when building with Clang.
+build --copt="-Wno-unknown-warning-option"
 build --copt="-Wno-maybe-uninitialized"
 build --copt="-Wno-unused-function"
+
+# Xcode 26's libc++ rejects TensorFlow's `std::is_signed` specializations
+# (`third_party/xla/xla/tsl/framework/type_traits.h`).
+build:macos --copt="-Wno-invalid-specialization"
+build:macos --host_copt="-Wno-unknown-warning-option"
+build:macos --host_copt="-Wno-invalid-specialization"
 
 # Set c++ version.
 build --cxxopt="-std=c++17"
@@ -54,6 +62,7 @@ build --cxxopt="-std=c++17"
 # simultaneous tests is not interleaved with each other. Prints a summary at the
 # build as per summary output above.
 test --test_output=errors
+test --test_env=TF_USE_LEGACY_KERAS=1
 
 # Until https://github.com/bazelbuild/bazel/issues/4815 is fixed, we need
 # to force the use of our py_runtime.
@@ -64,4 +73,8 @@ test --test_output=errors
 #    toolchain. See https://github.com/bazelbuild/bazel/issues/7899. You can
 #    temporarily revert to the legacy flag-based way of specifying toolchains by
 #    setting `--incompatible_use_python_toolchains=false`."
-build --python_top=//:deepvariant_python_runtime --incompatible_use_python_toolchains=false
+# Only force //:deepvariant_python_runtime (/usr/bin/python3) on Linux; on macOS
+# /usr/bin/python3 is the SIP-protected Xcode stub, so let .tf_configure.bazelrc
+# select PYTHON_BIN_PATH instead.
+build --incompatible_use_python_toolchains=false
+build:linux --python_top=//:deepvariant_python_runtime

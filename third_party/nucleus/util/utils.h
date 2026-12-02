@@ -35,18 +35,21 @@
 #define THIRD_PARTY_NUCLEUS_UTIL_UTILS_H_
 
 // TODO: cleanup deps.
+#include <cstddef>
 #include <map>
 #include <type_traits>
 #include <vector>
 
 #include "absl/strings/string_view.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
+#include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/position.pb.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/protos/struct.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
-#include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/util/proto_ptr.h"
 
 namespace nucleus {
@@ -71,8 +74,17 @@ bool AreCanonicalBases(absl::string_view bases,
 
 // Returns true if base is one of canonical bases specified in the
 // CanonicalBases canon parameter.
-bool IsCanonicalBase(const char base,
-                     CanonicalBases canon = CanonicalBases::ACGT);
+inline bool IsCanonicalBase(char base,
+                            CanonicalBases canon = CanonicalBases::ACGT) {
+  switch (canon) {
+    case CanonicalBases::ACGT:
+      return base == 'A' || base == 'C' || base == 'G' || base == 'T';
+    case CanonicalBases::ACGTN:
+      return base == 'A' || base == 'C' || base == 'G' || base == 'T' ||
+             base == 'N';
+  }
+  return false;
+}
 
 // Creates a Position proto from chr and pos.
 nucleus::genomics::v1::Position MakePosition(absl::string_view chr, int64 pos,
@@ -97,12 +109,16 @@ nucleus::genomics::v1::Range MakeRange(
 // Returns true iff range `needle` is wholly contained in `haystack`.
 bool RangeContains(const nucleus::genomics::v1::Range& haystack,
                    const nucleus::genomics::v1::Range& needle);
+bool RangeContains(const nucleus::RangeStruct& haystack,
+                   const nucleus::RangeStruct& needle);
 
 // Returns true iff any of the given `ranges` contains the `variant` by start
 // position only.
 bool RangesContainVariant(
     const std::vector<nucleus::genomics::v1::Range>& ranges,
     const nucleus::genomics::v1::Variant& variant);
+bool RangesContainVariant(const std::vector<nucleus::RangeStruct>& ranges,
+                          const nucleus::genomics::v1::Variant& variant);
 
 // Creates an interval string from its arguments, like chr:start-end.
 string MakeIntervalStr(absl::string_view chr, int64 start, int64 end,
@@ -113,6 +129,7 @@ string MakeIntervalStr(const nucleus::genomics::v1::Position& position);
 
 // Makes an interval string from a Range interval.
 string MakeIntervalStr(const nucleus::genomics::v1::Range& interval);
+string MakeIntervalStr(const nucleus::RangeStruct& interval);
 
 // Compares pos1 and pos2, lexicographically by reference_name then by position.
 int ComparePositions(const nucleus::genomics::v1::Position& pos1,
@@ -123,14 +140,26 @@ int ComparePositions(const nucleus::genomics::v1::Position& pos1,
 int ComparePositions(const nucleus::genomics::v1::Variant& variant1,
                      const nucleus::genomics::v1::Variant& variant2);
 
+// Compares range1 and range2, lexicographically by reference_name then by
+// start, then by end.
+int CompareRanges(const nucleus::genomics::v1::Range& range1,
+                  const nucleus::genomics::v1::Range& range2);
+
+// Returns true iff range1 is strictly less than range2, lexicographically by
+// reference_name, start, and end.
+bool RangeLessThan(const nucleus::genomics::v1::Range& range1,
+                   const nucleus::genomics::v1::Range& range2);
+
 // Returns the contig name to which this read is aligned. Returns empty string
 // if the read is unaligned.
 string AlignedContig(const nucleus::genomics::v1::Read& read);
+string AlignedContig(const nucleus::ReadStruct& read);
 
 // Get the starting position of read, which is the first base covered
 // by cigar operations of read. This is very fast since the start
 // is encoded in the read proto.
 int64 ReadStart(const nucleus::genomics::v1::Read& read);
+int64 ReadStart(const nucleus::ReadStruct& read);
 
 // Gets the end position of the, which is the index of the last base on the
 // genome covered by cigar operations in the read. Note this means that the
@@ -140,6 +169,7 @@ int64 ReadStart(const nucleus::genomics::v1::Read& read);
 // getReferenceLength (excludes padding) as found at:
 // http://grepcode.com/file/repo1.maven.org/maven2/org.seqdoop/htsjdk/1.118/htsjdk/samtools/Cigar.java#Cigar.getReferenceLength%28%29
 int64 ReadEnd(const nucleus::genomics::v1::Read& read);
+int64 ReadEnd(const nucleus::ReadStruct& read);
 
 // Simple wrapper around ReadEnd that allows us to efficiently pass large
 // protobufs in from Python. Simply unwraps the ConstProtoPtr read and calls
@@ -156,6 +186,9 @@ void ReadRangePython(
     const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Read>&
         read_wrapped,
     nucleus::EmptyProtoPtr<::nucleus::genomics::v1::Range> range_wrapped);
+void ReadRangePython(
+    const nucleus::ReadStruct& read,
+    nucleus::EmptyProtoPtr<::nucleus::genomics::v1::Range> range_wrapped);
 
 // Fills into the range information (reference_name, start, end) of
 // range_wrapped with the alignment reference_name, start, and ReadEnd of read.
@@ -167,6 +200,12 @@ void ReadRangePython(
 // Returns true if the alignment span of read overlaps with range.
 bool ReadOverlapsRegion(const ::nucleus::genomics::v1::Read& read,
                         const ::nucleus::genomics::v1::Range& range);
+bool ReadOverlapsRegion(const nucleus::ReadStruct& read,
+                        const ::nucleus::genomics::v1::Range& range);
+bool ReadOverlapsRegion(const ::nucleus::genomics::v1::Read& read,
+                        const nucleus::RangeStruct& range);
+bool ReadOverlapsRegion(const nucleus::ReadStruct& read,
+                        const nucleus::RangeStruct& range);
 
 // Simple wrapper around ReadOverlapsRegion that allows us to efficiently pass
 // large protobufs in from Python. Simply unwraps the ConstProtoPtr read and
@@ -177,6 +216,13 @@ inline bool ReadOverlapsRegionPython(
     const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Range>
         range_wrapped) {
   return ReadOverlapsRegion(*(read_wrapped.p_), *(range_wrapped.p_));
+}
+
+inline bool ReadOverlapsRegionPython(
+    const nucleus::ReadStruct& read,
+    const nucleus::ConstProtoPtr<const ::nucleus::genomics::v1::Range>
+        range_wrapped) {
+  return ReadOverlapsRegion(read, *(range_wrapped.p_));
 }
 
 // Returns true if the read is properly placed. We define properly placed as
@@ -209,6 +255,9 @@ bool CompareVariants(const nucleus::genomics::v1::Variant& a,
 
 // Returns true if the string s ends with the string t.
 bool EndsWith(const string& s, const string& t);
+
+// Returns true if the string s starts with the string t.
+bool StartsWith(const string& s, const string& t);
 
 // Templated convenience functions to set a value in a
 // nucleus::genomics::v1::Value based on its C++ type.

@@ -32,7 +32,7 @@
 #ifndef THIRD_PARTY_NUCLEUS_UTIL_PROTO_PTR_H_
 #define THIRD_PARTY_NUCLEUS_UTIL_PROTO_PTR_H_
 
-// CLIF normally will serialize/deserialize protocol
+// Python bindings normally will serialize/deserialize protocol
 // buffers when passing them from C++ to/from Python.
 // These wrappers disable that default handling.
 namespace nucleus {

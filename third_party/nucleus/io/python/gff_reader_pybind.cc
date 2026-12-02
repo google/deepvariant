@@ -30,6 +30,7 @@
  *
  */
 
+#include "third_party/nucleus/core/statusor.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
 #include <pybind11/pybind11.h>
@@ -53,19 +54,38 @@ PYBIND11_MODULE(gff_reader, m) {
       .def_static("from_file", &GffReader::FromFile, py::arg("gffPath"),
                   py::arg("options"))
       .def("iterate",
-           [](const GffReader& self) {
-             auto cpp_result = self.Iterate();
-             auto ret0 = py::cast(std::move(cpp_result));
-             auto postproc = py::module_::import(
-                 "third_party.nucleus.io.clif_postproc");
-             return postproc.attr("WrappedGffIterable")(ret0);
+           [](GffReader& self) {
+             auto it = self.Iterate();
+             if (!it.ok()) {
+               throw py::value_error(it.status().ToString());
+             }
+             if (it.ValueOrDie() == nullptr) {
+               throw py::value_error(
+                   "Cannot create concurrent iterator on GffReader. Another "
+                   "iterator is still active. Try wrapping your call to the "
+                   "iterator in a `with` block or materializing the entire "
+                   "iterable explicitly.");
+             }
+             return it.ConsumeValueOrDie();
            })
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](GffReader& self, py::args) { return self.Close(); })
       .def_property_readonly("header", &GffReader::Header);
 
   py::classh<GffIterable>(m, "GffIterable")
-      .def("PythonNext", &GffIterable::PythonNext, py::arg("gff"))
+      .def("__iter__", [](py::object self) { return self; })
+      .def("__next__",
+           [](GffIterable& self) {
+             nucleus::genomics::v1::GffRecord record;
+             StatusOr<bool> status = self.Next(&record);
+             if (!status.ok()) {
+               throw py::value_error(status.status().ToString());
+             }
+             if (!status.ValueOrDie()) {
+               throw py::stop_iteration();
+             }
+             return record;
+           })
       .def("Release", &GffIterable::Release)
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", &GffIterable::PythonExit);

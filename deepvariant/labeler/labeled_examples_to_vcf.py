@@ -38,6 +38,7 @@ unlabeled examples with ./. as GT. Default for --allow_unlabeled_examples is
 false, which means the code will crash if any examples are unlabeled (no GT in
 variant AND also no label in tf.Example.)
 """
+
 # pylint: enable=line-too-long
 
 import itertools
@@ -107,6 +108,77 @@ def _example_sort_key(example):
   return variant_utils.variant_range_tuple(dv_utils.example_variant(example))
 
 
+def prune_and_simplify_variant(variant):
+  """Prunes unused alt alleles and simplifies the variant representation."""
+  call = variant_utils.only_call(variant)
+  if not call or not variantcall_utils.has_genotypes(call):
+    return variant
+
+  gt = call.genotype
+  # If genotype is missing (./.), do nothing.
+  if any(g < 0 for g in gt):
+    return variant
+
+  # Genotype indices: 0 is Ref, 1 is Alt1, 2 is Alt2, etc.
+  # Active alt indices (0-based for alternate_bases)
+  active_alt_indices = {g - 1 for g in gt if g > 0}
+
+  # If hom-ref (no active alts), keep the first alt.
+  if not active_alt_indices:
+    active_alt_indices = {0}
+
+  alt_alleles_to_remove = set()
+  for i, alt in enumerate(variant.alternate_bases):
+    if i not in active_alt_indices:
+      alt_alleles_to_remove.add(alt)
+
+  if not alt_alleles_to_remove:
+    # Still simplify even if no alleles were pruned.
+    return variant_utils.simplify_variant_alleles(variant)
+
+  # Use dv_utils.prune_alleles to prune and remap FORMAT fields.
+  pruned_variant = dv_utils.prune_alleles(variant, alt_alleles_to_remove)
+
+  # Remap genotype indices.
+  retained_alts = pruned_variant.alternate_bases
+  index_map = {0: 0}  # Ref maps to Ref
+  new_idx = 1
+  for old_idx_0based, alt in enumerate(variant.alternate_bases):
+    old_idx = old_idx_0based + 1
+    if alt in retained_alts:
+      index_map[old_idx] = new_idx
+      new_idx += 1
+    else:
+      index_map[old_idx] = -1  # Pruned
+
+  new_gt = []
+  for g in gt:
+    new_g = index_map.get(g, -1)
+    if new_g == -1:
+      raise ValueError(
+          f'Genotype index {g} was pruned but it was active in GT {gt}'
+      )
+    new_gt.append(new_g)
+
+  pruned_call = variant_utils.only_call(pruned_variant)
+  variantcall_utils.set_gt(pruned_call, new_gt)
+
+  if 'AD' in pruned_call.info and 'DP' in pruned_call.info:
+    new_ad_values = [v.int_value for v in pruned_call.info['AD'].values]
+    variantcall_utils.set_format(pruned_call, 'DP', [sum(new_ad_values)])
+
+  # Finally, simplify the alleles.
+  simplified_variant = variant_utils.simplify_variant_alleles(pruned_variant)
+  return simplified_variant
+
+
+def _get_alt_indices(example) -> list[int]:
+  """Gets alt allele indices from example, defaulting to [0]."""
+  if 'alt_allele_indices/encoded' in example.features.feature:
+    return list(dv_utils.example_alt_alleles_indices(example))
+  return [0]
+
+
 def examples_to_variants(examples_path, max_records=None):
   """Yields Variant protos from the examples in examples_path.
 
@@ -134,7 +206,11 @@ def examples_to_variants(examples_path, max_records=None):
   )
   variants_and_labels = sorted(
       (
-          (dv_utils.example_variant(example), dv_utils.example_label(example))
+          (
+              dv_utils.example_variant(example),
+              dv_utils.example_label(example),
+              _get_alt_indices(example),
+          )
           for example in examples
       ),
       key=lambda x: variant_utils.variant_range_tuple(x[0]),
@@ -142,20 +218,39 @@ def examples_to_variants(examples_path, max_records=None):
   for _, group in itertools.groupby(
       variants_and_labels, lambda x: variant_utils.variant_range_tuple(x[0])
   ):
-    (variant, label) = next(group)
-    if not variantcall_utils.has_genotypes(variant_utils.only_call(variant)):
+    sorted_group = sorted(
+        group, key=lambda x: (x[1] if x[1] is not None else -1), reverse=True
+    )
+    variant, label, alt_indices = sorted_group[0]
+    has_gt = bool(variant.calls) and variantcall_utils.has_genotypes(
+        variant.calls[0]
+    )
+    if not has_gt:
       if label is not None:
         logging.log_every_n(
             logging.INFO,
             'Variant in the example does not have GT. Use label to fill GT.',
             _LOG_EVERY.value,
         )
+        valid_indices = alt_indices and all(
+            0 <= idx < len(variant.alternate_bases) for idx in alt_indices
+        )
         if label == 0:
           gt = (0, 0)
         elif label == 1:
-          gt = (0, 1)
+          if valid_indices and len(alt_indices) >= 2:
+            gt = (alt_indices[0] + 1, alt_indices[1] + 1)
+          elif valid_indices:
+            gt = (0, alt_indices[0] + 1)
+          else:
+            gt = (0, 1)
         elif label == 2:
-          gt = (1, 1)
+          if valid_indices and len(alt_indices) >= 2:
+            gt = (alt_indices[0] + 1, alt_indices[1] + 1)
+          elif valid_indices:
+            gt = (alt_indices[0] + 1, alt_indices[0] + 1)
+          else:
+            gt = (1, 1)
         else:
           raise ValueError(
               'Variant {} has an invalid label: {}. Label must be 0, 1, or 2.'
@@ -173,6 +268,7 @@ def examples_to_variants(examples_path, max_records=None):
                 'with variants that have been labeled.'
             ).format(variant_utils.variant_key(variant))
         )
+    variant = prune_and_simplify_variant(variant)
     yield variant
 
 

@@ -30,7 +30,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 
 from deepvariant import calling_regions_utils
-from third_party.nucleus.protos import range_pb2
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.util import ranges
 
@@ -114,11 +114,21 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=1,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=0, end=1000),
-                  range_pb2.Range(reference_name='chr2', start=0, end=500),
-                  range_pb2.Range(reference_name='chr3', start=0, end=300),
-                  range_pb2.Range(reference_name='chr4', start=0, end=200),
-                  range_pb2.Range(reference_name='chr5', start=0, end=100),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=0, end=1000
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=500
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=0, end=300
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr4', start=0, end=200
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr5', start=0, end=100
+                  ),
               ],
           ],
       ),
@@ -126,13 +136,23 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=2,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=0, end=1000),
-                  range_pb2.Range(reference_name='chr2', start=0, end=500),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=0, end=1000
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=500
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr3', start=0, end=300),
-                  range_pb2.Range(reference_name='chr4', start=0, end=200),
-                  range_pb2.Range(reference_name='chr5', start=0, end=100),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=0, end=300
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr4', start=0, end=200
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr5', start=0, end=100
+                  ),
               ],
           ],
       ),
@@ -140,16 +160,28 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=3,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=0, end=700),
-                  range_pb2.Range(reference_name='chr1', start=700, end=1000),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=0, end=700
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=700, end=1000
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=0, end=500),
-                  range_pb2.Range(reference_name='chr3', start=0, end=300),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=500
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=0, end=300
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr4', start=0, end=200),
-                  range_pb2.Range(reference_name='chr5', start=0, end=100),
+                  range_struct.RangeStruct(
+                      reference_name='chr4', start=0, end=200
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr5', start=0, end=100
+                  ),
               ],
           ],
       ),
@@ -157,18 +189,30 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=4,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=0, end=525),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=0, end=525
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=525, end=1000),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=525, end=1000
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=0, end=500),
-                  range_pb2.Range(reference_name='chr3', start=0, end=300),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=500
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=0, end=300
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr4', start=0, end=200),
-                  range_pb2.Range(reference_name='chr5', start=0, end=100),
+                  range_struct.RangeStruct(
+                      reference_name='chr4', start=0, end=200
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr5', start=0, end=100
+                  ),
               ],
           ],
       ),
@@ -176,36 +220,60 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=10,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=0, end=210),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=0, end=210
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=210, end=420),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=210, end=420
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=420, end=630),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=420, end=630
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=630, end=840),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=630, end=840
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=840, end=1000),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=840, end=1000
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=0, end=210),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=210
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=210, end=420),
-                  range_pb2.Range(reference_name='chr2', start=420, end=500),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=210, end=420
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=420, end=500
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr3', start=0, end=210),
-                  range_pb2.Range(reference_name='chr3', start=210, end=300),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=0, end=210
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=210, end=300
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr4', start=0, end=200),
+                  range_struct.RangeStruct(
+                      reference_name='chr4', start=0, end=200
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr5', start=0, end=100),
+                  range_struct.RangeStruct(
+                      reference_name='chr5', start=0, end=100
+                  ),
               ],
           ],
       ),
@@ -213,40 +281,68 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=11,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=0, end=190),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=0, end=190
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=190, end=380),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=190, end=380
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=380, end=570),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=380, end=570
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=570, end=760),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=570, end=760
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=760, end=950),
-                  range_pb2.Range(reference_name='chr1', start=950, end=1000),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=760, end=950
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=950, end=1000
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=0, end=190),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=190
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=190, end=380),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=190, end=380
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=380, end=500),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=380, end=500
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr3', start=0, end=190),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=0, end=190
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr3', start=190, end=300),
-                  range_pb2.Range(reference_name='chr4', start=0, end=190),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=190, end=300
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr4', start=0, end=190
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr4', start=190, end=200),
-                  range_pb2.Range(reference_name='chr5', start=0, end=100),
+                  range_struct.RangeStruct(
+                      reference_name='chr4', start=190, end=200
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr5', start=0, end=100
+                  ),
               ],
           ],
       ),
@@ -268,18 +364,30 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=4,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=0, end=450),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=0, end=450
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=450, end=900),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=450, end=900
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=900, end=1000),
-                  range_pb2.Range(reference_name='chr2', start=0, end=450),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=900, end=1000
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=450
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=450, end=500),
-                  range_pb2.Range(reference_name='chr3', start=0, end=300),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=450, end=500
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr3', start=0, end=300
+                  ),
               ],
           ],
       ),
@@ -289,14 +397,22 @@ class CallingRegionsUtilsTest(parameterized.TestCase):
           num_partitions=3,
           expected_partition_groups=[
               [
-                  range_pb2.Range(reference_name='chr1', start=200, end=633),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=200, end=633
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr1', start=633, end=1000),
+                  range_struct.RangeStruct(
+                      reference_name='chr1', start=633, end=1000
+                  ),
               ],
               [
-                  range_pb2.Range(reference_name='chr2', start=0, end=433),
-                  range_pb2.Range(reference_name='chr2', start=433, end=500),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=0, end=433
+                  ),
+                  range_struct.RangeStruct(
+                      reference_name='chr2', start=433, end=500
+                  ),
               ],
           ],
       ),

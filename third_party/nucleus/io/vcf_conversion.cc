@@ -38,6 +38,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -161,6 +162,10 @@ std::vector<std::vector<ValueType>> ReadFormatValues(const bcf_hdr_t* h,
                                                      const char* tag) {
   using VT = VcfType<ValueType>;
 
+  const int n_samples = bcf_hdr_nsamples(h);
+  if (n_samples <= 0 || v->n_sample != static_cast<uint32_t>(n_samples)) {
+    return std::vector<std::vector<ValueType>>();
+  }
   if (bcf_get_fmt(h, const_cast<bcf1_t*>(v), tag) == nullptr) {
     return std::vector<std::vector<ValueType>>();
   }
@@ -180,10 +185,10 @@ std::vector<std::vector<ValueType>> ReadFormatValues(const bcf_hdr_t* h,
     return std::vector<std::vector<ValueType>>();
   }
 
-  int n_values_per_sample = n_values / v->n_sample;
-  std::vector<std::vector<ValueType>> values(v->n_sample);
+  int n_values_per_sample = n_values / n_samples;
+  std::vector<std::vector<ValueType>> values(n_samples);
 
-  for (int i = 0; i < v->n_sample; i++) {
+  for (int i = 0; i < n_samples; i++) {
     for (int j = 0; j < n_values_per_sample; j++) {
       ValueType* p = dst + n_values_per_sample * i + j;
       if (VT::IsVectorEnd(*p)) break;
@@ -207,15 +212,19 @@ template <>
 std::vector<std::vector<string>> ReadFormatValues(const bcf_hdr_t* h,
                                                   const bcf1_t* v,
                                                   const char* tag) {
+  const int n_samples = bcf_hdr_nsamples(h);
+  if (n_samples <= 0 || v->n_sample != static_cast<uint32_t>(n_samples)) {
+    return {};
+  }
   if (bcf_get_fmt(h, const_cast<bcf1_t*>(v), tag) == nullptr) {
     return {};
   }
 
   int n_dst = 0;
   char** dst = nullptr;
-  std::vector<std::vector<string>> values(v->n_sample);
+  std::vector<std::vector<string>> values(n_samples);
   if (bcf_get_format_string(h, const_cast<bcf1_t*>(v), tag, &dst, &n_dst) > 0) {
-    for (int i = 0; i < bcf_hdr_nsamples(h); i++) {
+    for (int i = 0; i < n_samples; i++) {
       // TODO: (1) validate the length of this list is as declared in
       // the header, and figure out what to do when declared length is smaller
       // than the actual length of the list.
@@ -653,10 +662,26 @@ template <class T>
 ::nucleus::Status VcfFormatFieldAdapter::DecodeValues(
     const bcf_hdr_t* header, const bcf1_t* bcf_record,
     nucleus::genomics::v1::Variant* variant) const {
-  if (bcf_record->n_sample > 0) {
+  CHECK(header != nullptr) << "BCF header cannot be null";
+  CHECK(bcf_record != nullptr) << "bcf1_t record cannot be null";
+  CHECK(variant != nullptr) << "variant record cannot be null";
+
+  const int n_samples = bcf_hdr_nsamples(header);
+  if (n_samples < 0 ||
+      bcf_record->n_sample != static_cast<uint32_t>(n_samples)) {
+    return ::nucleus::DataLoss(absl::StrCat(
+        "BCF record n_sample (", bcf_record->n_sample,
+        ") does not match header (", n_samples, ")"));
+  }
+  if (n_samples > 0) {
+    if (variant->calls_size() != n_samples) {
+      return ::nucleus::FailedPrecondition(absl::StrCat(
+          "Variant call count (", variant->calls_size(),
+          ") does not match BCF record n_sample (", n_samples, ")"));
+    }
     std::vector<std::vector<T>> values =
         ReadFormatValues<T>(header, bcf_record, field_name_.c_str());
-    for (int i = 0; i < bcf_record->n_sample; i++) {
+    for (int i = 0; i < n_samples; i++) {
       // Is the format field present for this variant, *and* non-missing for
       // this sample?
       bool have_field = !values.empty() && !values[i].empty();
@@ -826,14 +851,16 @@ VcfRecordConverter::VcfRecordConverter(
 void VcfHeaderConverter::ConvertToPb(const bcf_hdr_t* hdr,
                                      genomics::v1::VcfHeader* vcf_header) {
   vcf_header->Clear();
-  if (hdr->nhrec < 1) {
+  if (hdr->nhrec < 1 || hdr->hrec[0] == nullptr) {
     LOG(WARNING) << "Empty header, not a valid VCF.";
     return;
   }
-  if (string(hdr->hrec[0]->key) != "fileformat") {
+  if (hdr->hrec[0]->key == nullptr || string(hdr->hrec[0]->key) != "fileformat") {
     LOG(WARNING) << "Not a valid VCF, fileformat needed.";
   }
-  vcf_header->set_fileformat(hdr->hrec[0]->value);
+  if (hdr->hrec[0]->value != nullptr) {
+    vcf_header->set_fileformat(hdr->hrec[0]->value);
+  }
 
   // Fill in the contig info for each contig in the VCF header. Directly
   // accesses the low-level C struct because there are no indirection
@@ -940,6 +967,17 @@ char* uppercase_allele(char* s) {
   CHECK(variant_message != nullptr) << "variant_message record cannot be null";
 
   variant_message->Clear();
+
+  // htslib's bcf_read/bcf_record_check does not verify that a BCF record's
+  // sample count matches the header, unlike text VCF parsing. Check before
+  // unpacking to avoid allocating fields or unpacking FORMAT blocks with an
+  // inconsistent sample count.
+  if (bcf_hdr_nsamples(h) < 0 ||
+      v->n_sample != static_cast<uint32_t>(bcf_hdr_nsamples(h))) {
+    return ::nucleus::DataLoss(absl::StrCat(
+        "BCF record n_sample (", v->n_sample, ") does not match header (",
+        bcf_hdr_nsamples(h), ")"));
+  }
 
   // Tell htslib to parse out all of the fields of the VCF record v.
   bcf_unpack(v, BCF_UN_ALL);

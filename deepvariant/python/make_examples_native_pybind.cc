@@ -29,10 +29,11 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
-#include "third_party/nucleus/util/proto_ptr.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
 #include <pybind11/pybind11.h>
@@ -48,7 +49,6 @@
 #include "deepvariant/make_examples_native.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
-#include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
 #include "pybind11_protobuf/native_proto_caster.h"
 
 namespace py = pybind11;
@@ -67,17 +67,15 @@ PYBIND11_MODULE(make_examples_native, m) {
 
       .def("write_examples_in_region",
            [](ExamplesGenerator* self,
-              const std::vector<nucleus::ConstProtoPtr<DeepVariantCall>>&
-                  candidates,
-              const std::vector<std::vector<nucleus::ConstProtoPtr<
-                  ::nucleus::genomics::v1::Read>>>& reads_per_sample,
+              const std::vector<const DeepVariantCallStruct*>& candidates,
+              const std::vector<std::vector<const ::nucleus::ReadStruct*>>&
+                  reads_per_sample,
               const std::vector<int>& sample_order, const std::string& role,
               const std::vector<float>& mean_coverage_per_sample) {
              std::vector<int> image_shape;
-             std::unordered_map<std::string, int> cpp_result =
-                 self->WriteExamplesInRegion(
-                     candidates, reads_per_sample, sample_order, role,
-                     mean_coverage_per_sample, &image_shape);
+             MakeExamplesStats cpp_result = self->WriteExamplesInRegion(
+                 candidates, reads_per_sample, sample_order, role,
+                 mean_coverage_per_sample, &image_shape);
              py::object ret0 = py::cast(std::move(cpp_result));
              py::object ret1 = py::cast(std::move(image_shape));
              return py::make_tuple(ret0, ret1);
@@ -85,25 +83,32 @@ PYBIND11_MODULE(make_examples_native, m) {
       .def("append_label", &ExamplesGenerator::AppendLabel, py::arg("label"))
       .def("signal_shard_finished", &ExamplesGenerator::SignalShardFinished);
 
-    py::classh<VariantLabel>(m, "VariantLabel")
-        .def(py::init<bool, const nucleus::genomics::v1::Variant&,
-                     const std::vector<int>&, bool>())
+  py::classh<VariantLabel>(m, "VariantLabel")
+      .def(py::init<bool, const nucleus::genomics::v1::Variant&,
+                    const std::vector<int>&, bool>())
       .def_readwrite("is_confident", &VariantLabel::is_confident)
       .def_readwrite("variant", &VariantLabel::variant)
       .def_readwrite("genotype", &VariantLabel::genotype)
       .def_readwrite("is_denovo", &VariantLabel::is_denovo);
 
-    py::classh<CustomizedClassesLabel, VariantLabel>(m,
-                                                     "CustomizedClassesLabel")
-        .def(py::init<>())
-        .def(py::init<bool, const nucleus::genomics::v1::Variant&,
-                      const nucleus::genomics::v1::Variant&,
-                      const std::unordered_map<std::string, int>&,
-                      const std::string&>())
-        .def_readwrite("is_confident", &CustomizedClassesLabel::is_confident)
-        .def_readwrite("variant", &CustomizedClassesLabel::variant)
-        .def_readwrite("truth_variant", &CustomizedClassesLabel::truth_variant)
-        .def_readwrite("classes_dict", &CustomizedClassesLabel::classes_dict)
-        .def_readwrite("info_field_name",
-                       &CustomizedClassesLabel::info_field_name);
+  py::classh<CustomizedClassesLabel, VariantLabel>(m, "CustomizedClassesLabel")
+      .def(py::init<>())
+      .def(py::init<bool, const nucleus::genomics::v1::Variant&,
+                    const nucleus::genomics::v1::Variant&,
+                    const std::unordered_map<std::string, int>&,
+                    const std::string&>())
+      .def(py::init<bool, const nucleus::genomics::v1::Variant&,
+                    const std::vector<nucleus::genomics::v1::Variant>&,
+                    const std::unordered_map<std::string, int>&,
+                    const std::string&>())
+      .def_readwrite("is_confident", &CustomizedClassesLabel::is_confident)
+      .def_readwrite("variant", &CustomizedClassesLabel::variant)
+      .def_readwrite("truth_variant", &CustomizedClassesLabel::truth_variant)
+      .def_readwrite("truth_variants", &CustomizedClassesLabel::truth_variants)
+      .def_readwrite("classes_dict", &CustomizedClassesLabel::classes_dict)
+      .def_readwrite("info_field_name",
+                     &CustomizedClassesLabel::info_field_name);
+
+  m.def("read_non_skip_overlap_len", &ReadNonSkipOverlapLen, py::arg("read"),
+        py::arg("region"));
 }

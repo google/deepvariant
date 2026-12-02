@@ -35,7 +35,7 @@ If you want to access more flags that are available in
 you can also call them separately using the binaries in the Docker image.
 """
 
-import dataclasses
+from collections.abc import Mapping
 import enum
 import os
 import subprocess
@@ -48,12 +48,18 @@ from absl import flags
 from absl import logging
 import tensorflow as tf
 
+try:
+  import runner_utils
+except ModuleNotFoundError:
+  from scripts import runner_utils
+
 FLAGS = flags.FLAGS
 
 
 class ModelType(enum.Enum):
   WGS = 'WGS'
   WES = 'WES'
+  PACBIO = 'PACBIO'
 
 
 # Required flags.
@@ -92,15 +98,37 @@ _PANGENOME = flags.DEFINE_string(
     None,
     (
         'Required. Pangenome haplotypes to aid the variant calling process.'
-        'Aligned, sorted, indexed BAM file. '
-        'Should be aligned to a reference genome compatible with --ref. '
-        'Can provide multiple BAMs (comma-separated).'
+        ' Must be a pangenome GBZ file (.gbz) or a GBZ-base SQLite database'
+        ' file (.gbz.db or .db).'
     ),
 )
 _OUTPUT_VCF = flags.DEFINE_string(
     'output_vcf', None, 'Required. Path where we should write VCF file.'
 )
 # Optional flags.
+_HAPLOID_CONTIGS = flags.DEFINE_string(
+    'haploid_contigs',
+    None,
+    (
+        'Optional list of non autosomal chromosomes. For all listed'
+        ' chromosomes, HET probabilities are not considered. For samples with'
+        ' XY karyotype it is expected to set --haploid_contigs="chrX,chrY" for'
+        ' GRCh38 and --haploid_contigs="X,Y" for GRCh37. For samples with'
+        ' XX karyotype --haploid_contigs flag should not be used.'
+    ),
+)
+
+_PAR_REGIONS = flags.DEFINE_string(
+    'par_regions_bed',
+    None,
+    (
+        'Optional BED file containing Human Pseudoautosomal Region (PAR)'
+        ' regions. This should be specific to the reference used. For example'
+        ' GRCh38 PAR bed file would be different from GRCh37 bed file. Regions'
+        ' in this bed file are treated as diploid, effectively subtracting them'
+        ' from the --haploid_contigs.'
+    ),
+)
 _DRY_RUN = flags.DEFINE_boolean(
     'dry_run',
     False,
@@ -150,7 +178,7 @@ _CUSTOMIZED_MODEL = flags.DEFINE_string(
 )
 _DISABLE_SMALL_MODEL = flags.DEFINE_boolean(
     'disable_small_model',
-    True,
+    False,
     'Optional. Disable the use of the small model to call variants during '
     'the `make_examples` step.',
 )
@@ -167,6 +195,13 @@ _NUM_SHARDS = flags.DEFINE_integer(
     'num_shards',
     1,
     'Optional. Number of shards for make_examples_pangenome_aware_dv step.',
+)
+_NUM_CALL_VARIANTS_SHARDS = flags.DEFINE_integer(
+    'num_call_variants_shards',
+    1,
+    'Optional. Number of parallel tasks to use for call_variants. Defaults to 1'
+    ' (single-process call_variants). If > 1, call_variants runs with'
+    ' GNU parallel across multiple processes on CPU.',
 )
 _REGIONS = flags.DEFINE_string(
     'regions',
@@ -191,20 +226,18 @@ _SAMPLE_NAME_PANGENOME = flags.DEFINE_string(
     'hprc_v1.1',
     (
         'Sample name for pangenome panel to use for our sample_name in the'
-        'output Variant/DeepVariantCall protos. If not specified, will be'
-        'inferred from the header information from --pangenome.'
-        'The default here is corresponding to the default for --pangenome.'
+        ' output Variant/DeepVariantCall protos.'
     ),
 )
 _REF_NAME_PANGENOME = flags.DEFINE_string(
     'ref_name_pangenome',
     'GRCh38',
     (
-        'The name of the reference genome in the pangenome gbz file.'
-        'This reference should match the reference used for the reads. This'
-        'flag is added since the exact name assigned to the pangenome reference'
-        'can be different from the name of the reference fasta used for '
-        'the reads.'
+        'The name of the reference genome in the pangenome GBZ or .gbz.db file.'
+        ' This reference should match the reference used for the reads. This'
+        ' flag is added since the exact name assigned to the pangenome'
+        ' reference can be different from the name of the reference fasta used'
+        ' for the reads.'
     ),
 )
 _MAKE_EXAMPLES_EXTRA_ARGS = flags.DEFINE_string(
@@ -247,6 +280,11 @@ _POSTPROCESS_VARIANTS_EXTRA_ARGS = flags.DEFINE_string(
 _OUTPUT_GVCF = flags.DEFINE_string(
     'output_gvcf', None, 'Optional. Path where we should write gVCF file.'
 )
+_PHASE_VCF = flags.DEFINE_boolean(
+    'phase_vcf',
+    False,
+    'Optional. If true, emit phasing information in the VCF output.',
+)
 
 # Optional flags for vcf_stats_report.
 _VCF_STATS_REPORT = flags.DEFINE_boolean(
@@ -266,21 +304,43 @@ _REPORT_TITLE = flags.DEFINE_string(
     ),
 )
 
-# Optional flags that are used for loading GBZ into shared memory.
+# Optional flags for pangenome GBZ-base (.gbz.db) and deprecated shared-memory
+# flags.
 _GBZ_SHARED_MEMORY_NAME = flags.DEFINE_string(
     'gbz_shared_memory_name',
     None,
     (
-        'Optional. Name of the shared memory region to create. This flag will'
-        ' be used by load_gbz_into_shared_memory binary and'
-        ' make_examples_pangenome_aware_dv binary.'
+        'Deprecated and ignored (GBZ-base SQLite database is now always used'
+        ' instead of shared memory).'
     ),
 )
 
 _GBZ_SHARED_MEMORY_SIZE_GB = flags.DEFINE_integer(
     'gbz_shared_memory_size_gb',
     12,
-    'Optional. Size of the shared memory region to create.',
+    (
+        'Deprecated and ignored (GBZ-base SQLite database is now always used'
+        ' instead of shared memory).'
+    ),
+)
+
+_USE_GBZ_BASE = flags.DEFINE_boolean(
+    'use_gbz_base',
+    True,
+    (
+        'Deprecated (GBZ-base is now always used). If True, use GbzBaseReader'
+        ' with an on-disk SQLite database (.gbz.db).'
+    ),
+)
+
+_GBZ_BASE_DB = flags.DEFINE_string(
+    'gbz_base_db',
+    None,
+    (
+        'Optional. Path to the GBZ-base SQLite database file (.gbz.db or .db)'
+        ' to use or construct for a .gbz --pangenome. Defaults to'
+        ' <pangenome>.db if unset.'
+    ),
 )
 
 MODEL_TYPE_MAP = {
@@ -289,19 +349,9 @@ MODEL_TYPE_MAP = {
 }
 
 
-@dataclasses.dataclass
-class SmallModelConfig:
-  small_model_checkpoint: str
-  snp_gq_threshold: int
-  indel_gq_threshold: int
-  vaf_context_window: int
-
-# Currently, we do not have default PG-aware small models.
-SMALL_MODEL_CONFIG_BY_MODEL_TYPE = {}
-
 # Current release version of DeepVariant.
 # Should be the same in dv_vcf_constants.py.
-DEEP_VARIANT_VERSION = '1.10.0'
+DEEP_VARIANT_VERSION = '1.11.0'
 
 
 def _is_quoted(value):
@@ -331,7 +381,7 @@ def _extra_args_to_dict(extra_args: str) -> dict[str, Any]:
   if extra_args is None:
     return args_dict
   for extra_arg in extra_args.split(','):
-    (flag_name, flag_value) = extra_arg.split('=')
+    flag_name, flag_value = extra_arg.split('=')
     flag_name = flag_name.strip('-')
     # Check for boolean values.
     if flag_value.lower() == 'true':
@@ -371,69 +421,60 @@ def _update_kwargs_with_warning(kwargs, extra_args):
   return kwargs
 
 
-def _use_small_model() -> bool:
-  """Determines if the small model is enabled based on flags and model type."""
-  if _DISABLE_SMALL_MODEL.value:
-    return False
-  if _CUSTOMIZED_SMALL_MODEL.value:
-    return True
-  return ModelType(_MODEL_TYPE.value) in SMALL_MODEL_CONFIG_BY_MODEL_TYPE
-
-
-def _set_small_model_config(
-    special_args: dict[str, Any],
-    model_type: ModelType,
-    customized_small_model: str | None,
+def _validate_pangenome_flag(
+    pangenome: str | None,
+    gbz_base_db: str | None = None,
 ) -> None:
-  """Sets small model config parameters."""
-  if not _use_small_model():
-    return
-  special_args['call_small_model_examples'] = True
-  special_args['track_ref_reads'] = True
-  config = SMALL_MODEL_CONFIG_BY_MODEL_TYPE.get(model_type)
-  if customized_small_model:
-    special_args['trained_small_model_path'] = customized_small_model
-  elif config:
-    special_args['trained_small_model_path'] = config.small_model_checkpoint
-  if config:
-    special_args['small_model_snp_gq_threshold'] = config.snp_gq_threshold
-    special_args['small_model_indel_gq_threshold'] = config.indel_gq_threshold
-    special_args['small_model_vaf_context_window_size'] = (
-        config.vaf_context_window
-    )
-
-
-def load_gbz_into_shared_memory_command(
-    gbz: str,
-    *,
-    ref_name_pangenome: str,
-    gbz_shared_memory_name: str | None,
-    gbz_shared_memory_size_gb: int,
-) -> tuple[str, Optional[str]]:
-  """Returns a load_gbz_into_shared_memory (command, logfile) for subprocess.
+  """Validates that --pangenome is a single .gbz or .db (.gbz.db) file.
 
   Args:
-    gbz: Input pangenome GBZ file(s).
-    ref_name_pangenome: Reference name to use for the GBZ file.
-    gbz_shared_memory_name: Name of the shared memory region to create.
-    gbz_shared_memory_size_gb: Size of the shared memory region to create.
+    pangenome: Value of the --pangenome flag to validate, or None.
+    gbz_base_db: Value of the --gbz_base_db flag, or None.
+
+  Raises:
+    ValueError: If `pangenome` is not None and is empty, contains multiple
+      comma-separated paths, does not end with `.gbz` or `.db`, or ends with
+      `.db` while `gbz_base_db` is also set.
+  """
+  if pangenome is not None and (
+      ',' in pangenome or not pangenome.endswith(('.gbz', '.db'))
+  ):
+    raise ValueError(
+        f'Unsupported --pangenome file {pangenome!r}. Expected a .gbz or'
+        ' .gbz.db (or .db) file.'
+    )
+  if pangenome is not None and pangenome.endswith('.db') and gbz_base_db:
+    raise ValueError(
+        '--gbz_base_db cannot be set when --pangenome already ends with .db'
+        ' (e.g. .gbz.db).'
+    )
+
+
+def construct_gbz_base_db_command(
+    gbz: str,
+    db_path: str,
+) -> tuple[str, str | None]:
+  """Returns a construct_gbz_base_db (command, logfile) for subprocess.
+
+  Args:
+    gbz: Input pangenome GBZ file path.
+    db_path: Output GBZ-base SQLite database file path.
 
   Returns:
-    (string, string) A command to run, and a log file to output to.
+    (string, Optional[string]) A command to run, and a log file to output to.
   """
-  command = ['time', '/opt/deepvariant/bin/load_gbz_into_shared_memory']
-  command.extend(['--pangenome_gbz', '"{}"'.format(gbz)])
-  command.extend(['--ref_name_pangenome', '"{}"'.format(ref_name_pangenome)])
-  if gbz_shared_memory_name is not None:
-    command.extend(
-        ['--shared_memory_name', '"{}"'.format(gbz_shared_memory_name)]
-    )
-  command.extend(['--shared_memory_size_gb', str(gbz_shared_memory_size_gb)])
-  command.extend(['--num_shards', '"{}"'.format(_NUM_SHARDS.value)])
+  command = [
+      'time',
+      runner_utils.bin_path(
+          'construct_gbz_base_db', 'gbz_base/construct_gbz_base_db'
+      ),
+  ]
+  command.extend(['--gbz_path', '"{}"'.format(gbz)])
+  command.extend(['--db_path', '"{}"'.format(db_path)])
 
   logfile = None
   if _LOGGING_DIR.value:
-    logfile = '{}/load_gbz_into_shared_memory.log'.format(_LOGGING_DIR.value)
+    logfile = '{}/construct_gbz_base_db.log'.format(_LOGGING_DIR.value)
   return (' '.join(command), logfile)
 
 
@@ -444,7 +485,12 @@ def make_examples_pangenome_aware_dv_command(
     examples: str,
     model_ckpt: str,
     extra_args: Optional[str],
+    haploid_contigs: Optional[str] = None,
+    par_regions_bed: Optional[str] = None,
     runtime_by_region_path: Optional[str] = None,
+    output_local_read_phasing: Optional[str] = None,
+    model_ckpt_json: Optional[str] = None,
+    calling_flags: Mapping[str, Any] | None = None,
     **kwargs,
 ) -> tuple[str, Optional[str]]:
   """Returns a make_examples_pangenome_aware_dv (command, logfile) for subprocess.
@@ -452,11 +498,18 @@ def make_examples_pangenome_aware_dv_command(
   Args:
     ref: Input FASTA file.
     reads: Input BAM file.
-    pangenome: Input pangenome BAM file(s).
+    pangenome: Input pangenome file (GBZ .gbz or GBZ-base .gbz.db / .db).
     examples: Output tfrecord file containing tensorflow.Example files.
     model_ckpt: Path to the TensorFlow model checkpoint.
     extra_args: Comma-separated list of flag_name=flag_value.
+    haploid_contigs: Optional list of non autosomal chromosomes.
+    par_regions_bed: Optional BED file containing Human Pseudoautosomal Region
+      (PAR) regions.
     runtime_by_region_path: Output path for runtime by region metrics.
+    output_local_read_phasing: Output path for local read phasing TSV files.
+    model_ckpt_json: Optional path to `model.example_info.json`.
+    calling_flags: Optional pre-parsed `flags_for_calling` mapping from
+      `model_ckpt_json`.
     **kwargs: Additional arguments to pass in for
       make_examples_pangenome_aware_dv.
 
@@ -467,7 +520,7 @@ def make_examples_pangenome_aware_dv_command(
       'time',
       'seq 0 {} |'.format(_NUM_SHARDS.value - 1),
       'parallel -q --halt 2 --line-buffer',
-      '/opt/deepvariant/bin/make_examples_pangenome_aware_dv',
+      runner_utils.bin_path('make_examples_pangenome_aware_dv'),
   ]
   command.extend(['--mode', 'calling'])
   command.extend(['--ref', '"{}"'.format(ref)])
@@ -481,24 +534,45 @@ def make_examples_pangenome_aware_dv_command(
         ['--runtime_by_region', '"{}"'.format(runtime_by_region_path)]
     )
 
+  if output_local_read_phasing is not None:
+    command.extend([
+        '--output_local_read_phasing',
+        '"{}"'.format(output_local_read_phasing),
+    ])
+    command.extend(['--output_phase_info'])
+
+  if haploid_contigs is not None:
+    command.extend(['--haploid_contigs', '"{}"'.format(haploid_contigs)])
+  if par_regions_bed is not None:
+    command.extend(['--par_regions_bed', '"{}"'.format(par_regions_bed)])
+
   special_args = {}
-  model_type = ModelType(_MODEL_TYPE.value)
   # Starting from v1.10.0, the args for make_examples in calling mode are
   # defined in the model.example_info.json file corresponding to each model
   # type.
-  _set_small_model_config(
-      special_args, model_type, _CUSTOMIZED_SMALL_MODEL.value
+  # Small model args (model path, GQ thresholds) are in model.example_info.json
+  # as well. Here we only enable/disable the small model, and handle a
+  # customized small model if one is specified.
+  if calling_flags is None:
+    calling_flags = runner_utils.get_calling_flags_from_json(
+        model_ckpt_json, tf.io.gfile
+    )
+  runner_utils.set_small_model_config(
+      special_args,
+      _DISABLE_SMALL_MODEL.value,
+      _CUSTOMIZED_SMALL_MODEL.value,
+      calling_flags,
+      track_ref_reads_for_customized=True,
   )
-  # By default, use pangenome GBZ that's already into shared memory
-  # load_gbz_into_shared_memory should be run
-  # before make_examples_pangenome_aware_dv to have the GBZ loaded into shared
-  # memory.
-  if pangenome is not None and pangenome.endswith('.gbz'):
-    special_args['use_loaded_gbz_shared_memory'] = True
+  # Read the pangenome from the on-disk GBZ-base SQLite database.
+  if pangenome is not None:
+    special_args['use_gbz_base'] = True
+    if _GBZ_BASE_DB.value:
+      special_args['gbz_base_db'] = _GBZ_BASE_DB.value
   kwargs = _update_kwargs_with_warning(kwargs, special_args)
 
   # Extend the command with all items in kwargs and extra_args.
-  kwargs = _update_kwargs_with_warning(kwargs, _extra_args_to_dict(extra_args))
+  kwargs = _update_kwargs_with_warning(kwargs, _extra_args_to_dict(extra_args))  # pyrefly: ignore[bad-argument-type]
   command = _extend_command_by_args_dict(command, kwargs)
 
   command.extend(['--task {}'])
@@ -515,16 +589,44 @@ def call_variants_command(
     examples: str,
     model_ckpt: str,
     extra_args: str,
-    allow_empty_examples: bool,
+    num_shards: int = 1,
 ) -> tuple[str, Optional[str]]:
-  """Returns a call_variants (command, logfile) for subprocess."""
+  """Returns a call_variants (command, logfile) for subprocess.
+
+  Args:
+    outfile: Output tfrecord file where CallVariantsOutput records will be
+      written.
+    examples: Input tfrecord file containing candidate example tfrecords.
+    model_ckpt: Path to the model checkpoint.
+    extra_args: Comma-separated list of flag_name=flag_value passed to
+      call_variants.
+    num_shards: Number of parallel shards for call_variants.
+
+  Returns:
+    (string, string) A command to run, and a log file to output to.
+
+  Raises:
+    RuntimeError: If extra_args requests use_openvino, which is not installed
+      in the Docker image.
+  """
   binary_name = 'call_variants'
-  command = ['time', f'/opt/deepvariant/bin/{binary_name}']
-  command.extend(['--outfile', '"{}"'.format(outfile)])
-  command.extend(['--examples', '"{}"'.format(examples)])
-  command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
-  if allow_empty_examples:
-    command.extend(['--allow_empty_examples'])
+  if num_shards > 1:
+    command = [
+        'time',
+        f'seq 0 {num_shards - 1} |',
+        'parallel -q --halt 2 --line-buffer',
+        runner_utils.bin_path(binary_name),
+    ]
+    command.extend(['--outfile', '"{}"'.format(outfile)])
+    command.extend(['--examples', '"{}"'.format(examples)])
+    command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
+    command.extend(['--num_tasks', f'"{num_shards}"'])
+    command.extend(['--task_id {}'])
+  else:
+    command = ['time', runner_utils.bin_path(binary_name)]
+    command.extend(['--outfile', '"{}"'.format(outfile)])
+    command.extend(['--examples', '"{}"'.format(examples)])
+    command.extend(['--checkpoint', '"{}"'.format(model_ckpt)])
   if extra_args and 'use_openvino' in extra_args:
     raise RuntimeError(
         'OpenVINO is not installed by default in DeepVariant '
@@ -546,24 +648,56 @@ def postprocess_variants_command(
     outfile: str,
     small_model_cvo_records: str,
     extra_args: str,
+    haploid_contigs: Optional[str] = None,
+    par_regions_bed: Optional[str] = None,
+    model_ckpt_json: str | None = None,
+    use_small_model: bool = False,
     **kwargs,
 ) -> tuple[str, Optional[str]]:
-  """Returns a postprocess_variants (command, logfile) for subprocess."""
+  """Returns a postprocess_variants (command, logfile) for subprocess.
+
+  Args:
+    ref: Input FASTA file.
+    infile: Input call_variants output tfrecord file.
+    outfile: Output VCF file.
+    small_model_cvo_records: Small model call_variants outputs written by
+      make_examples. Only passed on if the small model is enabled.
+    extra_args: Comma-separated list of flag_name=flag_value.
+    haploid_contigs: Optional list of non autosomal chromosomes.
+    par_regions_bed: Optional BED file containing Human Pseudoautosomal Region
+      (PAR) regions.
+    model_ckpt_json: Path to the model.example_info.json paired with the model
+      used for calling, or None. If set, it is passed as --checkpoint_json so
+      that postprocess_variants applies the model's flags_for_postprocessing
+      (e.g. multiallelic_mode).
+    use_small_model: True if the small model is enabled.
+    **kwargs: Additional arguments to pass in for postprocess_variants.
+
+  Returns:
+    (string, string) A command to run, and a log file to output to.
+  """
   cpus = _POSTPROCESS_CPUS.value
   if cpus is None:
     cpus = _NUM_SHARDS.value
     # WES does not benefit from multiprocessing.
     if ModelType(_MODEL_TYPE.value) == ModelType.WES:
       cpus = 0
-  command = ['time', '/opt/deepvariant/bin/postprocess_variants']
+  command = ['time', runner_utils.bin_path('postprocess_variants')]
   command.extend(['--ref', '"{}"'.format(ref)])
   command.extend(['--infile', '"{}"'.format(infile)])
   command.extend(['--outfile', '"{}"'.format(outfile)])
   command.extend(['--cpus', '"{}"'.format(cpus)])
-  if _use_small_model():
+  if model_ckpt_json:
+    command.extend(['--checkpoint_json', '"{}"'.format(model_ckpt_json)])
+  if use_small_model:
     command.extend(
         ['--small_model_cvo_records', '"{}"'.format(small_model_cvo_records)]
     )
+
+  if haploid_contigs is not None:
+    command.extend(['--haploid_contigs', '"{}"'.format(haploid_contigs)])
+  if par_regions_bed is not None:
+    command.extend(['--par_regions_bed', '"{}"'.format(par_regions_bed)])
 
   # Extend the command with all items in kwargs and extra_args.
   kwargs = _update_kwargs_with_warning(kwargs, _extra_args_to_dict(extra_args))
@@ -587,7 +721,7 @@ def vcf_stats_report_command(
   Returns:
     [command string for subprocess, optional log directory path]
   """
-  command = ['time', '/opt/deepvariant/bin/vcf_stats_report']
+  command = ['time', runner_utils.bin_path('vcf_stats_report')]
   command.extend(['--input_vcf', '"{}"'.format(vcf_path)])
   outfile_base = trim_suffix(trim_suffix(vcf_path, '.gz'), '.vcf')
   command.extend(['--outfile_base', '"{}"'.format(outfile_base)])
@@ -604,11 +738,11 @@ def runtime_by_region_vis_command(
     runtime_by_region_path: str, title: str = 'DeepVariant'
 ) -> tuple[str, None]:
   """Returns a runtime_by_region_vis (command, logfile=None) for subprocess."""
-  runtime_report = os.path.join(
+  runtime_report = os.path.join(  # pyrefly: ignore[no-matching-overload]
       _LOGGING_DIR.value, 'make_examples_runtime_by_region_report.html'
   )
 
-  command = ['time', '/opt/deepvariant/bin/runtime_by_region_vis']
+  command = ['time', runner_utils.bin_path('runtime_by_region_vis')]
   command.extend(['--input', '"{}"'.format(runtime_by_region_path)])
   command.extend(['--title', '"{}"'.format(title)])
   command.extend(['--output', '"{}"'.format(runtime_report)])
@@ -638,17 +772,14 @@ def check_or_create_intermediate_results_dir(
 
 def check_flags():
   """Additional logic to make sure flags are set appropriately."""
+  _validate_pangenome_flag(_PANGENOME.value, _GBZ_BASE_DB.value)
   if _CUSTOMIZED_MODEL.value is not None:
     logging.info(
         'Loading from customized model %s and model type is %s',
         _CUSTOMIZED_MODEL.value,
         _MODEL_TYPE.value,
     )
-    if tf.io.gfile.isdir(_CUSTOMIZED_MODEL.value):
-      model_dir = _CUSTOMIZED_MODEL.value
-    else:
-      model_dir = os.path.dirname(_CUSTOMIZED_MODEL.value)
-    if not tf.io.gfile.exists(f'{model_dir}/model.example_info.json'):
+    if get_model_ckpt_json(_CUSTOMIZED_MODEL.value) is None:
       raise RuntimeError(
           'Unable to find model.example_info.json in the model directory:'
           ' Starting from v1.10.0, the model file needs to have a'
@@ -661,32 +792,68 @@ def check_flags():
     logging.info(
         (
             'You set --customized_small_model. Instead of using the default'
-            ' small model for %s, `make_examples` will load %s* instead. Make'
-            ' sure you set the GQ thresholds explicitly via'
-            ' make_examples_extra_args.'
+            ' small model for %s, `make_examples` will load %s* instead.'
+            ' Other small model flags (e.g. GQ thresholds and'
+            ' small_model_vaf_context_window_size) still come from'
+            ' model.example_info.json, or make_examples defaults if unset'
+            ' there. Override them via make_examples_extra_args if your'
+            ' small model needs different values.'
         ),
         _MODEL_TYPE.value,
         _CUSTOMIZED_SMALL_MODEL.value,
     )
 
 
-def get_model_ckpt(model_type, customized_model):  # pylint: disable=unused-argument
+def get_model_ckpt(model_type: str, customized_model: Optional[str]) -> str:
   """Return the path to the model checkpoint based on the input args."""
   if customized_model is not None:
     return customized_model
   else:
-    return MODEL_TYPE_MAP[model_type]
+    return runner_utils.rebase_path(
+        MODEL_TYPE_MAP[model_type],
+        runner_utils.DEFAULT_MODELS_PATH,
+        'DV_MODELS_PATH',
+    )
+
+
+def get_model_ckpt_json(model_ckpt: str) -> str | None:
+  """Returns the model.example_info.json paired with `model_ckpt`, if it exists.
+
+  Mirrors the lookup in run_deepvariant.py: if `model_ckpt` is a directory
+  (e.g. a SavedModel), the file is expected inside it. Otherwise `model_ckpt`
+  is treated as a checkpoint prefix and the file is expected in its parent
+  directory.
+
+  Args:
+    model_ckpt: Path to a SavedModel directory or a checkpoint prefix.
+
+  Returns:
+    Path to the model.example_info.json, or None if the file does not exist.
+  """
+  if tf.io.gfile.isdir(model_ckpt):
+    model_dir = model_ckpt
+  else:
+    model_dir = os.path.dirname(model_ckpt)
+  model_ckpt_json = os.path.join(model_dir, 'model.example_info.json')
+  if tf.io.gfile.exists(model_ckpt_json):
+    return model_ckpt_json
+  return None
 
 
 def create_all_commands_and_logfiles(
     intermediate_results_dir: str, used_in_test: bool = False
-):
+) -> list[tuple[str, Optional[str]]]:
   """Creates 3 (command, logfile) to be executed later."""
   if not used_in_test:
     check_flags()
   commands = []
   # make_examples_pangenome_aware_dv
   nonvariant_site_tfrecord_path = None
+  local_read_phasing_tsv_files = None
+  if _PHASE_VCF.value:
+    local_read_phasing_tsv_files = os.path.join(
+        intermediate_results_dir, f'read-phasing_debug@{_NUM_SHARDS.value}.tsv'
+    )
   if _OUTPUT_GVCF.value is not None:
     nonvariant_site_tfrecord_path = os.path.join(
         intermediate_results_dir,
@@ -724,60 +891,95 @@ def create_all_commands_and_logfiles(
   else:
     runtime_by_region_path = None
 
-  # Load pangenome GBZ into shared memory.
+  # Construct the GBZ-base SQLite database from a .gbz pangenome if the target
+  # database file does not already exist on disk.
   if _PANGENOME.value is not None and _PANGENOME.value.endswith('.gbz'):
-    commands.append(
-        load_gbz_into_shared_memory_command(
-            gbz=_PANGENOME.value,
-            ref_name_pangenome=_REF_NAME_PANGENOME.value,
-            gbz_shared_memory_name=_GBZ_SHARED_MEMORY_NAME.value,
-            gbz_shared_memory_size_gb=_GBZ_SHARED_MEMORY_SIZE_GB.value,
-        )
-    )
+    db_path = _GBZ_BASE_DB.value or _PANGENOME.value
+    if not db_path.endswith('.db'):
+      db_path = f'{db_path}.db'
+    # If the directory is read-only, make_examples builds the .db in a temp dir.
+    db_dir = os.path.dirname(os.path.abspath(db_path))
+    if not os.path.exists(db_path) and os.access(db_dir, os.W_OK):
+      commands.append(
+          construct_gbz_base_db_command(gbz=_PANGENOME.value, db_path=db_path)
+      )
+  if _MODEL_TYPE.value is None:
+    raise ValueError('model_type is required.')
   model_ckpt = get_model_ckpt(_MODEL_TYPE.value, _CUSTOMIZED_MODEL.value)
+  model_ckpt_json = get_model_ckpt_json(model_ckpt)
+  calling_flags = runner_utils.get_calling_flags_from_json(
+      model_ckpt_json, tf.io.gfile
+  )
+  use_small_model = runner_utils.use_small_model(
+      _DISABLE_SMALL_MODEL.value, _CUSTOMIZED_SMALL_MODEL.value, calling_flags
+  )
   commands.append(
       make_examples_pangenome_aware_dv_command(
-          ref=_REF.value,
-          reads=_READS.value,
-          pangenome=_PANGENOME.value,
+          ref=_REF.value,  # pyrefly: ignore[bad-argument-type]
+          reads=_READS.value,  # pyrefly: ignore[bad-argument-type]
+          pangenome=_PANGENOME.value,  # pyrefly: ignore[bad-argument-type]
           examples=examples,
           model_ckpt=model_ckpt,
-          runtime_by_region_path=runtime_by_region_path,
           extra_args=_MAKE_EXAMPLES_EXTRA_ARGS.value,
+          haploid_contigs=_HAPLOID_CONTIGS.value,
+          par_regions_bed=_PAR_REGIONS.value,
+          runtime_by_region_path=runtime_by_region_path,
+          output_local_read_phasing=local_read_phasing_tsv_files,
+          model_ckpt_json=model_ckpt_json,
+          calling_flags=calling_flags,
           # kwargs:
           gvcf=nonvariant_site_tfrecord_path,
           regions=_REGIONS.value,
           sample_name_reads=_SAMPLE_NAME_READS.value,
           sample_name_pangenome=_SAMPLE_NAME_PANGENOME.value,
-          gbz_shared_memory_name=_GBZ_SHARED_MEMORY_NAME.value,
           ref_name_pangenome=_REF_NAME_PANGENOME.value,
       )
   )
 
   # call_variants
-  call_variants_output = os.path.join(
-      intermediate_results_dir, 'call_variants_output.tfrecord.gz'
-  )
+  num_call_variants_shards = _NUM_CALL_VARIANTS_SHARDS.value
+  is_gpu_available = bool(tf.config.list_physical_devices('GPU'))
+  if is_gpu_available and num_call_variants_shards > 1:
+    logging.warning(
+        'GPU is available. Disabling call_variants sharding (setting to 1'
+        ' shard) to prevent GPU memory contention.'
+    )
+    num_call_variants_shards = 1
+
+  if num_call_variants_shards > 1:
+    call_variants_output = os.path.join(
+        intermediate_results_dir,
+        f'call_variants_output@{num_call_variants_shards}.tfrecord.gz',
+    )
+  else:
+    call_variants_output = os.path.join(
+        intermediate_results_dir, 'call_variants_output.tfrecord.gz'
+    )
   commands.append(
       call_variants_command(
           outfile=call_variants_output,
           examples=examples,
           model_ckpt=model_ckpt,
-          extra_args=_CALL_VARIANTS_EXTRA_ARGS.value,
-          allow_empty_examples=_CUSTOMIZED_SMALL_MODEL.value is not None,
+          extra_args=_CALL_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
+          num_shards=num_call_variants_shards,
       )
   )
 
   # postprocess_variants
   commands.append(
       postprocess_variants_command(
-          ref=_REF.value,
+          ref=_REF.value,  # pyrefly: ignore[bad-argument-type]
           infile=call_variants_output,
-          outfile=_OUTPUT_VCF.value,
+          outfile=_OUTPUT_VCF.value,  # pyrefly: ignore[bad-argument-type]
           small_model_cvo_records=small_model_cvo_records,
-          extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,
+          extra_args=_POSTPROCESS_VARIANTS_EXTRA_ARGS.value,  # pyrefly: ignore[bad-argument-type]
+          haploid_contigs=_HAPLOID_CONTIGS.value,
+          par_regions_bed=_PAR_REGIONS.value,
+          model_ckpt_json=model_ckpt_json,
+          use_small_model=use_small_model,
           nonvariant_site_tfrecord_path=nonvariant_site_tfrecord_path,
           gvcf_outfile=_OUTPUT_GVCF.value,
+          phased_reads_input_path=local_read_phasing_tsv_files,
       )
   )
 
@@ -785,7 +987,7 @@ def create_all_commands_and_logfiles(
   if _VCF_STATS_REPORT.value:
     commands.append(
         vcf_stats_report_command(
-            vcf_path=_OUTPUT_VCF.value, title=_REPORT_TITLE.value
+            vcf_path=_OUTPUT_VCF.value, title=_REPORT_TITLE.value  # pyrefly: ignore[bad-argument-type]
         )
     )
 
@@ -793,7 +995,7 @@ def create_all_commands_and_logfiles(
   if _LOGGING_DIR.value and _RUNTIME_REPORT.value:
     commands.append(
         runtime_by_region_vis_command(
-            runtime_by_region_path, title=_REPORT_TITLE.value
+            runtime_by_region_path, title=_REPORT_TITLE.value  # pyrefly: ignore[bad-argument-type]
         )
     )
 
@@ -847,7 +1049,7 @@ def main(_):
           executable='/bin/bash',
           universal_newlines=True,
       ) as proc:
-        for line in proc.stdout:
+        for line in proc.stdout:  # pyrefly: ignore[not-iterable]
           print(line, end='')
           if fp is not None:
             print(line, end='', file=fp)

@@ -35,12 +35,32 @@ import numpy.testing as npt
 
 from deepvariant import dv_constants
 from deepvariant import pileup_image
+from deepvariant import read_info_utils
 from deepvariant.protos import deepvariant_pb2
 from deepvariant.python import pileup_image_native
+from third_party.nucleus.io.python import read_struct
 from third_party.nucleus.protos import reads_pb2
 from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.testing import test_utils
 
+_old_make_read = test_utils.make_read
+
+
+class MakeReadWrapper:
+
+  def __call__(self, *args, **kwargs):
+    return read_struct.ReadStructFromProto(_old_make_read(*args, **kwargs))
+
+  @property
+  def counter(self):
+    return _old_make_read.counter
+
+  @counter.setter
+  def counter(self, value):
+    _old_make_read.counter = value
+
+
+test_utils.make_read = MakeReadWrapper()
 
 MAX_PIXEL_FLOAT = 254.0
 MAX_HOMOPOLYMER_WEIGHTED = 30
@@ -110,9 +130,7 @@ def _make_encoder_with_allele_frequency(read_requirements=None, **kwargs):
   return pileup_image_native.PileupImageEncoderNative(options)
 
 
-def _make_encoder_with_hp_channel(
-    read_requirements=None, hp_tag_for_assembly_polishing=None, **kwargs
-):
+def _make_encoder_with_hp_channel(read_requirements=None, **kwargs):
   """Make a PileupImageEncoderNative with overrideable default options."""
   options = pileup_image.default_options(read_requirements)
   for channel in dv_constants.PILEUP_DEFAULT_CHANNELS:
@@ -120,8 +138,6 @@ def _make_encoder_with_hp_channel(
     options.num_channels += 1
   options.channels.append('haplotype')
   options.num_channels += 1
-  if hp_tag_for_assembly_polishing is not None:
-    options.hp_tag_for_assembly_polishing = hp_tag_for_assembly_polishing
   options.MergeFrom(deepvariant_pb2.PileupImageOptions(**kwargs))
   return pileup_image_native.PileupImageEncoderNative(options)
 
@@ -188,20 +204,12 @@ class PileupImageEncoderTest(parameterized.TestCase):
       # The corresponding colors here are defined in HPValueColor in
       # pileup_image_native.cc.
       # Reads with no HP values will resulted in a value of 0.
-      (None, 0, None),
-      (0, 0, None),
-      (1, 254 / 2, None),
-      (2, 254, None),
-      # And, the color of 1 and 2 should swap when
-      # hp_tag_for_assembly_polishing is set to 2.
-      (None, 0, 2),
-      (0, 0, 2),
-      (1, 254, 2),
-      (2, 254 / 2, 2),
+      (None, 0),
+      (0, 0),
+      (1, 254 / 2),
+      (2, 254),
   )
-  def test_encode_read_matches_with_hp_channel(
-      self, hp_value, hp_color, hp_tag_for_assembly_polishing
-  ):
+  def test_encode_read_matches_with_hp_channel(self, hp_value, hp_color):
     # Same test case as test_encode_read_matches(), with
     # --channel_list=haplotype.
     start = 10
@@ -212,7 +220,7 @@ class PileupImageEncoderTest(parameterized.TestCase):
     )
 
     if hp_value is not None:
-      read.info['HP'].values.add().int_value = hp_value
+      read_info_utils.add_info_int(read, 'HP', hp_value)
 
     full_expected = np.dstack([
         # Base.
@@ -232,9 +240,9 @@ class PileupImageEncoderTest(parameterized.TestCase):
     ]).astype(np.uint8)
 
     self.assertImageRowEquals(
-        _make_encoder_with_hp_channel(
-            hp_tag_for_assembly_polishing=hp_tag_for_assembly_polishing
-        ).encode_read(dv_call, 'ACAGT', read, start, alt_allele),
+        _make_encoder_with_hp_channel().encode_read(
+            dv_call, 'ACAGT', read, start, alt_allele
+        ),
         full_expected,
     )
 

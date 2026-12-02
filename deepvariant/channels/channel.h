@@ -35,7 +35,9 @@
 #include <string>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/position.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
@@ -47,8 +49,8 @@ namespace genomics {
 namespace deepvariant {
 
 using learning::genomics::deepvariant::DeepVariantCall;
-using nucleus::genomics::v1::CigarUnit;
-using nucleus::genomics::v1::Read;
+using nucleus::CigarOp;
+using Read = nucleus::ReadStruct;
 
 // Class for channels
 class Channel {
@@ -57,10 +59,21 @@ class Channel {
           const learning::genomics::deepvariant::PileupImageOptions& options);
   virtual ~Channel();
 
+  // Fills the read base channel with the given data.
+  // This method overrides the FillReadBase method to include
+  // the Cigar operation and length of the operation.
+  // This is used by the insertion_length_base_differs_from_ref channel.
   virtual void FillReadBase(std::vector<unsigned char>& data, int col,
                             char read_base, char ref_base, int base_quality,
                             const Read& read, int read_index,
-                            const DeepVariantCall& dv_call,
+                            const DeepVariantCallStruct& dv_call,
+                            const std::vector<std::string>& alt_alleles,
+                            bool is_scaled_mismatch, int op_len);
+
+  virtual void FillReadBase(std::vector<unsigned char>& data, int col,
+                            char read_base, char ref_base, int base_quality,
+                            const Read& read, int read_index,
+                            const DeepVariantCallStruct& dv_call,
                             const std::vector<std::string>& alt_alleles) = 0;
 
   virtual void FillRefBase(std::vector<unsigned char>& ref_data, int col,
@@ -69,7 +82,8 @@ class Channel {
   int width_;
 
  protected:
-  learning::genomics::deepvariant::PileupImageOptions options_;
+  // Not owned. The options passed to the constructor must outlive this channel.
+  const learning::genomics::deepvariant::PileupImageOptions& options_;
 
   // The maximum value a pixel can have as a float. We use the 254.0
   // value as originally set in DeepVariant v1. This means our pixel

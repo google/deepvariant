@@ -61,7 +61,9 @@ py_proto_library(
     default_runtime = "@com_google_protobuf//:protobuf_python",
     protoc = "@com_google_protobuf//:protoc",
     py_libs = ["//third_party/nucleus:__init__py"],
-    deps = ["//third_party/nucleus/protos:range_py_pb2"],
+    deps = [
+        "//third_party/nucleus/protos:range_py_pb2",
+    ],
 )
 
 cc_proto_library(
@@ -69,13 +71,17 @@ cc_proto_library(
     srcs = ["realigner.proto"],
     default_runtime = "@com_google_protobuf//:protobuf",
     protoc = "@com_google_protobuf//:protoc",
-    deps = ["//third_party/nucleus/protos:range_cc_pb2"],
+    deps = [
+        "//third_party/nucleus/protos:range_cc_pb2",
+    ],
 )
 
 proto_library(
     name = "realigner_proto",
     srcs = ["realigner.proto"],
-    deps = ["//third_party/nucleus/protos:range_proto"],  # NO COPYBARA
+    deps = [
+        "//third_party/nucleus/protos:range_proto",
+    ],
 )
 
 # ------------------------------------------------------------------------------

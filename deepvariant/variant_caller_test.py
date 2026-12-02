@@ -36,6 +36,11 @@ import numpy.testing as npt
 from deepvariant import testdata
 from deepvariant import variant_caller
 from deepvariant.protos import deepvariant_pb2
+from deepvariant.python import allelecounter as _allelecounter
+from third_party.nucleus.io import fasta
+from third_party.nucleus.io.python import read_struct
+from third_party.nucleus.testing import test_utils
+from third_party.nucleus.util import ranges
 from third_party.nucleus.util import variant_utils
 from third_party.nucleus.util import variantcall_utils
 
@@ -539,6 +544,186 @@ class VariantCallerTests(parameterized.TestCase):
       )
     else:
       self.assertEmpty(gvcfs)
+
+  def test_gvcfs_from_counter_matches_calls_and_gvcfs(self):
+    counts = [
+        (0, 0, 'A'),
+        (10, 10, 'G'),
+        (0, 0, 'G'),
+        (0, 0, 'G'),
+        (10, 10, 'T'),
+    ]
+    caller = PlaceholderVariantCaller(0.01, 100)
+    allele_counter = self.fake_allele_counter(10, counts)
+    _, expected_gvcfs = caller.calls_and_gvcfs(
+        allele_counters={'SAMPLE_ID': allele_counter},
+        target_sample='SAMPLE_ID',
+        include_gvcfs=True,
+        include_med_dp=True,
+        left_padding=2,
+        right_padding=3,
+    )
+    gvcfs = caller.gvcfs_from_counter(
+        allele_counter, include_med_dp=True, left_padding=2, right_padding=3
+    )
+    self.assertLen(gvcfs, 4)
+    self.assertEqual(gvcfs, expected_gvcfs)
+    # Both calls forward the padding to the allele counter.
+    allele_counter.summary_counts.assert_has_calls(
+        [mock.call(2, 3), mock.call(2, 3)]
+    )
+
+  def test_make_gvcfs_applies_par_regions_on_haploid_contigs(self):
+    """Verifies that par_regions_bed is applied correctly in make_gvcfs."""
+    # Mock the BED file read so we don't need a real file.
+    # PAR region covers positions 100-200 on chrY.
+    mock_par_rangeset = mock.Mock()
+    mock_par_rangeset.overlaps = mock.Mock(
+        side_effect=lambda chrom, pos: chrom == 'chrY' and 100 <= pos <= 200
+    )
+
+    with mock.patch.object(
+        ranges.RangeSet, 'from_bed', return_value=mock_par_rangeset
+    ):
+      options = deepvariant_pb2.VariantCallerOptions(
+          sample_name='SAMPLE',
+          p_error=0.01,
+          max_gq=100,
+          gq_resolution=1,
+          ploidy=2,
+          haploid_contigs=['chrY'],
+          par_regions_bed='/fake/par.bed',
+      )
+      caller = PlaceholderVariantCaller.__new__(PlaceholderVariantCaller)
+      variant_caller.VariantCaller.__init__(
+          caller, options=options, use_cache_table=False, max_cache_coverage=100
+      )
+
+    # Two positions on chrY with identical coverage (20 ref, 0 alt):
+    #   - position 150: inside PAR  -> should be treated as DIPLOID
+    #   - position 300: outside PAR -> should be treated as HAPLOID
+    allele_counts = [
+        deepvariant_pb2.AlleleCountSummary(
+            reference_name='chrY',
+            position=150,
+            ref_supporting_read_count=20,
+            total_read_count=20,
+            ref_base='A',
+        ),
+        deepvariant_pb2.AlleleCountSummary(
+            reference_name='chrY',
+            position=300,
+            ref_supporting_read_count=20,
+            total_read_count=20,
+            ref_base='A',
+        ),
+    ]
+
+    gvcfs = list(caller.make_gvcfs(allele_counts))
+
+    self.assertLen(gvcfs, 2)
+    gq_in_par = variantcall_utils.get_gq(gvcfs[0].calls[0])
+    gq_outside_par = variantcall_utils.get_gq(gvcfs[1].calls[0])
+    # Diploid GQ (in PAR) should differ from haploid GQ (outside PAR),
+    # proving that PAR regions are read and applied in make_gvcfs.
+    self.assertNotEqual(
+        gq_in_par,
+        gq_outside_par,
+        'GQ should differ between PAR (diploid) and non-PAR (haploid) sites.',
+    )
+    self.assertEqual(gq_in_par, 59)  # diploid: 20 ref, 0 alt
+    self.assertEqual(gq_outside_par, 100)  # haploid: 20 ref, 0 alt
+
+  @parameterized.parameters(
+      dict(use_cache_table=True, include_med_dp=True, gq_resolution=5),
+      dict(use_cache_table=False, include_med_dp=False, gq_resolution=1),
+  )
+  def test_gvcfs_from_real_allele_counter_matches_python_make_gvcfs(
+      self, use_cache_table, include_med_dp, gq_resolution
+  ):
+    """Verifies bit-for-bit parity between C++ and Python gVCF generation."""
+    # Sequence contains canonical bases, an ambiguous 'N', a heterozygous SNP
+    # site (pos 4), PAR positions [2, 6), and haploid positions [6, 10).
+    ref_seq = 'ACGTANGTACGT'
+    ref_reader = fasta.InMemoryFastaReader([('chrY', 0, ref_seq)])
+    region = ranges.make_range('chrY', 0, len(ref_seq))
+    counter = _allelecounter.AlleleCounter(
+        ref_reader.c_reader,
+        region,
+        [],
+        deepvariant_pb2.AlleleCounterOptions(partition_size=len(ref_seq)),
+    )
+    for i in range(6):
+      counter.add(
+          read_struct.ReadStructFromProto(
+              test_utils.make_read(
+                  ref_seq,
+                  start=0,
+                  cigar=f'{len(ref_seq)}M',
+                  quals=[30] * len(ref_seq),
+                  name=f'ref_{i}',
+                  chrom='chrY',
+              )
+          ),
+          'SAMPLE',
+      )
+    alt_seq = 'ACGTCNGTACGT'
+    for i in range(6):
+      counter.add(
+          read_struct.ReadStructFromProto(
+              test_utils.make_read(
+                  alt_seq,
+                  start=0,
+                  cigar=f'{len(alt_seq)}M',
+                  quals=[30] * len(alt_seq),
+                  name=f'alt_{i}',
+                  chrom='chrY',
+              )
+          ),
+          'SAMPLE',
+      )
+
+    options = deepvariant_pb2.VariantCallerOptions(
+        sample_name='SAMPLE',
+        p_error=0.01,
+        max_gq=100,
+        gq_resolution=gq_resolution,
+        ploidy=2,
+        haploid_contigs=['chrY'],
+    )
+    caller = PlaceholderVariantCaller.__new__(PlaceholderVariantCaller)
+    variant_caller.VariantCaller.__init__(
+        caller,
+        options=options,
+        use_cache_table=use_cache_table,
+        max_cache_coverage=8,
+    )
+    # Assign PAR regions after __init__ and then clear them to verify syncing.
+    caller.par_regions = ranges.RangeSet([ranges.make_range('chrY', 2, 6)])
+    cpp_with_par = caller.gvcfs_from_counter(
+        counter, include_med_dp=include_med_dp, left_padding=1, right_padding=1
+    )
+    py_with_par = list(
+        caller.make_gvcfs(
+            counter.summary_counts(1, 1), include_med_dp=include_med_dp
+        )
+    )
+    self.assertEqual(cpp_with_par, py_with_par)
+
+    caller.par_regions = None
+    cpp_no_par = caller.gvcfs_from_counter(
+        counter, include_med_dp=include_med_dp, left_padding=1, right_padding=1
+    )
+    py_no_par = list(
+        caller.make_gvcfs(
+            counter.summary_counts(1, 1), include_med_dp=include_med_dp
+        )
+    )
+    self.assertEqual(cpp_no_par, py_no_par)
+    self.assertNotEqual(cpp_with_par, cpp_no_par)
+
+    with self.assertRaises(ValueError):
+      caller.gvcfs_from_counter(counter, left_padding=-1)
 
 
 _CACHE_COVERAGE = 20  # Outside class so we can refer to it in @Parameters.

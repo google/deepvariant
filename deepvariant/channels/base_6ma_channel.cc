@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "third_party/nucleus/io/sam_reader.h"
 
@@ -51,11 +52,12 @@ Base6mAChannel::Base6mAChannel(
   base_methylation_color_vector_ = std::nullopt;
 }
 
-void Base6mAChannel::FillReadBase(
-    std::vector<unsigned char>& data, int col, char read_base, char ref_base,
-    int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
-    const std::vector<std::string>& alt_alleles) {
+void Base6mAChannel::FillReadBase(std::vector<unsigned char>& data, int col,
+                                  char read_base, char ref_base,
+                                  int base_quality, const Read& read,
+                                  int read_index,
+                                  const DeepVariantCallStruct& dv_call,
+                                  const std::vector<std::string>& alt_alleles) {
   if (!base_methylation_color_vector_.has_value()) {
     std::vector<std::uint8_t> base_modification = GetBaseModification(read);
     base_methylation_color_vector_ = std::optional<std::vector<unsigned char>>{
@@ -66,16 +68,15 @@ void Base6mAChannel::FillReadBase(
   }
 }
 
-void Base6mAChannel::FillRefBase(std::vector<unsigned char>& ref_data,
-                                         int col, char ref_base,
-                                         const std::string& ref_bases) {
+void Base6mAChannel::FillRefBase(std::vector<unsigned char>& ref_data, int col,
+                                 char ref_base, const std::string& ref_bases) {
   ref_data[col] = 0;
 }
 
 std::vector<std::uint8_t> Base6mAChannel::GetBaseModification(
     const Read& read) {
-  auto it = read.base_modifications().find(nucleus::k6mA);
-  if (it == read.base_modifications().end()) {
+  auto it = read.base_modifications.find(nucleus::k6mA);
+  if (it == read.base_modifications.end()) {
     return {};
   }
 

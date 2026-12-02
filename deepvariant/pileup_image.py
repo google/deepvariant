@@ -53,6 +53,7 @@ def default_options(read_requirements=None):
       reference_matching_read_alpha=0.2,
       reference_mismatching_read_alpha=1.0,
       indel_anchoring_base_char='*',
+      base_differs_from_ref_max_insertion_length=10,
       reference_alpha=0.4,
       reference_base_quality=60,
       positive_strand_color=70,

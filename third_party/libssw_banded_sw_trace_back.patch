@@ -1,0 +1,53 @@
+--- a/src/ssw.c
++++ b/src/ssw.c
+@@ -668,9 +668,11 @@
+ 			}
+ 			for (j = 1; j <= u; j ++) h_b[j] = h_c[j];
+ 		}
+-		band_width *= 2;
+-	} while (max < score && band_width <= len); // 2022-Apr-08
+-	band_width /= 2;
++		// Widen the band until it holds an optimal path (max >= score). Width len covers the
++		// whole matrix; giving up earlier left the trace back without a path inside the band.
++		if (max >= score || band_width >= len) break;
++		band_width = band_width * 2 < len ? band_width * 2 : len;
++	} while (1);
+ 
+ 	// trace back
+ 	i = readLen - 1;
+@@ -679,7 +681,8 @@
+ 	l = 0;	// record length of current cigar
+ 	op = prev_op = 'M';
+ 	temp2 = 2;	// h
+-    while (LIKELY(i >= 0 && j > 0)) {
++	// Directions are only stored inside the band (|i - j| <= band_width).
++    while (LIKELY(i >= 0 && j > 0 && abs(i - j) <= band_width)) {
+ 		set_d(temp1, band_width, i, j, temp2);
+ 		switch (direction_line[temp1]) {
+ 			case 1:
+@@ -712,7 +715,7 @@
+ 				op = 'D';
+ 				break;
+ 			default:
+-				fprintf(stderr, "Trace back error: %d.\n", direction_line[temp1 - 1]);
++				fprintf(stderr, "Trace back error: %d.\n", direction_line[temp1]);
+ 				free(direction);
+ 				free(h_c);
+ 				free(e_b);
+@@ -734,6 +737,16 @@
+ 			e = 1;
+ 		}
+ 	}
++	// A complete path stays inside the band and ends at (0, 0), where the alignment begins.
++	if (UNLIKELY(i != 0 || j != 0)) {
++		free(direction);
++		free(h_c);
++		free(e_b);
++		free(h_b);
++		free(c);
++		free(result);
++		return 0;
++	}
+ 	if (op == 'M') {
+ 		++l;
+ 		while (l >= s) {

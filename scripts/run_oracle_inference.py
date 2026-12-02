@@ -45,6 +45,11 @@ from absl import app
 from absl import flags
 from absl import logging
 
+try:
+  import runner_utils
+except ModuleNotFoundError:
+  from scripts import runner_utils
+
 FLAGS = flags.FLAGS
 
 
@@ -83,9 +88,27 @@ _READS = flags.DEFINE_string(
     'reads',
     None,
     (
-        'Required. Aligned, sorted, indexed BAM file containing the reads we'
-        ' want to call. Should be aligned to a reference genome compatible with'
-        ' --ref.'
+        'Required (unless --somatic). Aligned, sorted, indexed BAM file'
+        ' containing the reads we want to call. Should be aligned to a'
+        ' reference genome compatible with --ref.'
+    ),
+)
+_READS_TUMOR = flags.DEFINE_string(
+    'reads_tumor',
+    None,
+    (
+        'Required (if --somatic). Aligned, sorted, indexed BAM file containing'
+        ' the reads from the tumor sample. Should be aligned to a reference'
+        ' genome compatible with --ref.'
+    ),
+)
+_READS_NORMAL = flags.DEFINE_string(
+    'reads_normal',
+    None,
+    (
+        'Optional (if --somatic). Aligned, sorted, indexed BAM file containing'
+        ' the reads from the normal sample. Should be aligned to a reference'
+        ' genome compatible with --ref.'
     ),
 )
 _OUTPUT_VCF = flags.DEFINE_string(
@@ -183,6 +206,16 @@ _SAMPLE_NAME = flags.DEFINE_string(
         ' postprocess_variants.'
     ),
 )
+_SAMPLE_NAME_TUMOR = flags.DEFINE_string(
+    'sample_name_tumor',
+    None,
+    'Sample name to use for the tumor sample in somatic mode.',
+)
+_SAMPLE_NAME_NORMAL = flags.DEFINE_string(
+    'sample_name_normal',
+    None,
+    'Sample name to use for the normal sample in somatic mode.',
+)
 _MAKE_EXAMPLES_EXTRA_ARGS = flags.DEFINE_string(
     'make_examples_extra_args',
     None,
@@ -193,10 +226,70 @@ _MAKE_EXAMPLES_EXTRA_ARGS = flags.DEFINE_string(
     ),
 )
 
+# Pangenome-aware DeepVariant flags.
+_PANGENOME = flags.DEFINE_string(
+    'pangenome',
+    None,
+    (
+        'Optional. Pangenome file (.gbz or .gbz.db / .db) to use for'
+        ' pangenome-aware oracle inference. When set, uses'
+        ' make_examples_pangenome_aware_dv binary instead of make_examples.'
+    ),
+)
+_REF_NAME_PANGENOME = flags.DEFINE_string(
+    'ref_name_pangenome',
+    'GRCh38',
+    (
+        'The name of the reference genome in the pangenome GBZ or .gbz.db file.'
+        ' This reference should match the reference used for the reads.'
+    ),
+)
+_SAMPLE_NAME_PANGENOME = flags.DEFINE_string(
+    'sample_name_pangenome',
+    'hprc_v1.1',
+    (
+        'Sample name for the pangenome panel. The default here is'
+        ' corresponding to the default pangenome graph.'
+    ),
+)
+_GBZ_SHARED_MEMORY_SIZE_GB = flags.DEFINE_integer(
+    'gbz_shared_memory_size_gb',
+    12,
+    (
+        'Deprecated and ignored (GBZ-base SQLite database is now always used'
+        ' instead of shared memory).'
+    ),
+)
+_GBZ_SHARED_MEMORY_NAME = flags.DEFINE_string(
+    'gbz_shared_memory_name',
+    None,
+    (
+        'Deprecated and ignored (GBZ-base SQLite database is now always used'
+        ' instead of shared memory).'
+    ),
+)
+_GBZ_BASE_DB = flags.DEFINE_string(
+    'gbz_base_db',
+    None,
+    (
+        'Optional. Path to the GBZ-base SQLite database file (.gbz.db or .db)'
+        ' to use or construct for a .gbz --pangenome. Defaults to'
+        ' <pangenome>.db if unset.'
+    ),
+)
+_CHANNEL_LIST = flags.DEFINE_string(
+    'channel_list',
+    'BASE_CHANNELS',
+    (
+        'Comma-separated list of channels to use for make_examples.'
+        ' Default is BASE_CHANNELS which includes the 6 standard channels.'
+    ),
+)
+
 
 # Current release version of DeepVariant.
 # Should be the same in dv_vcf_constants.py.
-DEEP_VARIANT_VERSION = '1.10.0'
+DEEP_VARIANT_VERSION = '1.11.0'
 
 
 def _is_quoted(value):
@@ -227,7 +320,17 @@ def split_extra_args(input_string: str) -> list[str]:
 
 
 def _extra_args_to_dict(extra_args: str) -> dict[str, Any]:
-  """Parses comma-separated list of flag_name=flag_value to dict."""
+  """Parses comma-separated list of flag_name=flag_value to dict.
+
+  Note: Values containing commas (e.g. channel_list) cannot be passed through
+  extra_args. Use dedicated flags for such values instead.
+
+  Args:
+    extra_args: Comma-separated list of flag_name=flag_value pairs.
+
+  Returns:
+    A dict mapping flag names to their values.
+  """
   args_dict = {}
   if extra_args is None:
     return args_dict
@@ -272,48 +375,142 @@ def _update_kwargs_with_warning(kwargs, extra_args):
   return kwargs
 
 
+def _validate_pangenome_flag(
+    pangenome: str | None,
+    gbz_base_db: str | None = None,
+) -> None:
+  """Validates that --pangenome is a single .gbz or .db (.gbz.db) file.
+
+  Args:
+    pangenome: Value of the --pangenome flag to validate, or None.
+    gbz_base_db: Value of the --gbz_base_db flag, or None.
+
+  Raises:
+    ValueError: If `pangenome` is non-empty and contains multiple
+      comma-separated paths, does not end with `.gbz` or `.db`, or ends with
+      `.db` while `gbz_base_db` is also set.
+  """
+  if pangenome and (
+      ',' in pangenome or not pangenome.endswith(('.gbz', '.db'))
+  ):
+    raise ValueError(
+        f'Unsupported --pangenome file {pangenome!r}. Expected a .gbz or'
+        ' .gbz.db (or .db) file.'
+    )
+  if pangenome and pangenome.endswith('.db') and gbz_base_db:
+    raise ValueError(
+        '--gbz_base_db cannot be set when --pangenome already ends with .db'
+        ' (e.g. .gbz.db).'
+    )
+
+
+def construct_gbz_base_db_command(
+    gbz: str,
+    db_path: str,
+) -> tuple[str, str | None]:
+  """Returns a construct_gbz_base_db (command, logfile) for subprocess.
+
+  Args:
+    gbz: Input pangenome GBZ file path.
+    db_path: Output GBZ-base SQLite database file path.
+
+  Returns:
+    (string, Optional[string]) A command to run, and a log file to output to.
+  """
+  command = [
+      'time',
+      runner_utils.bin_path(
+          'construct_gbz_base_db', 'gbz_base/construct_gbz_base_db'
+      ),
+  ]
+  command.extend(['--gbz_path', '"{}"'.format(gbz)])
+  command.extend(['--db_path', '"{}"'.format(db_path)])
+
+  logfile = None
+  if _LOGGING_DIR.value:
+    logfile = '{}/construct_gbz_base_db.log'.format(_LOGGING_DIR.value)
+  return (' '.join(command), logfile)
+
+
 def make_examples_command(
     ref: str,
-    reads: str,
     examples: str,
     labeler_algorithm: str,
     extra_args: str | None,
+    *,
+    reads: str | None = None,
+    reads_tumor: str | None = None,
+    reads_normal: str | None = None,
+    pangenome: str | None = None,
     **kwargs,
 ) -> tuple[str, str | None]:
   """Returns a make_examples (command, logfile) for subprocess.
 
+  When pangenome is set, uses make_examples_pangenome_aware_dv binary and
+  adds pangenome-specific flags (GBZ-base and ref/sample names).
+
   Args:
     ref: Input FASTA file.
-    reads: Input BAM file.
     examples: Output tfrecord file containing tensorflow.Example files.
     labeler_algorithm: Labeler algorithm to use for calling variants.
     extra_args: Comma-separated list of flag_name=flag_value.
+    reads: Input BAM file (for germline).
+    reads_tumor: Input tumor BAM file (for somatic).
+    reads_normal: Input normal BAM file (for somatic).
+    pangenome: Optional. Input pangenome file (.gbz or .gbz.db / .db). When set,
+      uses make_examples_pangenome_aware_dv instead of make_examples.
     **kwargs: Additional arguments to pass in for make_examples.
 
   Returns:
     (string, string) A command to run, and a log file to output to.
   """
+  if reads_tumor:
+    binary = runner_utils.bin_path('make_examples_somatic')
+  elif pangenome:
+    binary = runner_utils.bin_path('make_examples_pangenome_aware_dv')
+  else:
+    binary = runner_utils.bin_path('make_examples')
+
   command = [
       'time',
       'seq 0 {} |'.format(_NUM_SHARDS.value - 1),
       'parallel -q --halt 2 --line-buffer',
-      '/opt/deepvariant/bin/make_examples',
+      binary,
   ]
   command.extend(['--mode', 'training'])
   command.extend(['--ref', '"{}"'.format(ref)])
-  command.extend(['--reads', '"{}"'.format(reads)])
+  if reads_tumor:
+    command.extend(['--reads_tumor', '"{}"'.format(reads_tumor)])
+    if reads_normal:
+      command.extend(['--reads_normal', '"{}"'.format(reads_normal)])
+  else:
+    command.extend(['--reads', '"{}"'.format(reads)])
+  if pangenome:
+    command.extend(['--pangenome', '"{}"'.format(pangenome)])
   command.extend(['--labeler_algorithm', '"{}"'.format(labeler_algorithm)])
   command.extend(['--examples', '"{}"'.format(examples)])
-  command.extend(['--channel_list', '"BASE_CHANNELS"'])
+  command.extend(['--channel_list', '"{}"'.format(_CHANNEL_LIST.value)])
 
-  command.extend(['--max_reads_per_partition', '1500'])
-  partition_size = 1000
-  if _MODEL_TYPE.value in (ModelType.PACBIO.value, ModelType.ONT_R104.value):
-    partition_size = 25000
-  command.extend(['--partition_size', '"{}"'.format(partition_size)])
+  if pangenome:
+    # Add pangenome-specific flags for GBZ-base.
+    special_args: dict[str, Any] = {'use_gbz_base': True}
+    if _GBZ_BASE_DB.value:
+      special_args['gbz_base_db'] = _GBZ_BASE_DB.value
+    if _REF_NAME_PANGENOME.value is not None:
+      special_args['ref_name_pangenome'] = _REF_NAME_PANGENOME.value
+    if _SAMPLE_NAME_PANGENOME.value is not None:
+      special_args['sample_name_pangenome'] = _SAMPLE_NAME_PANGENOME.value
+    kwargs = _update_kwargs_with_warning(kwargs, special_args)
+  else:
+    # Standard make_examples flags.
+    command.extend(['--max_reads_per_partition', '1500'])
+    partition_size = 1000
+    if _MODEL_TYPE.value in (ModelType.PACBIO.value, ModelType.ONT_R104.value):
+      partition_size = 25000
+    command.extend(['--partition_size', '"{}"'.format(partition_size)])
 
   # Extend the command with all items in kwargs and extra_args.
-  kwargs = _update_kwargs_with_warning(kwargs, _extra_args_to_dict(extra_args))
+  kwargs = _update_kwargs_with_warning(kwargs, _extra_args_to_dict(extra_args))  # pyrefly: ignore[bad-argument-type]
   command = _extend_command_by_args_dict(command, kwargs)
 
   command.extend(['--task {}'])
@@ -341,7 +538,10 @@ def labeled_examples_to_vcf_command(
     (string, string) A command to run, and a log file to output to.
   """
   binary_name = 'labeled_examples_to_vcf'
-  command = ['time', f'/opt/deepvariant/bin/{binary_name}']
+  command = [
+      'time',
+      runner_utils.bin_path(binary_name, 'labeler/labeled_examples_to_vcf'),
+  ]
   command.extend(['--ref', '"{}"'.format(ref)])
   command.extend(['--examples', '"{}"'.format(examples)])
   command.extend(['--output_vcf', '"{}"'.format(outfile)])
@@ -376,13 +576,41 @@ def check_or_create_intermediate_results_dir(
 
 def check_flags():
   """Additional logic to make sure flags are set appropriately."""
-  pass
+  is_somatic = _READS_TUMOR.value is not None
+  if is_somatic:
+    if _READS.value is not None:
+      raise ValueError('Cannot set both --reads and --reads_tumor.')
+    if _PANGENOME.value is not None:
+      raise ValueError('Somatic mode does not support pangenome.')
+    if _SAMPLE_NAME.value is not None:
+      raise ValueError(
+          'Cannot set --sample_name in somatic mode. Use'
+          ' --sample_name_tumor and --sample_name_normal.'
+      )
+  else:
+    if _READS.value is None:
+      raise ValueError('--reads is required.')
+    if _READS_NORMAL.value is not None:
+      raise ValueError('Cannot set --reads_normal without --reads_tumor.')
+    if (
+        _SAMPLE_NAME_TUMOR.value is not None
+        or _SAMPLE_NAME_NORMAL.value is not None
+    ):
+      raise ValueError(
+          'Cannot set --sample_name_tumor or --sample_name_normal in germline'
+          ' mode. Use --sample_name.'
+      )
+    _validate_pangenome_flag(_PANGENOME.value, _GBZ_BASE_DB.value)
 
 
 def create_all_commands_and_logfiles(
     intermediate_results_dir: str,
 ) -> list[tuple[str, str | None]]:
-  """Creates 3 (command, logfile) to be executed later.
+  """Creates (command, logfile) tuples to be executed later.
+
+  When --pangenome is set, uses make_examples_pangenome_aware_dv binary
+  and constructs the GBZ-base SQLite database first if the pangenome file
+  is a .gbz and the target .db file does not already exist on disk.
 
   Args:
     intermediate_results_dir: Directory to store intermediate results.
@@ -392,35 +620,73 @@ def create_all_commands_and_logfiles(
   """
   check_flags()
   commands = []
-  # make_examples
+
+  is_somatic = _READS_TUMOR.value is not None
+  if is_somatic:
+    examples_prefix = 'make_examples_somatic'
+    pangenome_kwargs = {}
+    if _SAMPLE_NAME_TUMOR.value:
+      pangenome_kwargs['sample_name_tumor'] = _SAMPLE_NAME_TUMOR.value
+    if _SAMPLE_NAME_NORMAL.value:
+      pangenome_kwargs['sample_name_normal'] = _SAMPLE_NAME_NORMAL.value
+  elif _PANGENOME.value:
+    # Pangenome-aware oracle inference path.
+    examples_prefix = 'make_examples_pangenome'
+    pangenome_kwargs = dict(
+        pangenome=_PANGENOME.value,
+        sample_name_reads=_SAMPLE_NAME.value,
+    )
+    # Construct the GBZ-base SQLite database from a .gbz pangenome if the
+    # target database file does not already exist on disk.
+    if _PANGENOME.value.endswith('.gbz'):
+      db_path = _GBZ_BASE_DB.value or _PANGENOME.value
+      if not db_path.endswith('.db'):
+        db_path = f'{db_path}.db'
+      # If the directory is read-only, make_examples builds the .db in a temp
+      # dir.
+      db_dir = os.path.dirname(os.path.abspath(db_path))
+      if not os.path.exists(db_path) and os.access(db_dir, os.W_OK):
+        commands.append(
+            construct_gbz_base_db_command(gbz=_PANGENOME.value, db_path=db_path)
+        )
+  else:
+    # Standard oracle inference path.
+    examples_prefix = 'make_examples'
+    pangenome_kwargs = dict(
+        sample_name=_SAMPLE_NAME.value,
+    )
+
   examples = os.path.join(
       intermediate_results_dir,
-      'make_examples.tfrecord@{}.gz'.format(_NUM_SHARDS.value),
+      '{}.tfrecord@{}.gz'.format(examples_prefix, _NUM_SHARDS.value),
   )
   commands.append(
       make_examples_command(
-          ref=_REF.value,
+          ref=_REF.value,  # pyrefly: ignore[bad-argument-type]
           reads=_READS.value,
+          reads_tumor=_READS_TUMOR.value,
+          reads_normal=_READS_NORMAL.value,
           examples=examples,
-          labeler_algorithm=_LABELER_ALGORITHM.value,
+          labeler_algorithm=_LABELER_ALGORITHM.value,  # pyrefly: ignore[bad-argument-type]
           extra_args=_MAKE_EXAMPLES_EXTRA_ARGS.value,
-          # kwargs:
           truth_variants=_TRUTH_VARIANTS.value,
           confident_regions=_CONFIDENT_REGIONS.value,
           regions=_REGIONS.value,
-          sample_name=_SAMPLE_NAME.value,
           haploid_contigs=_HAPLOID_CONTIGS.value,
           par_regions_bed=_PAR_REGIONS.value,
+          **pangenome_kwargs,
       )
   )
 
   # labeled_examples_to_vcf
   commands.append(
       labeled_examples_to_vcf_command(
-          ref=_REF.value,
+          ref=_REF.value,  # pyrefly: ignore[bad-argument-type]
           examples=examples,
-          outfile=_OUTPUT_VCF.value,
-          sample_name=_SAMPLE_NAME.value,
+          outfile=_OUTPUT_VCF.value,  # pyrefly: ignore[bad-argument-type]
+          sample_name=_SAMPLE_NAME_TUMOR.value  # pyrefly: ignore[bad-argument-type]
+          if is_somatic
+          else _SAMPLE_NAME.value,  # pyrefly: ignore[bad-argument-type]
       )
   )
 
@@ -432,14 +698,20 @@ def main(_):
     print('DeepVariant version {}'.format(DEEP_VARIANT_VERSION))
     return
 
-  for flag_key in [
+  required_flags = [
       'model_type',
       'ref',
-      'reads',
       'output_vcf',
       'truth_variants',
       'confident_regions',
-  ]:
+  ]
+  is_somatic = _READS_TUMOR.value is not None
+  if is_somatic:
+    required_flags.append('reads_tumor')
+  else:
+    required_flags.append('reads')
+
+  for flag_key in required_flags:
     if FLAGS.get_flag_value(flag_key, None) is None:
       sys.stderr.write('--{} is required.\n'.format(flag_key))
       sys.stderr.write('Pass --helpshort or --helpfull to see help on flags.\n')
@@ -474,7 +746,7 @@ def main(_):
           universal_newlines=True,
           env=env,
       ) as proc:
-        for line in proc.stdout:
+        for line in proc.stdout:  # pyrefly: ignore[not-iterable]
           print(line, end='')
           if fp is not None:
             print(line, end='', file=fp)

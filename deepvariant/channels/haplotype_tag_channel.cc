@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/log/log.h"
 
@@ -54,11 +55,10 @@ HaplotypeTagChannel::HaplotypeTagChannel(
 void HaplotypeTagChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!haplotype_tag_color_.has_value()) {
-    const int hp_value =
-        GetHPValueForHPChannel(read, options_.hp_tag_for_assembly_polishing());
+    const int hp_value = GetHPValueForHPChannel(read);
     haplotype_tag_color_ =
         std::optional<unsigned char>{ScaleColor(hp_value, 2)};
   }
@@ -71,13 +71,12 @@ void HaplotypeTagChannel::FillRefBase(std::vector<unsigned char>& ref_data,
   ref_data[col] = ScaleColor(0, 2);
 }
 
-int HaplotypeTagChannel::GetHPValueForHPChannel(
-    const Read& read, int hp_tag_for_assembly_polishing) {
+int HaplotypeTagChannel::GetHPValueForHPChannel(const Read& read) {
   // HP values are added to reads by DeepVariant (direct phasing).
-  if (!read.info().contains("HP")) {
+  if (read.info.count("HP") == 0) {
     return 0;
   }
-  const auto& hp_values = read.info().at("HP").values();
+  const auto& hp_values = read.info.at("HP");
   if (hp_values.empty()) {
     return 0;
   }
@@ -85,18 +84,7 @@ int HaplotypeTagChannel::GetHPValueForHPChannel(
     LOG(WARNING) << "Unexpected: Read contains more than one HP tag. Return 0";
     return 0;
   }
-  int hp_value = hp_values[0].int_value();
-  // If hp_tag_for_assembly_polishing is set to 2, this is a special case
-  // assembly polishing:
-  // If we're calling HP=2, when displayed with `--channel_list=haplotype`,
-  // we want to swap the color of reads with HP=2 and HP=1.
-  if (hp_tag_for_assembly_polishing == 2) {
-    if (hp_value == 1) return 2;
-    if (hp_value == 2) return 1;
-  }
-
-  // Otherwise, keep the default behavior.
-  return hp_value;
+  return hp_values[0].int_value;
 }
 
 // Scales an input value to pixel range 0-254.

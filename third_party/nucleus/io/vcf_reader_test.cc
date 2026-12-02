@@ -42,12 +42,13 @@
 #include <gmock/gmock-more-matchers.h>
 
 #include "tensorflow/core/platform/test.h"
+#include "third_party/nucleus/core/status_matchers.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/protos/struct.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/testing/protocol-buffer-matchers.h"
 #include "third_party/nucleus/testing/test_utils.h"
 #include "third_party/nucleus/util/utils.h"
-#include "third_party/nucleus/core/status_matchers.h"
 #include "google/protobuf/map.h"
 #include "google/protobuf/repeated_field.h"
 
@@ -63,8 +64,6 @@ using ::testing::SizeIs;
 using nucleus::genomics::v1::Variant;
 using nucleus::proto::IgnoringFieldPaths;
 
-// These files are made using the Verily converter.  See:
-//  g3doc/learning/genomics/g3doc/variant-encoding.md
 constexpr char kVcfSamplesFilename[] = "test_samples.vcf";
 constexpr char kVcfIndexSamplesFilename[] = "test_samples.vcf.gz";
 constexpr char kVcfSamplesGoldenFilename[] = "test_samples.vcf.golden.tfrecord";
@@ -459,6 +458,17 @@ TEST_F(VcfWithSamplesReaderTest, WholeChromosomeQueries) {
   EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr3", 0, CHR3_SIZE))),
               SizeIs(6));
   EXPECT_THAT(as_vector(reader_->Query(MakeRange("chrX", 0, CHRX_SIZE))),
+              SizeIs(2));
+}
+
+TEST_F(VcfWithSamplesReaderTest, RangeStructQueries) {
+  EXPECT_THAT(as_vector(reader_->Query(RangeStruct("chr1", 0, CHR1_SIZE))),
+              SizeIs(711));
+  EXPECT_THAT(as_vector(reader_->Query(RangeStruct("chr2", 0, CHR2_SIZE))),
+              SizeIs(34));
+  EXPECT_THAT(as_vector(reader_->Query(RangeStruct("chr3", 0, CHR3_SIZE))),
+              SizeIs(6));
+  EXPECT_THAT(as_vector(reader_->Query(RangeStruct("chrX", 0, CHRX_SIZE))),
               SizeIs(2));
 }
 

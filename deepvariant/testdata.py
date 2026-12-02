@@ -63,7 +63,6 @@ NOCHR20_BAM = None
 CHR20_CRAM = None
 CHR20_PACBIO_BAM = None
 GOLDEN_TRAINING_EXAMPLES = None
-GOLDEN_TRAINING_EXAMPLES_BAGZ = None
 GOLDEN_CALLING_CANDIDATES = None
 GOLDEN_CANDIDATE_POSITIONS = None
 GOLDEN_CALLING_EXAMPLES = None
@@ -71,20 +70,25 @@ GOLDEN_CALLING_EXAMPLES_SHARDED = None
 GOLDEN_CALLING_EXAMPLES_WITH_FLAGS = None
 GOLDEN_CALLING_EMPTY_EXAMPLES = None
 GOLDEN_PACBIO_EXAMPLES = None
+GOLDEN_PACBIO_READ_PHASING = None
 CONFIDENT_REGIONS_BED = None
 TRUTH_VARIANTS_VCF = None
 TRUTH_VARIANTS_VCF_WITH_TYPES = None
 GOLDEN_POSTPROCESS_INPUT = None
 GOLDEN_POSTPROCESS_INPUT_SHARDED = None
 GOLDEN_POSTPROCESS_INPUT_EMPTY = None
+GOLDEN_POSTPROCESS_INPUT_PACBIO = None
 GOLDEN_POSTPROCESS_OUTPUT = None
 GOLDEN_POSTPROCESS_OUTPUT_PASS_ONLY = None
 GOLDEN_POSTPROCESS_OUTPUT_COMPRESSED = None
 GOLDEN_POSTPROCESS_OUTPUT_HAPLOID = None
 GOLDEN_POSTPROCESS_OUTPUT_SMALL_MODEL = None
 GOLDEN_POSTPROCESS_OUTPUT_EMPTY = None
+GOLDEN_POSTPROCESS_OUTPUT_PACBIO = None
 GOLDEN_POSTPROCESS_GVCF_INPUT = None
+GOLDEN_POSTPROCESS_PACBIO_GVCF_INPUT = None
 GOLDEN_POSTPROCESS_GVCF_OUTPUT = None
+GOLDEN_POSTPROCESS_PACBIO_GVCF_OUTPUT = None
 GOLDEN_POSTPROCESS_GVCF_OUTPUT_COMPRESSED = None
 GOLDEN_POSTPROCESS_GVCF_OUTPUT_HAPLOID = None
 GOLDEN_MAKE_EXAMPLES_RUN_INFO = None
@@ -122,7 +126,6 @@ GRCH38_CHR20_AND_21_BAM = None
 GOLDEN_ALLELE_FREQUENCY_EXAMPLES = None
 
 
-
 def init():
   """Initialize global variables from flag values."""
   global CHR20_FASTA
@@ -133,7 +136,6 @@ def init():
   global CHR20_CRAM
   global CHR20_PACBIO_BAM
   global GOLDEN_TRAINING_EXAMPLES
-  global GOLDEN_TRAINING_EXAMPLES_BAGZ
   global GOLDEN_CALLING_CANDIDATES
   global GOLDEN_CANDIDATE_POSITIONS
   global GOLDEN_CALLING_EXAMPLES
@@ -141,20 +143,25 @@ def init():
   global GOLDEN_CALLING_EXAMPLES_WITH_FLAGS
   global GOLDEN_CALLING_EMPTY_EXAMPLES
   global GOLDEN_PACBIO_EXAMPLES
+  global GOLDEN_PACBIO_READ_PHASING
   global CONFIDENT_REGIONS_BED
   global TRUTH_VARIANTS_VCF
   global TRUTH_VARIANTS_VCF_WITH_TYPES
   global GOLDEN_POSTPROCESS_INPUT
   global GOLDEN_POSTPROCESS_INPUT_SHARDED
   global GOLDEN_POSTPROCESS_INPUT_EMPTY
+  global GOLDEN_POSTPROCESS_INPUT_PACBIO
   global GOLDEN_POSTPROCESS_OUTPUT
   global GOLDEN_POSTPROCESS_OUTPUT_PASS_ONLY
   global GOLDEN_POSTPROCESS_OUTPUT_COMPRESSED
   global GOLDEN_POSTPROCESS_OUTPUT_HAPLOID
   global GOLDEN_POSTPROCESS_OUTPUT_SMALL_MODEL
   global GOLDEN_POSTPROCESS_OUTPUT_EMPTY
+  global GOLDEN_POSTPROCESS_OUTPUT_PACBIO
   global GOLDEN_POSTPROCESS_GVCF_INPUT
+  global GOLDEN_POSTPROCESS_PACBIO_GVCF_INPUT
   global GOLDEN_POSTPROCESS_GVCF_OUTPUT
+  global GOLDEN_POSTPROCESS_PACBIO_GVCF_OUTPUT
   global GOLDEN_POSTPROCESS_GVCF_OUTPUT_COMPRESSED
   global GOLDEN_POSTPROCESS_GVCF_OUTPUT_HAPLOID
   global GOLDEN_MAKE_EXAMPLES_RUN_INFO
@@ -212,9 +219,6 @@ def init():
   GOLDEN_TRAINING_EXAMPLES = deepvariant_testdata(
       'golden.training_examples.tfrecord.gz'
   )
-  GOLDEN_TRAINING_EXAMPLES_BAGZ = deepvariant_testdata(
-      'bagz/golden.training_examples@3.bagz'
-  )
   GOLDEN_CALLING_CANDIDATES = deepvariant_testdata(
       'golden.calling_examples.tfrecord.gz'
   )
@@ -234,7 +238,10 @@ def init():
       'golden.calling_examples_empty.tfrecord.gz'
   )
   GOLDEN_PACBIO_EXAMPLES = deepvariant_testdata(
-      'golden.pacbio_examples.tfrecord.gz'
+      'golden.pacbio_examples@3.tfrecord.gz'
+  )
+  GOLDEN_PACBIO_READ_PHASING = deepvariant_testdata(
+      'golden.pacbio_read_phasing@3.tsv'
   )
   CONFIDENT_REGIONS_BED = deepvariant_testdata(
       'input/test_nist.b37_chr20_100kbp_at_10mb.bed'
@@ -254,6 +261,9 @@ def init():
   GOLDEN_POSTPROCESS_INPUT_EMPTY = deepvariant_testdata(
       'golden.postprocess_empty_input.tfrecord.gz'
   )
+  GOLDEN_POSTPROCESS_INPUT_PACBIO = deepvariant_testdata(
+      'golden.postprocess_pacbio_input.tfrecord.gz'
+  )
   GOLDEN_POSTPROCESS_OUTPUT = deepvariant_testdata(
       'golden.postprocess_single_site_output.vcf'
   )
@@ -272,11 +282,20 @@ def init():
   GOLDEN_POSTPROCESS_OUTPUT_EMPTY = deepvariant_testdata(
       'golden.postprocess_empty_output.vcf.gz'
   )
+  GOLDEN_POSTPROCESS_OUTPUT_PACBIO = deepvariant_testdata(
+      'golden.postprocess_single_site_output_pacbio.vcf.gz'
+  )
   GOLDEN_POSTPROCESS_GVCF_INPUT = deepvariant_testdata(
       'golden.postprocess_gvcf_input.tfrecord.gz'
   )
+  GOLDEN_POSTPROCESS_PACBIO_GVCF_INPUT = deepvariant_testdata(
+      'golden.postprocess_pacbio_gvcf_input@3.tfrecord.gz'
+  )
   GOLDEN_POSTPROCESS_GVCF_OUTPUT = deepvariant_testdata(
       'golden.postprocess_gvcf_output.g.vcf'
+  )
+  GOLDEN_POSTPROCESS_PACBIO_GVCF_OUTPUT = deepvariant_testdata(
+      'golden.postprocess_gvcf_output_pacbio.g.vcf'
   )
   GOLDEN_POSTPROCESS_GVCF_OUTPUT_HAPLOID = deepvariant_testdata(
       'golden.haploid_chr20.postprocess_gvcf_output.g.vcf'

@@ -37,6 +37,7 @@
 
 #include "deepvariant/channels/channel.h"
 #include "deepvariant/channels/channel_utils.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
@@ -53,7 +54,7 @@ InterHomopolymerInsertionQualityChannel::
 void InterHomopolymerInsertionQualityChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!inter_homopolymer_insertion_quality_vector_.has_value()) {
     inter_homopolymer_insertion_quality_vector_ = GetT0QualityValues(read);
@@ -85,12 +86,12 @@ std::vector<std::uint8_t> InterHomopolymerInsertionQualityChannel::GetT0Values(
 
   Return - t0 values as Q-scores
   */
-  std::vector<std::uint8_t> int_t0s(read.aligned_sequence().size(), 0);
-  if (!read.info().contains("t0")) {
+  std::vector<std::uint8_t> int_t0s(read.aligned_sequence.size(), 0);
+  if (read.info.count("t0") == 0) {
     // Return zero vector if t0 tag is not present.
     return int_t0s;
   }
-  const auto& t0_values = read.info().at("t0").values();
+  const auto& t0_values = read.info.at("t0");
   if (t0_values.empty()) {
     return int_t0s;
   }
@@ -98,7 +99,7 @@ std::vector<std::uint8_t> InterHomopolymerInsertionQualityChannel::GetT0Values(
     LOG(WARNING) << "Read contains more than one t0 tag.";
   }
 
-  const absl::string_view t0 = t0_values[0].string_value();
+  const absl::string_view t0 = t0_values[0].string_value;
 
   if (t0.empty()) {
     return int_t0s;
@@ -114,11 +115,15 @@ std::vector<std::uint8_t> InterHomopolymerInsertionQualityChannel::GetT0Values(
 std::vector<std::uint8_t>
 InterHomopolymerInsertionQualityChannel::GetT0QualityValues(const Read& read) {
   // Get T0 values and convert them to color values
+  // T0 values represent non-homopolymer insertion probabilities and should use
+  // the same base-quality cap as other homopolymer quality channels.
+  const int quality_cap = options_.base_quality_cap();
   auto t0_values = GetT0Values(read);
   std::vector<std::uint8_t> t0_quality_colors(t0_values.size());
 
   for (int i = 0; i < t0_values.size(); i++) {
-    t0_quality_colors[i] = channels::internal::BaseQualityColor(t0_values[i]);
+    t0_quality_colors[i] =
+        channels::internal::BaseQualityColor(t0_values[i], quality_cap);
   }
 
   return t0_quality_colors;

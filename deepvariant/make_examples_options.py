@@ -68,6 +68,16 @@ _RUN_INFO_FILE_EXTENSION = '.run_info.pbtxt'
 # across a variety of distributed filesystems!
 _DEFAULT_HTS_BLOCK_SIZE = 128 * (1024 * 1024)
 
+# Pileup channels that depend on base quality scores. These are automatically
+# removed when --strip_base_quality_scores is set. The json file will also be
+# saved without the removed channels.
+_QUALITY_DEPENDENT_CHANNELS = frozenset({
+    'base_quality',
+    'avg_base_quality',
+    'homopolymer_insertion_quality',
+    'homopolymer_deletion_quality',
+})
+
 _REF = flags.DEFINE_string(
     'ref',
     None,
@@ -90,7 +100,10 @@ _USE_REF_FOR_CRAM = flags.DEFINE_bool(
 _EXAMPLES = flags.DEFINE_string(
     'examples',
     None,
-    'Required. Path to write tf.Example protos in TFRecord format.',
+    (
+        'Path to write tf.Example protos in TFRecord format. '
+        'Required unless --candidates_tsv is specified.'
+    ),
 )
 _CHECKPOINT = flags.DEFINE_string(
     'checkpoint',
@@ -110,6 +123,12 @@ _CANDIDATES = flags.DEFINE_string(
     'candidates',
     '',
     'Candidate DeepVariantCalls in tfrecord format. For DEBUGGING.',
+)
+_CANDIDATES_TSV = flags.DEFINE_string(
+    'candidates_tsv',
+    None,
+    'Optional. Path to write candidate variants and labels as a TSV file. '
+    'If set, candidate variants are written directly to this file.',
 )
 _MODE = flags.DEFINE_string(
     'mode',
@@ -185,6 +204,14 @@ _CONFIDENT_REGIONS = flags.DEFINE_string(
         'Regions that we are confident are hom-ref or a variant in BED format.'
         ' In BED or other equivalent format, sorted or unsorted. Contig names'
         ' must match those of the reference genome.'
+    ),
+)
+_INTERSECT_CALLING_REGIONS_WITH_CONFIDENT_REGIONS = flags.DEFINE_bool(
+    'intersect_calling_regions_with_confident_regions',
+    None,
+    (
+        'If true, filter partition regions by confident regions. When unset'
+        ' (None), defaults to True in training mode and False in calling mode.'
     ),
 )
 _TRUTH_VARIANTS = flags.DEFINE_string(
@@ -353,6 +380,15 @@ _VSC_MIN_FRACTION_MULTIPLIER = flags.DEFINE_float(
         ' sample in multi-sample calling.'
     ),
 )
+VSC_REQUIRE_NON_TARGET_ALLELE_FOR_MULTIPLIER = flags.DEFINE_bool(
+    'vsc_require_non_target_allele_for_multiplier',
+    False,
+    (
+        'If True, only apply vsc_min_fraction_multiplier candidate rescue when'
+        ' at least one non-target sample (e.g., pangenome haplotype) also'
+        ' carries the candidate allele.'
+    ),
+)
 _VSC_MAX_FRACTION_INDELS_FOR_NON_TARGET_SAMPLE = flags.DEFINE_float(
     'vsc_max_fraction_indels_for_non_target_sample',
     0.0,
@@ -378,9 +414,19 @@ _DOWNSAMPLE_CLASSES = flags.DEFINE_list(
     (
         'If set, downsample training examples for each specified class. '
         'For example, if set to 0.5,0.5,1.0 then class 0 and 1 will be '
-        'downsampled to 50% of the original number of examples, and class 3 '
+        'downsampled to 50% of the original number of examples, and class 2 '
         'will be left unchanged. This flag is only used in training mode.'
     ),
+)
+
+# Default produced with 'od -vAn -N4 -tu4 < /dev/urandom'.
+_RANDOM_SEED = flags.DEFINE_integer(
+    'random_seed',
+    609314161,
+    'Seed for MakeExamplesOptions.random_seed (read downsampling, partition'
+    ' reservoir sampling, and downsample_classes).',
+    lower_bound=0,
+    upper_bound=2**32 - 1,
 )
 
 _TRAINING_RANDOM_EMIT_REF_SITES = flags.DEFINE_float(
@@ -419,6 +465,47 @@ _CUSTOMIZED_CLASSES_LABELER_INFO_FIELD_NAME = flags.DEFINE_string(
         ' customized_classes_labeler.'
     ),
 )
+_CUSTOMIZED_CLASSES_LABELER_MAX_INSERTION_SIZE = flags.DEFINE_integer(
+    'customized_classes_labeler_max_insertion_size',
+    None,
+    (
+        'Maximum insertion size (in bp) for candidate variants to be labeled.'
+        ' Candidate insertions exceeding this threshold that do not match a'
+        ' truth variant will be marked unconfident (is_confident=False) to'
+        ' avoid generating false negative REF examples when truth sets have an'
+        ' indel size cap.'
+    ),
+)
+_CUSTOMIZED_CLASSES_LABELER_MAX_DELETION_SIZE = flags.DEFINE_integer(
+    'customized_classes_labeler_max_deletion_size',
+    None,
+    (
+        'Maximum deletion size (in bp) for candidate variants to be labeled.'
+        ' Candidate deletions exceeding this threshold that do not match a'
+        ' truth variant will be marked unconfident (is_confident=False) to'
+        ' avoid generating false negative REF examples when truth sets have an'
+        ' indel size cap.'
+    ),
+)
+_CUSTOMIZED_CLASSES_LABELER_FILTER_UNMATCHED_INDELS_ONLY = flags.DEFINE_bool(
+    'customized_classes_labeler_filter_unmatched_indels_only',
+    True,
+    (
+        'If True, only filter candidate indels exceeding max size that do not'
+        ' match a truth variant. If False, filter all candidate indels'
+        ' exceeding max size regardless of truth match.'
+    ),
+)
+_HAPLOTYPE_LABELER_USE_PHASING = flags.DEFINE_bool(
+    'haplotype_labeler_use_phasing',
+    False,
+    (
+        'Only used with --labeler_algorithm=haplotype_labeler. If True, the'
+        ' labeler builds truth haplotypes only in ways that agree with phased'
+        ' truth genotypes, breaking ties between candidate labelings that spell'
+        ' the same haplotypes in repeats.'
+    ),
+)
 _LOGGING_EVERY_N_CANDIDATES = flags.DEFINE_integer(
     'logging_every_n_candidates',
     2000,
@@ -442,7 +529,7 @@ _KEEP_SECONDARY_ALIGNMENTS = flags.DEFINE_bool(
 )
 
 _AUX_FIELD_CHANNEL_DESCRIPTION = """
-    HP is parsed if --phase_reads=False and --sort_by_haplotypes, --reverse_haplotypes, or --hp_tag_for_assembly_polishing are set.
+    HP is parsed if --phase_reads=False and --sort_by_haplotypes, --reverse_haplotypes, or --random_reverse_haplotypes are set.
     HP is parsed if --phase_reads=False and the 'haplotype' channel is requested.
     HP is parsed if --output_phasing_error_stats is set.
     OQ is parsed if --use_original_quality_scores is set.
@@ -468,6 +555,17 @@ _USE_ORIGINAL_QUALITY_SCORES = flags.DEFINE_bool(
     'use_original_quality_scores',
     False,
     'If True, base quality scores are read from OQ tag.',
+)
+_STRIP_BASE_QUALITY_SCORES = flags.DEFINE_bool(
+    'strip_base_quality_scores',
+    False,
+    'If True, base quality scores are replaced with zeros at read time,'
+    ' simulating BAMs/CRAMs where QUAL is set to "*". All quality-based'
+    ' filtering thresholds (min_base_quality, dbg_min_base_quality,'
+    ' ws_min_base_quality, low_vaf_max_base_quality) are automatically set'
+    ' to 0, and quality-dependent pileup channels (base_quality,'
+    ' avg_base_quality, etc.) are removed. Cannot be used'
+    ' together with --min_base_quality or --use_original_quality_scores.',
 )
 _SELECT_VARIANT_TYPES = flags.DEFINE_string(
     'select_variant_types',
@@ -502,13 +600,12 @@ _REVERSE_HAPLOTYPES = flags.DEFINE_bool(
     False,
     'If True, reads are sorted by haplotypes in reverse order.',
 )
-_HP_TAG_FOR_ASSEMBLY_POLISHING = flags.DEFINE_integer(
-    'hp_tag_for_assembly_polishing',
-    0,
-    (
-        'If set to > 0, reads with this HP tag will be sorted on top. '
-        'sort_by_haplotypes has to be set to True for this to work.'
-    ),
+_RANDOM_REVERSE_HAPLOTYPES = flags.DEFINE_bool(
+    'random_reverse_haplotypes',
+    False,
+    'If True, reads have their haplotype phase (1 and 2) randomly reversed per '
+    'region with 50% probability (deterministic based on --random_seed). '
+    'Cannot be set together with --reverse_haplotypes.',
 )
 _SORT_BY_ALT_ALLELE_SUPPORT = flags.DEFINE_boolean(
     'sort_by_alt_allele_support',
@@ -517,6 +614,19 @@ _SORT_BY_ALT_ALLELE_SUPPORT = flags.DEFINE_boolean(
     'alternate allele they support (from the variant call), then by '
     'haplotype, then by position. Reads supporting reference or unlisted '
     'alts will appear after reads supporting listed alts.',
+)
+_PER_SAMPLE_OVERRIDES = flags.DEFINE_string(
+    'per_sample_overrides',
+    None,
+    'Comma-separated list of per-sample flag overrides in the format '
+    '"flag_name:sample_role". Each entry enables a boolean flag only for the '
+    'sample with the specified role. For example, '
+    '"sort_by_alt_allele_support:pangenome" enables sort_by_alt_allele_support '
+    'only for the pangenome sample. Available roles depend on the binary '
+    '(e.g., "reads"/"pangenome" for pangenome-aware DeepVariant, '
+    '"tumor"/"normal" for DeepSomatic, "child"/"parent1"/"parent2" for '
+    'DeepTrio). The global flag (e.g., --sort_by_alt_allele_support) still '
+    'works and enables the feature for all samples.',
 )
 _ADD_HP_CHANNEL = flags.DEFINE_bool(
     'add_hp_channel',
@@ -726,11 +836,6 @@ _DISCARD_NON_DNA_REGIONS = flags.DEFINE_bool(
     ),
 )
 
-_OUTPUT_SITELIST = flags.DEFINE_bool(
-    'output_sitelist',
-    False,
-    'If True, output a list of sites present in examples output.',
-)
 
 _DENOVO_REGIONS = flags.DEFINE_string(
     'denovo_regions',
@@ -745,6 +850,15 @@ _DETERMINISTIC_SERIALIZATION = flags.DEFINE_bool(
     'run with SerializeToString(deterministic=True). This is useful for '
     'creating deterministic testdata.',
 )
+_SHUFFLE_TRAINING_REGIONS = flags.DEFINE_bool(
+    'shuffle_training_regions',
+    False,
+    'If True, in training mode with round-robin sampling (--examples name'
+    ' contains "tfrecord"), process each task\'s regions in a random order'
+    ' that is reproducible for the same inputs and flags (seeded by'
+    ' --random_seed and --task) instead of genomic order. Per-region outputs'
+    ' such as --gvcf and --candidates follow the same unsorted order.',
+)
 _WRITE_SMALL_MODEL_EXAMPLES = flags.DEFINE_bool(
     'write_small_model_examples',
     False,
@@ -755,6 +869,15 @@ _SKIP_PILEUP_IMAGE_GENERATION = flags.DEFINE_bool(
     False,
     'If True, skips generating pile up images. Should be set only if'
     ' write_small_model_examples is true.',
+)
+_SKIP_IMAGE_DATA_FOR_ORACLE_ANALYSIS = flags.DEFINE_bool(
+    'skip_image_data_for_oracle_analysis',
+    False,
+    'If True, write examples with an empty image, skipping pileup image'
+    ' generation. Only variant/encoded and label will be populated.'
+    ' This is specifically for oracle inference analysis with'
+    ' labeled_examples_to_vcf. Not intended for standard variant calling'
+    ' or model training.',
 )
 _CALL_SMALL_MODEL_EXAMPLES = flags.DEFINE_bool(
     'call_small_model_examples',
@@ -797,22 +920,6 @@ _SMALL_MODEL_VAF_CONTEXT_WINDOW_SIZE = flags.DEFINE_integer(
     51,
     'Sets the window size used by small model to produce context VAF allele'
     ' counts. ',
-)
-_STREAM_EXAMPLES = flags.DEFINE_bool(
-    'stream_examples',
-    False,
-    'If True, stream examples to shared memory buffer.',
-)
-_SHM_PREFIX = flags.DEFINE_string(
-    'shm_prefix',
-    '',
-    'shared memory files prefix.',
-)
-
-_SHM_BUFFER_SIZE = flags.DEFINE_integer(
-    'shm_buffer_size',
-    10485760,
-    'shared memory files buffer size.',
 )
 
 _EXCLUDE_VARIANTS_VCF_FILENAME = flags.DEFINE_string(
@@ -892,6 +999,12 @@ _ASSIGN_PHASE_FROM_NORMAL = flags.DEFINE_bool(
     'If True, in a DeepSomatic run, use phase information from the normal '
     'sample to assign phase to the tumor sample.',
 )
+_ASSIGN_PHASE_FROM_PANGENOME = flags.DEFINE_bool(
+    'assign_phase_from_pangenome',
+    False,
+    'If True, in a Pangenome run, use phase information from the pangenome '
+    'sample to assign phase to the reads.',
+)
 _VSC_MIN_INDEL_FRACTION_FOR_SMALL_INDELS = flags.DEFINE_float(
     'vsc_min_indel_fraction_for_small_indels',
     0.0,
@@ -910,6 +1023,52 @@ _VSC_SMALL_INDEL_THRESHOLD = flags.DEFINE_integer(
     'If > 0, this flag along with vsc_min_indel_fraction_for_small_indels and '
     'vsc_min_indel_fraction_for_large_indels determines allele fraction for '
     'indels.',
+)
+
+# Split insertion/deletion threshold flags.
+_VSC_MIN_FRACTION_FOR_SMALL_INSERTIONS = flags.DEFINE_float(
+    'vsc_min_fraction_for_small_insertions',
+    0.0,
+    'If > 0, along with vsc_min_fraction_for_large_insertions and '
+    'vsc_small_insertion_threshold, determines allele fraction for insertions '
+    'independently from deletions. Overrides the unified indel flags for '
+    'insertions.',
+)
+_VSC_MIN_FRACTION_FOR_LARGE_INSERTIONS = flags.DEFINE_float(
+    'vsc_min_fraction_for_large_insertions',
+    0.0,
+    'If > 0, along with vsc_min_fraction_for_small_insertions and '
+    'vsc_small_insertion_threshold, determines allele fraction for large '
+    'insertions.',
+)
+_VSC_SMALL_INSERTION_THRESHOLD = flags.DEFINE_integer(
+    'vsc_small_insertion_threshold',
+    0,
+    'If > 0, along with vsc_min_fraction_for_small_insertions and '
+    'vsc_min_fraction_for_large_insertions, determines size cutoff for '
+    'insertion allele fraction.',
+)
+_VSC_MIN_FRACTION_FOR_SMALL_DELETIONS = flags.DEFINE_float(
+    'vsc_min_fraction_for_small_deletions',
+    0.0,
+    'If > 0, along with vsc_min_fraction_for_large_deletions and '
+    'vsc_small_deletion_threshold, determines allele fraction for deletions '
+    'independently from insertions. Overrides the unified indel flags for '
+    'deletions.',
+)
+_VSC_MIN_FRACTION_FOR_LARGE_DELETIONS = flags.DEFINE_float(
+    'vsc_min_fraction_for_large_deletions',
+    0.0,
+    'If > 0, along with vsc_min_fraction_for_small_deletions and '
+    'vsc_small_deletion_threshold, determines allele fraction for large '
+    'deletions.',
+)
+_VSC_SMALL_DELETION_THRESHOLD = flags.DEFINE_integer(
+    'vsc_small_deletion_threshold',
+    0,
+    'If > 0, along with vsc_min_fraction_for_small_deletions and '
+    'vsc_min_fraction_for_large_deletions, determines size cutoff for '
+    'deletion allele fraction.',
 )
 
 _USE_REJECTED_ALLELES = flags.DEFINE_bool(
@@ -946,6 +1105,210 @@ _LOW_VAF_MAX_MAPPING_QUALITY = flags.DEFINE_integer(
 )
 
 
+# Allowlist of flag names that can be used with --per_sample_overrides.
+# This mechanism is for *user-tunable* runtime overrides -- options that a
+# user may want to enable for specific samples via the CLI. This is distinct
+# from *structural* per-sample defaults (e.g. skip_output_generation,
+# skip_phasing, channels_enum_to_blank) that are hardcoded in each binary's
+# sample setup function (e.g. reads_and_pangenome_samples_from_flags,
+# tumor_normal_samples_from_flags) because they define invariant behavior
+# for that binary mode and should not be user-configurable.
+#
+# Each flag in this set must have a corresponding field on SampleOptions
+# AND C++ code wired to read the per-sample field. Adding a new entry
+# requires: (1) a SampleOptions proto field, (2) C++ logic to check the
+# per-sample field alongside the global one, (3) an entry here.
+SUPPORTED_PER_SAMPLE_OVERRIDES = frozenset({
+    'sort_by_alt_allele_support',
+})
+
+
+_UNIFORM_DOWNSAMPLE_PATTERN = re.compile(
+    r'^[Uu]\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)$'
+)
+
+
+def parse_downsample_fraction(
+    value: float | int | str | None,
+) -> tuple[float, float, float]:
+  """Parses a downsample fraction specification into proto field values.
+
+  Accepts either a scalar float in [0.0, 1.0] (where 0.0 means no downsampling)
+  or a uniform distribution string 'U(min, max)' with 0.0 < min <= max <= 1.0.
+  Note: U(p, p) uses the per-region Python sampler, not C++ FractionalSampler.
+
+  Args:
+    value: A float, int, string (e.g. '0.5' or 'U(0.5, 1.0)'), or None.
+
+  Returns:
+    A tuple of (downsample_fraction, downsample_fraction_min,
+    downsample_fraction_max).
+
+  Raises:
+    ValueError: If value cannot be parsed or bounds are outside valid ranges.
+  """
+  if value is None or (isinstance(value, str) and not value):
+    return NO_DOWNSAMPLING, 0.0, 0.0
+  if isinstance(value, bool):
+    raise ValueError(f'Invalid downsample_fraction value: {value!r}')
+  if isinstance(value, (int, float)):
+    frac = float(value)
+  elif isinstance(value, str):
+    stripped = value.strip()
+    match = _UNIFORM_DOWNSAMPLE_PATTERN.match(stripped)
+    if match:
+      try:
+        min_val = float(match.group(1))
+        max_val = float(match.group(2))
+      except ValueError as e:
+        raise ValueError(
+            f'Invalid uniform distribution bounds in {value!r}; '
+            'expected U(min, max) with numeric bounds.'
+        ) from e
+      if not 0.0 < min_val <= max_val <= 1.0:
+        raise ValueError(
+            f'Uniform downsample bounds in {value!r} must satisfy '
+            f'0.0 < min <= max <= 1.0, got min={min_val}, max={max_val}.'
+        )
+      return NO_DOWNSAMPLING, min_val, max_val
+    try:
+      frac = float(stripped)
+    except ValueError as e:
+      raise ValueError(
+          f'Invalid downsample_fraction {value!r}; expected a float in '
+          '(0.0, 1.0] or U(min, max).'
+      ) from e
+  else:
+    raise ValueError(f'Unsupported downsample_fraction type: {type(value)}')
+
+  if frac == NO_DOWNSAMPLING:
+    return NO_DOWNSAMPLING, 0.0, 0.0
+  if not 0.0 < frac <= 1.0:
+    raise ValueError(
+        f'downsample_fraction must be in (0.0, 1.0], got {value!r}'
+    )
+  return frac, 0.0, 0.0
+
+
+class DownsampleFractionParser(flags.ArgumentParser):  # pylint: disable=g-bare-generic
+  """Parser for downsample_fraction flags accepting float or U(min, max)."""
+
+  def parse(self, argument: float | int | str | None) -> float | str:
+    """Parses flag argument into a float or normalized 'U(min, max)' string."""
+    if argument is None or (isinstance(argument, str) and not argument):
+      return NO_DOWNSAMPLING
+    frac, min_val, max_val = parse_downsample_fraction(argument)
+    if min_val > 0.0 and max_val > 0.0:
+      return f'U({min_val:g}, {max_val:g})'
+    return frac
+
+  def flag_type(self) -> str:
+    """Returns the flag type description."""
+    return 'float or U(min, max)'
+
+
+def define_downsample_fraction_flag(
+    name: str,
+    default: float | str,
+    help_text: str,
+) -> flags.FlagHolder:  # pylint: disable=g-bare-generic
+  """Defines a flag accepting a float in (0.0, 1.0] or 'U(min, max)'."""
+  return flags.DEFINE(
+      parser=DownsampleFractionParser(),
+      name=name,
+      default=default,
+      help=help_text,
+      serializer=flags.ArgumentSerializer(),
+  )
+
+
+def apply_downsample_fraction_to_sample_options(
+    sample_options: deepvariant_pb2.SampleOptions,
+    value: float | int | str | None,
+) -> None:
+  """Populates downsample_fraction fields on SampleOptions from flag value."""
+  try:
+    frac, min_val, max_val = parse_downsample_fraction(value)
+  except ValueError as e:
+    errors.log_and_raise(str(e), errors.CommandLineError)
+    return
+  if min_val > 0.0 and max_val > 0.0:
+    sample_options.downsample_fraction = NO_DOWNSAMPLING
+    sample_options.downsample_fraction_min = min_val
+    sample_options.downsample_fraction_max = max_val
+  elif frac != NO_DOWNSAMPLING:
+    sample_options.downsample_fraction = frac
+    sample_options.downsample_fraction_min = 0.0
+    sample_options.downsample_fraction_max = 0.0
+  else:
+    sample_options.downsample_fraction = NO_DOWNSAMPLING
+    sample_options.downsample_fraction_min = 0.0
+    sample_options.downsample_fraction_max = 0.0
+
+
+def _apply_per_sample_overrides(
+    options: deepvariant_pb2.MakeExamplesOptions,
+    overrides_str: str | None,
+) -> None:
+  """Parses --per_sample_overrides and sets per-sample SampleOptions fields.
+
+  Parses a comma-separated string of 'flag_name:role' entries and sets the
+  corresponding boolean field on the SampleOptions proto for the sample
+  with the matching role. This allows enabling flags (like
+  sort_by_alt_allele_support) for specific samples only.
+
+  Args:
+    options: The MakeExamplesOptions proto with sample_options already
+      populated.
+    overrides_str: Comma-separated 'flag_name:role' entries, e.g.
+      'sort_by_alt_allele_support:pangenome'. None or empty means no overrides.
+
+  Raises:
+    errors.CommandLineError: If a role doesn't match any sample, the flag
+      name is not in SUPPORTED_PER_SAMPLE_OVERRIDES, or the format is
+      invalid.
+  """
+  if not overrides_str:
+    return
+
+  role_to_sample = {s.role: s for s in options.sample_options}
+
+  for entry in overrides_str.split(','):
+    entry = entry.strip()
+    if not entry:
+      continue
+    parts = entry.split(':')
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+      errors.log_and_raise(
+          f'Invalid per_sample_overrides format: {entry!r}. '
+          'Expected "flag_name:sample_role".',
+          errors.CommandLineError,
+      )
+    flag_name, role = parts
+
+    if flag_name not in SUPPORTED_PER_SAMPLE_OVERRIDES:
+      errors.log_and_raise(
+          f'Unsupported per-sample override flag: {flag_name!r}. '
+          f'Supported flags: {sorted(SUPPORTED_PER_SAMPLE_OVERRIDES)}',
+          errors.CommandLineError,
+      )
+
+    if role not in role_to_sample:
+      errors.log_and_raise(
+          f'Unknown sample role in per_sample_overrides: {role!r}. '
+          f'Available roles: {sorted(role_to_sample.keys())}',
+          errors.CommandLineError,
+      )
+
+    sample = role_to_sample[role]
+    setattr(sample, flag_name, True)
+    logging.info(
+        'Per-sample override: set %s=True for sample role %r',
+        flag_name,
+        role,
+    )
+
+
 def shared_flags_to_options(
     add_flags: bool,
     flags_obj: flags.FlagValues,
@@ -977,8 +1340,7 @@ def shared_flags_to_options(
 
   options = deepvariant_pb2.MakeExamplesOptions(
       exclude_contigs=exclude_contigs.EXCLUDED_HUMAN_CONTIGS,
-      # Fixed random seed produced with 'od -vAn -N4 -tu4 < /dev/urandom'.
-      random_seed=609314161,
+      random_seed=_RANDOM_SEED.value,
       calling_regions=None,  # This will be overridden later.
       read_requirements=read_reqs,
       allele_counter_options=allele_counter_options,
@@ -990,8 +1352,8 @@ def shared_flags_to_options(
       sample_options=samples_in_order,
       main_sample_index=main_sample_index,
       sample_role_to_train=sample_role_to_train,
-      output_sitelist=_OUTPUT_SITELIST.value,
       deterministic_serialization=_DETERMINISTIC_SERIALIZATION.value,
+      shuffle_training_regions=_SHUFFLE_TRAINING_REGIONS.value,
       write_small_model_examples=_WRITE_SMALL_MODEL_EXAMPLES.value,
       call_small_model_examples=_CALL_SMALL_MODEL_EXAMPLES.value,
       small_model_snp_gq_threshold=_SMALL_MODEL_SNP_GQ_THRESHOLD.value,
@@ -1006,6 +1368,7 @@ def shared_flags_to_options(
       methylation_calling_threshold=_METHYLATION_CALLING_THRESHOLD.value,
       enable_methylation_aware_phasing=_ENABLE_METHYLATION_AWARE_PHASING.value,
       assign_phase_from_normal=_ASSIGN_PHASE_FROM_NORMAL.value,
+      assign_phase_from_pangenome=_ASSIGN_PHASE_FROM_PANGENOME.value,
       filter_low_vaf_candidates=_FILTER_LOW_VAF_CANDIDATES.value,
       low_vaf_threshold=_LOW_VAF_THRESHOLD.value,
       low_vaf_max_base_quality=_LOW_VAF_MAX_BASE_QUALITY.value,
@@ -1019,6 +1382,15 @@ def shared_flags_to_options(
     options.mode = make_examples_core.parse_proto_enum_flag(
         deepvariant_pb2.MakeExamplesOptions.Mode, _MODE.value.upper()
     )
+
+    if _INTERSECT_CALLING_REGIONS_WITH_CONFIDENT_REGIONS.value is not None:
+      options.intersect_calling_regions_with_confident_regions = (
+          _INTERSECT_CALLING_REGIONS_WITH_CONFIDENT_REGIONS.value
+      )
+    else:
+      options.intersect_calling_regions_with_confident_regions = (
+          options.mode == deepvariant_pb2.MakeExamplesOptions.Mode.TRAINING
+      )
 
     options.labeler_algorithm = make_examples_core.parse_proto_enum_flag(
         deepvariant_pb2.MakeExamplesOptions.LabelerAlgorithm,
@@ -1059,7 +1431,7 @@ def shared_flags_to_options(
     if make_examples_core.in_calling_mode(options) and flags_obj.checkpoint:
       model_example_info_json = (
           make_examples_core.get_model_example_info_json_path(
-              _CHECKPOINT.value, _CHECKPOINT_JSON.value
+              _CHECKPOINT.value, _CHECKPOINT_JSON.value  # pyrefly: ignore[bad-argument-type]
           )
       )
       _, channels_enum, _ = dv_utils.get_shape_and_channels_from_json(
@@ -1108,6 +1480,31 @@ def shared_flags_to_options(
           ' `--channel_list=read_base,base_quality,mapping_quality,strand,read_supports_variant,base_differs_from_ref`.',
           errors.CommandLineError,
       )
+
+    if _STRIP_BASE_QUALITY_SCORES.value and channel_set:
+      quality_channels_present = [
+          c for c in channel_set if c in _QUALITY_DEPENDENT_CHANNELS
+      ]
+      if quality_channels_present:
+        if channels_enum is not None:
+          # Calling mode: channels are dictated by the model, so we can't
+          # remove them without breaking tensor shape. Warn instead.
+          logging.warning(
+              '--strip_base_quality_scores is set but the model requires'
+              ' quality-dependent channels: %s. These channels will be'
+              ' all-zeros.',
+              quality_channels_present,
+          )
+        else:
+          # Training / explicit --channel_list mode: remove quality channels.
+          channel_set = [
+              c for c in channel_set if c not in _QUALITY_DEPENDENT_CHANNELS
+          ]
+          logging.info(
+              '--strip_base_quality_scores: automatically removed'
+              ' quality-dependent channels: %s',
+              quality_channels_present,
+          )
 
     options.pic_options.channels[:] = channel_set
     options.pic_options.num_channels += len(channel_set)
@@ -1169,7 +1566,6 @@ def shared_flags_to_options(
     options.pic_options.alt_aligned_pileup = _ALT_ALIGNED_PILEUP.value
     options.pic_options.types_to_alt_align = _TYPES_TO_ALT_ALIGN.value
 
-
     if _ADD_SUPPORTING_OTHER_ALT_COLOR.value:
       options.pic_options.other_allele_supporting_read_alpha = 0.3
 
@@ -1189,6 +1585,7 @@ def shared_flags_to_options(
         num_shards,
         examples,
         candidates,
+        candidates_tsv,
         gvcf,
         runtime_by_region,
         read_phases_output,
@@ -1197,6 +1594,7 @@ def shared_flags_to_options(
         _TASK.value,
         _EXAMPLES.value or '',
         _CANDIDATES.value or '',
+        _CANDIDATES_TSV.value or '',
         _GVCF.value or '',
         _RUNTIME_BY_REGION.value or '',
         _OUTPUT_LOCAL_READ_PHASING.value or '',
@@ -1204,6 +1602,7 @@ def shared_flags_to_options(
     )
     options.examples_filename = examples
     options.candidates_filename = candidates
+    options.candidates_tsv = candidates_tsv
     options.gvcf_filename = gvcf
     options.include_med_dp = _INCLUDE_MED_DP.value
     options.task_id = _TASK.value
@@ -1232,6 +1631,7 @@ def shared_flags_to_options(
     options.aux_fields_to_keep[:] = aux_fields_to_keep
     logging.info('Parsing AUX Fields: %s', options.aux_fields_to_keep)
     options.use_original_quality_scores = _USE_ORIGINAL_QUALITY_SCORES.value
+    options.strip_base_quality_scores = _STRIP_BASE_QUALITY_SCORES.value
 
     if _ADD_HP_CHANNEL.value:
       errors.log_and_raise(
@@ -1240,34 +1640,26 @@ def shared_flags_to_options(
           errors.CommandLineError,
       )
 
-    if _HP_TAG_FOR_ASSEMBLY_POLISHING.value < 0:
+    if _REVERSE_HAPLOTYPES.value and _RANDOM_REVERSE_HAPLOTYPES.value:
       errors.log_and_raise(
-          '--hp_tag_for_assembly_polishing has to be set to a positive int.',
-          errors.CommandLineError,
-      )
-    if (
-        _HP_TAG_FOR_ASSEMBLY_POLISHING.value > 0
-        and not _SORT_BY_HAPLOTYPES.value
-    ):
-      errors.log_and_raise(
-          (
-              '--hp_tag_for_assembly_polishing requires --sort_by_haplotypes to'
-              ' be set '
-          ),
+          '--reverse_haplotypes and --random_reverse_haplotypes cannot both be'
+          ' set to True.',
           errors.CommandLineError,
       )
 
     options.pic_options.sort_by_haplotypes = _SORT_BY_HAPLOTYPES.value
     options.pic_options.reverse_haplotypes = _REVERSE_HAPLOTYPES.value
-    options.pic_options.hp_tag_for_assembly_polishing = (
-        _HP_TAG_FOR_ASSEMBLY_POLISHING.value
+    options.pic_options.random_reverse_haplotypes = (
+        _RANDOM_REVERSE_HAPLOTYPES.value
     )
 
     options.pic_options.sort_by_alt_allele_support = (
         _SORT_BY_ALT_ALLELE_SUPPORT.value
     )
 
-    if _WRITE_RUN_INFO.value:
+    _apply_per_sample_overrides(options, _PER_SAMPLE_OVERRIDES.value)
+
+    if _WRITE_RUN_INFO.value and examples:
       options.run_info_filename = examples + _RUN_INFO_FILE_EXTENSION
 
     options.calling_regions.extend(
@@ -1280,7 +1672,10 @@ def shared_flags_to_options(
     options.realigner_enabled = _REALIGN_READS.value
     options.max_read_length_to_realign = _MAX_READ_LENGTH_TO_REALIGN.value
     options.trim_reads_for_pileup = _TRIM_READS_FOR_PILEUP.value
-    if _ALT_ALIGNED_PILEUP.value and not options.trim_reads_for_pileup:
+    if (
+        _ALT_ALIGNED_PILEUP.value != 'none'
+        and not options.trim_reads_for_pileup
+    ):
       logging.warning(
           'Automatically setting --trim_reads_for_pileup to True '
           'because --alt_aligned_pileup is set.'
@@ -1288,7 +1683,44 @@ def shared_flags_to_options(
       options.trim_reads_for_pileup = True
 
     options.joint_realignment = _ENABLE_JOINT_REALIGNMENT.value
-    options.realigner_options.CopyFrom(realigner.realigner_config(flags_obj))
+    options.realigner_options.CopyFrom(
+        realigner.realigner_config(
+            normalize_reads=_NORMALIZE_READS.value,
+            keep_legacy_allele_counter_behavior=(
+                _KEEP_LEGACY_ALLELE_COUNTER_BEHAVIOR.value
+            ),
+            enable_strict_insertion_filter=_ENABLE_STRICT_INSERTION_FILTER.value,
+        )
+    )
+
+    # When strip_base_quality_scores is set, override all quality thresholds to
+    # 0 so that zero-filled quality scores don't cause all reads to be filtered.
+    if _STRIP_BASE_QUALITY_SCORES.value:
+      if flags_obj['min_base_quality'].present:
+        errors.log_and_raise(
+            '--strip_base_quality_scores and --min_base_quality cannot both be'
+            ' set. When quality scores are stripped, min_base_quality is'
+            ' automatically set to 0.',
+            errors.CommandLineError,
+        )
+      if _USE_ORIGINAL_QUALITY_SCORES.value:
+        errors.log_and_raise(
+            '--strip_base_quality_scores and --use_original_quality_scores'
+            ' cannot both be set. Stripping replaces all quality scores with'
+            ' zeros, making OQ tags meaningless.',
+            errors.CommandLineError,
+        )
+      logging.info(
+          '--strip_base_quality_scores: setting min_base_quality,'
+          ' dbg_min_base_quality, ws_min_base_quality, and'
+          ' low_vaf_max_base_quality to 0.'
+      )
+      options.read_requirements.min_base_quality = 0
+      options.allele_counter_options.read_requirements.min_base_quality = 0
+      options.pic_options.read_requirements.min_base_quality = 0
+      options.realigner_options.dbg_config.min_base_quality = 0
+      options.realigner_options.ws_config.min_base_quality = 0
+      options.low_vaf_max_base_quality = 0
 
     if (
         options.mode == deepvariant_pb2.MakeExamplesOptions.TRAINING
@@ -1330,22 +1762,19 @@ def shared_flags_to_options(
     options.customized_classes_labeler_info_field_name = (
         _CUSTOMIZED_CLASSES_LABELER_INFO_FIELD_NAME.value
     )
-    options.stream_examples = _STREAM_EXAMPLES.value
-    options.shm_prefix = _SHM_PREFIX.value
-    options.shm_buffer_size = _SHM_BUFFER_SIZE.value
+    if _CUSTOMIZED_CLASSES_LABELER_MAX_INSERTION_SIZE.value is not None:
+      options.customized_classes_labeler_max_insertion_size = (
+          _CUSTOMIZED_CLASSES_LABELER_MAX_INSERTION_SIZE.value
+      )
+    if _CUSTOMIZED_CLASSES_LABELER_MAX_DELETION_SIZE.value is not None:
+      options.customized_classes_labeler_max_deletion_size = (
+          _CUSTOMIZED_CLASSES_LABELER_MAX_DELETION_SIZE.value
+      )
+    options.customized_classes_labeler_filter_unmatched_indels_only = (
+        _CUSTOMIZED_CLASSES_LABELER_FILTER_UNMATCHED_INDELS_ONLY.value
+    )
+    options.haplotype_labeler_use_phasing = _HAPLOTYPE_LABELER_USE_PHASING.value
     options.output_phase_info = _OUTPUT_PHASE_INFO.value
-    if _STREAM_EXAMPLES.value:
-      if _SHM_BUFFER_SIZE.value < 200000 or _SHM_BUFFER_SIZE.value > 1073741824:
-        errors.log_and_raise(
-            '--shm_buffer_size must be between 200KB and 1GiB.',
-            errors.CommandLineError,
-        )
-      if not _SHM_PREFIX.value:
-        errors.log_and_raise(
-            '--shm_prefix must be set to non empty str'
-            'if --stream_examples is set.',
-            errors.CommandLineError,
-        )
 
   options.discard_non_dna_regions = _DISCARD_NON_DNA_REGIONS.value
 
@@ -1369,6 +1798,17 @@ def shared_flags_to_options(
           errors.CommandLineError,
       )
     options.skip_pileup_image_generation = _SKIP_PILEUP_IMAGE_GENERATION.value
+
+  if _SKIP_IMAGE_DATA_FOR_ORACLE_ANALYSIS.value:
+    if _SKIP_PILEUP_IMAGE_GENERATION.value or _WRITE_SMALL_MODEL_EXAMPLES.value:
+      errors.log_and_raise(
+          '--skip_image_data_for_oracle_analysis is not compatible with'
+          ' small model flags (--skip_pileup_image_generation,'
+          ' --write_small_model_examples).',
+          errors.CommandLineError,
+      )
+    options.skip_image_data_for_oracle_analysis = True
+
   if (
       _SMALL_MODEL_VAF_CONTEXT_WINDOW_SIZE.value > 0
       and _SMALL_MODEL_VAF_CONTEXT_WINDOW_SIZE.value % 2 == 0
@@ -1392,9 +1832,10 @@ def check_options_are_valid(
   if not options.reference_filename:
     errors.log_and_raise('ref argument is required.', errors.CommandLineError)
 
-  if not options.examples_filename:
+  if not options.examples_filename and not options.candidates_tsv:
     errors.log_and_raise(
-        'examples argument is required.', errors.CommandLineError
+        'examples argument is required unless --candidates_tsv is specified.',
+        errors.CommandLineError,
     )
   if options.n_cores != 1:
     errors.log_and_raise(
@@ -1518,6 +1959,60 @@ def check_options_are_valid(
         ' set.'
     )
 
+  # Validate split insertion threshold flags.
+  ins_small = _VSC_MIN_FRACTION_FOR_SMALL_INSERTIONS.value
+  ins_large = _VSC_MIN_FRACTION_FOR_LARGE_INSERTIONS.value
+  ins_thresh = _VSC_SMALL_INSERTION_THRESHOLD.value
+  ins_flags_present = [ins_small > 0, ins_large > 0, ins_thresh > 0]
+  if any(ins_flags_present) and not all(ins_flags_present):
+    errors.log_and_raise(
+        '--vsc_min_fraction_for_small_insertions, '
+        '--vsc_min_fraction_for_large_insertions, and '
+        '--vsc_small_insertion_threshold must be specified together.'
+    )
+  if all(ins_flags_present):
+    if not 0 < ins_small < 1.0:
+      errors.log_and_raise(
+          '--vsc_min_fraction_for_small_insertions must be between 0 and 1.'
+      )
+    if not 0 < ins_large < 1.0:
+      errors.log_and_raise(
+          '--vsc_min_fraction_for_large_insertions must be between 0 and 1.'
+      )
+    if ins_thresh < 1:
+      errors.log_and_raise('--vsc_small_insertion_threshold must be >= 1.')
+    if all(new_flags_present):
+      logging.warning(
+          'Split insertion flags override unified indel flags for insertions.'
+      )
+
+  # Validate split deletion threshold flags.
+  del_small = _VSC_MIN_FRACTION_FOR_SMALL_DELETIONS.value
+  del_large = _VSC_MIN_FRACTION_FOR_LARGE_DELETIONS.value
+  del_thresh = _VSC_SMALL_DELETION_THRESHOLD.value
+  del_flags_present = [del_small > 0, del_large > 0, del_thresh > 0]
+  if any(del_flags_present) and not all(del_flags_present):
+    errors.log_and_raise(
+        '--vsc_min_fraction_for_small_deletions, '
+        '--vsc_min_fraction_for_large_deletions, and '
+        '--vsc_small_deletion_threshold must be specified together.'
+    )
+  if all(del_flags_present):
+    if not 0 < del_small < 1.0:
+      errors.log_and_raise(
+          '--vsc_min_fraction_for_small_deletions must be between 0 and 1.'
+      )
+    if not 0 < del_large < 1.0:
+      errors.log_and_raise(
+          '--vsc_min_fraction_for_large_deletions must be between 0 and 1.'
+      )
+    if del_thresh < 1:
+      errors.log_and_raise('--vsc_small_deletion_threshold must be >= 1.')
+    if all(new_flags_present):
+      logging.warning(
+          'Split deletion flags override unified indel flags for deletions.'
+      )
+
   multiplier = _VSC_MIN_FRACTION_MULTIPLIER.value
   if (multiplier <= 0 or multiplier > 1.0) and multiplier != float('inf'):
     errors.log_and_raise(
@@ -1537,3 +2032,56 @@ def check_options_are_valid(
   # want to update this later.
   if total_pileup_height < 75 or total_pileup_height > 362:
     errors.log_and_raise('Total pileup image heights must be between 75-362.')
+
+  if (
+      options.pic_options.random_reverse_haplotypes
+      and options.mode == deepvariant_pb2.MakeExamplesOptions.CALLING
+  ):
+    errors.log_and_raise(
+        '--random_reverse_haplotypes cannot be used in calling mode.',
+        errors.CommandLineError,
+    )
+
+  for sample in options.sample_options:
+    has_min = sample.downsample_fraction_min != 0.0
+    has_max = sample.downsample_fraction_max != 0.0
+    if has_min or has_max:
+      if options.mode == deepvariant_pb2.MakeExamplesOptions.CALLING:
+        errors.log_and_raise(
+            'Uniform downsample_fraction U(min, max) cannot be used in '
+            'calling mode.',
+            errors.CommandLineError,
+        )
+      if not (
+          0.0
+          < sample.downsample_fraction_min
+          <= sample.downsample_fraction_max
+          <= 1.0
+      ):
+        errors.log_and_raise(
+            'downsample_fraction_min and downsample_fraction_max must satisfy '
+            '0.0 < min <= max <= 1.0.',
+            errors.CommandLineError,
+        )
+      if sample.downsample_fraction != NO_DOWNSAMPLING:
+        errors.log_and_raise(
+            'Cannot set both scalar downsample_fraction and '
+            'downsample_fraction_min/max on the same sample.',
+            errors.CommandLineError,
+        )
+
+
+def register_examples_or_candidates_tsv_validator(
+    flag_values: flags.FlagValues | None = None,
+) -> None:
+  """Ensures at least one of --examples or --candidates_tsv is specified."""
+  flags.register_multi_flags_validator(
+      ['examples', 'candidates_tsv'],
+      lambda flags_dict: bool(
+          flags_dict['examples'] or flags_dict['candidates_tsv']
+      ),
+      message=(
+          'At least one of --examples or --candidates_tsv must be specified.'
+      ),
+      flag_values=flag_values,
+  )

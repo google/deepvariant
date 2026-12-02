@@ -26,13 +26,12 @@
 # CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
-import collections
 import json
 import os
-import tempfile
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import numpy as np
 import tensorflow as tf
 
 from deepvariant import testdata
@@ -47,16 +46,33 @@ def setUpModule():
   testdata.init()
 
 
-class VcfStatsTest(parameterized.TestCase):
+def _make_variant_with_fields(
+    alleles,
+    gt=(0, 1),
+    gq=None,
+    dp=None,
+    qual=0.0,
+    vaf=None,
+    vcf_reader=None,
+    filters=None,
+):
+  """Creates a test Variant proto with optional GQ, DP, QUAL, and VAF fields."""
+  kwargs = {'chrom': 'chr1', 'start': 10, 'alleles': alleles, 'gt': list(gt)}
+  if gq is not None:
+    kwargs['gq'] = gq
+  if filters is not None:
+    kwargs['filters'] = filters
+  variant = test_utils.make_variant(**kwargs)
+  variant.quality = qual
+  call = variant_utils.only_call(variant)
+  if dp is not None:
+    variantcall_utils.set_format(call, 'DP', dp)
+  if vaf is not None:
+    variantcall_utils.set_format(call, 'VAF', [vaf], vcf_reader)
+  return variant
 
-  def setUp(self):
-    super(VcfStatsTest, self).setUp()
-    self.variant = test_utils.make_variant(
-        chrom='chr1', start=10, alleles=['A', 'G'], gt=[0, 1], gq=59
-    )
-    variantcall_utils.set_format(
-        variant_utils.only_call(self.variant), 'DP', 20
-    )
+
+class VcfStatsTest(parameterized.TestCase):
 
   @parameterized.parameters(
       (test_utils.make_variant(alleles=['A', 'C']), vcf_stats.BIALLELIC_SNP),
@@ -147,144 +163,113 @@ class VcfStatsTest(parameterized.TestCase):
   def test_get_variant_type(self, variant, expected_type):
     self.assertEqual(vcf_stats._get_variant_type(variant), expected_type)
 
-  @parameterized.parameters(
-      dict(
-          alleles=['A', 'G'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.BIALLELIC_SNP,
-          expected_transition=True,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['A', 'AG'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.BIALLELIC_INSERTION,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['AT', 'A'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.BIALLELIC_DELETION,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['AT', 'GC'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.BIALLELIC_MNP,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['A', 'G', 'T'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.MULTIALLELIC_SNP,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['A', 'AG', 'AT'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.MULTIALLELIC_INSERTION,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['AT', 'A', 'T'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.MULTIALLELIC_DELETION,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['A', 'GT', 'G'],
-          gt=[0, 1],
-          expected_variant_type=vcf_stats.MULTIALLELIC_COMPLEX,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=True,
-      ),
-      dict(
-          alleles=['A', 'G'],
-          gt=[0, 0],
-          expected_variant_type=vcf_stats.REFCALL,
-          expected_transition=False,
-          expected_transversion=False,
-          expected_is_variant=False,
-      ),
-  )
-  def test_get_variant_stats(
-      self,
-      alleles,
-      gt,
-      expected_variant_type,
-      expected_transition,
-      expected_transversion,
-      expected_is_variant,
-  ):
-    variant = test_utils.make_variant(
-        chrom='chr1', start=10, alleles=alleles, gt=gt, gq=59
-    )
-    variant_stats = vcf_stats._get_variant_stats(variant)
+  def test_format_histogram_for_vega(self):
+    # s = bin_start, e = bin_end, c = count
     self.assertEqual(
-        variant_stats,
-        vcf_stats.VariantStats(
-            reference_name='chr1',
-            position=11,
-            reference_bases=alleles[0],
-            alternate_bases=alleles[1:],
-            variant_type=expected_variant_type,
-            is_transition=expected_transition,
-            is_transversion=expected_transversion,
-            is_variant=expected_is_variant,
-            depth=[],
-            genotype_quality=59,
-            genotype=str(gt),
-            vaf=None,
-            qual=0.0,
-        ),
+        vcf_stats._format_histogram_for_vega(counts=[2, 2], bins=[1, 2.5, 4]),
+        [{'s': 1, 'e': 2.5, 'c': 2}, {'s': 2.5, 'e': 4, 'c': 2}],
     )
 
-  def test_compute_variant_stats_for_charts(self):
-    expected_keys = [
-        'vaf_histograms_by_genotype',
-        'indel_sizes',
-        'base_changes',
-        'qual_histogram',
-        'gq_histogram',
-        'variant_type_counts',
-        'depth_histogram',
-        'titv_counts',
+  def test_compute_variant_stats_for_charts_streaming(self):
+    variants = [
+        _make_variant_with_fields(['A', 'G'], gt=(0, 1), gq=59, dp=20, qual=49),
+        _make_variant_with_fields(
+            ['A', 'C'], gt=(1, 1), gq=100, dp=30, qual=100.4
+        ),
+        _make_variant_with_fields(
+            ['A', 'AGGG'], gt=(0, 1), gq=100, dp=30, qual=100.0
+        ),
+        _make_variant_with_fields(['AT', 'A'], gt=(0, 1), gq=None, dp=None),
+        _make_variant_with_fields(
+            ['A', 'G'], gt=(0, 0), gq=49, dp=100, qual=49.99999
+        ),
+        _make_variant_with_fields(
+            ['A', 'G', 'T'], gt=(1, 2), gq=59, dp=20, qual=float('nan')
+        ),
     ]
-    vis_data = vcf_stats._compute_variant_stats_for_charts([self.variant])
+    # Pass a single-use generator to verify streaming consumption.
+    vis_data = vcf_stats._compute_variant_stats_for_charts(iter(variants))
+
+    self.assertEqual(
+        vis_data['titv_counts'], {'Transition': 1, 'Transversion': 1}
+    )
+    self.assertEqual(
+        vis_data['variant_type_counts'],
+        {
+            vcf_stats.BIALLELIC_SNP: 2,
+            vcf_stats.BIALLELIC_INSERTION: 1,
+            vcf_stats.BIALLELIC_DELETION: 1,
+            vcf_stats.REFCALL: 1,
+            vcf_stats.MULTIALLELIC_SNP: 1,
+        },
+    )
+    self.assertEqual(vis_data['base_changes'], [['A', 'G', 1], ['A', 'C', 1]])
+    self.assertEqual(vis_data['indel_sizes'], [[3, 1], [-1, 1]])
+    self.assertEqual(
+        vis_data['qual_histogram'],
+        [
+            {'s': 0.0, 'e': 1.0, 'c': 1},
+            {'s': 49.0, 'e': 50.0, 'c': 1},
+            {'s': 50.0, 'e': 51.0, 'c': 1},
+            {'s': 100.0, 'e': 101.0, 'c': 2},
+        ],
+    )
+    self.assertEqual(vis_data['gq_histogram'], [[49, 1], [59, 2], [100, 2]])
+    self.assertEqual(vis_data['depth_histogram'], [[20, 2], [30, 2], [100, 1]])
+    # Observed genotypes get full bins (even without VAF); unobserved required
+    # genotypes keep 2-bin placeholders.
+    self.assertLen(vis_data['vaf_histograms_by_genotype']['[0, 1]'], 50)
+    self.assertLen(vis_data['vaf_histograms_by_genotype']['[-1, -1]'], 2)
+
+  def test_non_standard_genotypes_sorted_lexicographically(self):
+    variants = [
+        _make_variant_with_fields(['A', 'G', 'T'], gt=(2, 2)),
+        _make_variant_with_fields(['A', 'G', 'T'], gt=(0, 2)),
+    ]
+    vis_data = vcf_stats._compute_variant_stats_for_charts(iter(variants))
+    self.assertEqual(
+        list(vis_data['vaf_histograms_by_genotype'].keys())[-2:],
+        ['[0, 2]', '[2, 2]'],
+    )
+
+  def test_compute_variant_stats_empty(self):
+    vis_data = vcf_stats._compute_variant_stats_for_charts(iter([]))
+    self.assertEqual(
+        vis_data['titv_counts'], {'Transition': 0, 'Transversion': 0}
+    )
+    self.assertEqual(vis_data['variant_type_counts'], {})
+    self.assertEqual(vis_data['base_changes'], [])
+    self.assertEqual(vis_data['indel_sizes'], [])
+    self.assertEqual(vis_data['qual_histogram'], [])
+    self.assertEqual(vis_data['gq_histogram'], [])
+    self.assertEqual(vis_data['depth_histogram'], [])
     self.assertCountEqual(
-        vis_data.keys(),
-        expected_keys,
-        msg='vis_data does not have the right keys',
+        vis_data['vaf_histograms_by_genotype'].keys(),
+        ['[0, 0]', '[0, 1]', '[1, 1]', '[-1, -1]', '[1, 2]'],
     )
 
   def test_vaf_histograms_by_genotype(self):
-    variant_stats_lite = collections.namedtuple(
-        'variant_stats_lite', ['genotype', 'vaf']
-    )
-    variant_stats = [
-        variant_stats_lite(genotype='[0, 0]', vaf=0),
-        variant_stats_lite(genotype='[1, 1]', vaf=1),
-        variant_stats_lite(genotype='[0, 1]', vaf=0.5),
-        variant_stats_lite(genotype='[0, 1]', vaf=0.5),
-        variant_stats_lite(genotype='[0, 0]', vaf=0.08),
-        variant_stats_lite(genotype='[0, 0]', vaf=0.19),
-        variant_stats_lite(genotype='[0, 1]', vaf=0.45),
-        variant_stats_lite(genotype='[0, 1]', vaf=0.65),
+    vaf_samples = [
+        ((0, 0), 0.0),
+        ((1, 1), 1.0),
+        ((0, 1), 0.5),
+        ((0, 1), 0.5),
+        ((0, 0), 0.08),
+        ((0, 0), 0.19),
+        ((0, 1), 0.45),
+        ((0, 1), 0.65),
     ]
+    with vcf.VcfReader(testdata.GOLDEN_POSTPROCESS_OUTPUT) as reader:
+      variants = (
+          _make_variant_with_fields(
+              ['A', 'G'], gt=gt, vaf=vaf, vcf_reader=reader
+          )
+          for gt, vaf in vaf_samples
+      )
+      vis_data = vcf_stats._compute_variant_stats_for_charts(
+          variants, vcf_reader=reader, vaf_num_bins=10
+      )
+
     # s = bin_start, e = bin_end, c = count
     truth_histograms = """
     {
@@ -293,135 +278,59 @@ class VcfStatsTest(parameterized.TestCase):
       "[0, 0]": [{"c": 2, "e": 0.1, "s": 0.0}, {"c": 1, "e": 0.2, "s": 0.1}, {"c": 0, "e": 0.3, "s": 0.2}, {"c": 0, "e": 0.4, "s": 0.3}, {"c": 0, "e": 0.5, "s": 0.4}, {"c": 0, "e": 0.6, "s": 0.5}, {"c": 0, "e": 0.7, "s": 0.6}, {"c": 0, "e": 0.8, "s": 0.7}, {"c": 0, "e": 0.9, "s": 0.8}, {"c": 0, "e": 1.0, "s": 0.9}],
       "[-1, -1]": [{"c": 0, "e": 0.5, "s": 0.0}, {"c": 0, "e": 1.0, "s": 0.5}],
       "[1, 2]": [{"c": 0, "e": 0.5, "s": 0.0}, {"c": 0, "e": 1.0, "s": 0.5}]
-      }
+    }
     """
     self.assertEqual(
-        vcf_stats._vaf_histograms_by_genotype(variant_stats),
+        vis_data['vaf_histograms_by_genotype'],
         json.loads(truth_histograms),
     )
 
-  def test_format_histogram_for_vega(self):
-    # s = bin_start, e = bin_end, c = count
+  @parameterized.parameters(10, 50)
+  def test_add_value_to_unit_histogram_matches_numpy(self, num_bins):
+    values = [
+        -0.5,
+        0.0,
+        0.02,
+        0.06,
+        0.14,
+        0.28,
+        0.5,
+        0.56,
+        0.58,
+        0.6,
+        0.9999999999999999,
+        1.0,
+        1.2,
+        float('nan'),
+    ]
+    bin_edges = np.linspace(0.0, 1.0, num_bins + 1).tolist()
+    counts = [0] * num_bins
+    for value in values:
+      vcf_stats._add_value_to_unit_histogram(value, counts, bin_edges)
+    vcf_stats._add_value_to_unit_histogram(None, counts, bin_edges)
+
+    expected_counts, expected_edges = np.histogram(
+        values, bins=num_bins, range=(0, 1)
+    )
     self.assertEqual(
-        vcf_stats._format_histogram_for_vega(counts=[2, 2], bins=[1, 2.5, 4]),
-        [{'s': 1, 'e': 2.5, 'c': 2}, {'s': 2.5, 'e': 4, 'c': 2}],
+        vcf_stats._format_histogram_for_vega(counts, bin_edges),
+        vcf_stats._format_histogram_for_vega(expected_counts, expected_edges),
     )
 
-  def test_count_titv(self):
-    variant_stats_lite = collections.namedtuple(
-        'variant_stats_lite', ['is_transition', 'is_transversion']
-    )
-    variant_stats = [
-        variant_stats_lite(is_transition=True, is_transversion=False),
-        variant_stats_lite(is_transition=True, is_transversion=False),
-        variant_stats_lite(is_transition=True, is_transversion=False),
-        variant_stats_lite(is_transition=False, is_transversion=True),
-        variant_stats_lite(is_transition=False, is_transversion=True),
-        variant_stats_lite(is_transition=False, is_transversion=False),
-    ]
-    truth_counts = {'Transition': 3, 'Transversion': 2}
-    self.assertEqual(vcf_stats._count_titv(variant_stats), truth_counts)
-
-  def test_count_variant_types(self):
-    variant_stats_lite = collections.namedtuple(
-        'variant_stats_lite', ['variant_type']
-    )
-    variant_stats = [
-        variant_stats_lite(variant_type='A'),
-        variant_stats_lite(variant_type='B'),
-        variant_stats_lite(variant_type='C'),
-        variant_stats_lite(variant_type='A'),
-        variant_stats_lite(variant_type='B'),
-    ]
-    truth_counts = {'A': 2, 'B': 2, 'C': 1}
-    self.assertEqual(
-        vcf_stats._count_variant_types(variant_stats), truth_counts
-    )
-
-  def test_count_base_changes_and_indel_sizes(self):
-    variant_stats_lite = collections.namedtuple(
-        'variant_stats_lite',
-        ['reference_bases', 'alternate_bases', 'is_variant', 'variant_type'],
-    )
-    variant_stats = [
-        variant_stats_lite(
-            reference_bases='A',
-            alternate_bases=['G'],
-            is_variant=True,
-            variant_type=vcf_stats.BIALLELIC_SNP,
-        ),
-        variant_stats_lite(
-            reference_bases='A',
-            alternate_bases=['AGGG'],
-            is_variant=True,
-            variant_type=vcf_stats.BIALLELIC_INSERTION,
-        ),
-        variant_stats_lite(
-            reference_bases='A',
-            alternate_bases=['G'],
-            is_variant=False,
-            variant_type=vcf_stats.REFCALL,
-        ),
-        variant_stats_lite(
-            reference_bases='A',
-            alternate_bases=['G', 'T'],
-            is_variant=True,
-            variant_type=vcf_stats.MULTIALLELIC_COMPLEX,
-        ),
-    ]
-    truth_base_changes = [['A', 'G', 1]]
-    truth_indel_sizes = [[3, 1]]
-    base_changes, indel_sizes = vcf_stats._count_base_changes_and_indel_sizes(
-        variant_stats
-    )
-    self.assertEqual(base_changes, truth_base_changes)
-    self.assertEqual(indel_sizes, truth_indel_sizes)
-
-  def test_compute_qual_histogram(self):
-    variant_stats_lite = collections.namedtuple('variant_stats_lite', ['qual'])
-    variant_stats = [variant_stats_lite(qual=100), variant_stats_lite(qual=49)]
-    hist = vcf_stats._compute_qual_histogram(variant_stats)
-    # s = bin_start, e = bin_end, c = count
-    self.assertEqual(
-        hist, [{'c': 1, 's': 49.0, 'e': 50.0}, {'c': 1, 's': 100.0, 'e': 101.0}]
-    )
-
-  def test_get_integer_counts(self):
-    self.assertEqual(
-        vcf_stats._get_integer_counts([1, 2, 2, 4]), [[1, 1], [2, 2], [4, 1]]
-    )
-
-  def test_compute_gq_histogram(self):
-    variant_stats_lite = collections.namedtuple(
-        'variant_stats_lite', ['genotype_quality']
-    )
-    variant_stats = [
-        variant_stats_lite(genotype_quality=100),
-        variant_stats_lite(genotype_quality=100),
-        variant_stats_lite(genotype_quality=49),
-    ]
-    hist = vcf_stats._compute_gq_histogram(variant_stats)
-    self.assertEqual(hist, [[49, 1], [100, 2]])
-
-  def test_compute_depth_histogram(self):
-    variant_stats_lite = collections.namedtuple('variant_stats_lite', ['depth'])
-    variant_stats = [
-        variant_stats_lite(depth=100),
-        variant_stats_lite(depth=30),
-        variant_stats_lite(depth=30),
-    ]
-    hist = vcf_stats._compute_depth_histogram(variant_stats)
-    self.assertEqual(hist, [[30, 2], [100, 1]])
-
-  def test_create_vcf_report(self):
-    base_dir = tempfile.mkdtemp()
+  @parameterized.named_parameters(
+      dict(testcase_name='golden_vcf', vcf_attr='GOLDEN_POSTPROCESS_OUTPUT'),
+      dict(
+          testcase_name='empty_vcf', vcf_attr='GOLDEN_POSTPROCESS_OUTPUT_EMPTY'
+      ),
+  )
+  def test_create_vcf_report(self, vcf_attr):
+    base_dir = self.create_tempdir().full_path
     outfile_base = os.path.join(base_dir, 'stats_test')
-    title = 'test_title'
-    with vcf.VcfReader(testdata.GOLDEN_POSTPROCESS_OUTPUT) as reader:
+    with vcf.VcfReader(getattr(testdata, vcf_attr)) as reader:
       vcf_stats.create_vcf_report(
           variants=reader.iterate(),
           output_basename=outfile_base,
-          title=title,
+          title='test_title',
           vcf_reader=reader,
       )
     self.assertTrue(tf.io.gfile.exists(outfile_base + '.visual_report.html'))

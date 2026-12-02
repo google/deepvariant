@@ -37,6 +37,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "deepvariant/channels/allele_frequency_channel.h"
@@ -57,6 +58,7 @@
 #include "deepvariant/channels/homopolymer_weighted_channel.h"
 #include "deepvariant/channels/identity_channel.h"
 #include "deepvariant/channels/insert_size_channel.h"
+#include "deepvariant/channels/insertion_length_base_differs_from_ref_channel.h"
 #include "deepvariant/channels/inter_homopolymer_insertion_quality_channel.h"
 #include "deepvariant/channels/is_homopolymer_channel.h"
 #include "deepvariant/channels/mapping_quality_channel.h"
@@ -66,20 +68,17 @@
 #include "deepvariant/channels/read_supports_variant_fuzzy_channel.h"
 #include "deepvariant/channels/strand_channel.h"
 #include "deepvariant/channels/supplementary_alignment_channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "third_party/nucleus/protos/cigar.pb.h"
-#include "third_party/nucleus/protos/position.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
-#include "third_party/nucleus/protos/struct.pb.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 
-using nucleus::genomics::v1::CigarUnit;
-using nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 using std::vector;
 
 using learning::genomics::deepvariant::DeepVariantCall;
@@ -91,9 +90,9 @@ namespace deepvariant {
 bool Channels::CalculateChannels(
     std::vector<std::vector<unsigned char>>& data,
     absl::Span<const DeepVariantChannelEnum> channel_enums, const Read& read,
-    absl::string_view ref_bases, const DeepVariantCall& dv_call,
+    absl::string_view ref_bases, const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles, int image_start_pos,
-    const absl::flat_hash_set<DeepVariantChannelEnum> channels_enum_to_blank) {
+    const absl::flat_hash_set<DeepVariantChannelEnum>& channels_enum_to_blank) {
   CHECK_EQ(data.size(), channel_enums.size())
       << "Size of provided data vector does not match the number of channels "
          "specified";
@@ -112,6 +111,14 @@ bool Channels::CalculateChannels(
     channel_objects[channel_enum] =
         Channels::ChannelEnumToObject(channel_enum, ref_bases.size(), options_);
   }
+  // (data index, channel object) of each channel that is not blanked.
+  std::vector<std::pair<int, Channel*>> active_channels;
+  for (const DeepVariantChannelEnum channel_enum : channel_enums) {
+    if (!channels_enum_to_blank.contains(channel_enum)) {
+      active_channels.push_back({channel_enum_to_index_[channel_enum],
+                                 channel_objects[channel_enum].get()});
+    }
+  }
 
   /*--------------------------------------
   Calculate channels
@@ -123,42 +130,38 @@ bool Channels::CalculateChannels(
   // Return value: true on normal exit; false if we determine that we
   // have a low quality base at the call position (in which case we
   // should return null) from EncodeRead.
-  std::function<bool(int, int, const CigarUnit::Operation&)>
-      action_per_cigar_unit = [&, channel_enums, ref_bases](
+  std::function<bool(int, int, const nucleus::CigarOpType&, bool, int)>
+      action_per_cigar_unit = [&, ref_bases](
                                   int ref_i, int read_i,
-                                  const CigarUnit::Operation& cigar_op) {
+                                  const nucleus::CigarOpType& cigar_op,
+                                  bool is_scaled_mismatch, int op_len) {
         char read_base = 0;
-        if (cigar_op == CigarUnit::INSERT) {
+        if (cigar_op == nucleus::CigarOpType::INSERT) {
           read_base = options_.indel_anchoring_base_char()[0];
-        } else if (cigar_op == CigarUnit::DELETE) {
+        } else if (cigar_op == nucleus::CigarOpType::DELETE) {
           ref_i -= 1;  // Adjust anchor base on reference
           read_base = options_.indel_anchoring_base_char()[0];
-        } else if (cigar_op == CigarUnit::ALIGNMENT_MATCH ||
-                   cigar_op == CigarUnit::SEQUENCE_MATCH ||
-                   cigar_op == CigarUnit::SEQUENCE_MISMATCH) {
-          read_base = read.aligned_sequence()[read_i];
+        } else if (cigar_op == nucleus::CigarOpType::ALIGNMENT_MATCH ||
+                   cigar_op == nucleus::CigarOpType::SEQUENCE_MATCH ||
+                   cigar_op == nucleus::CigarOpType::SEQUENCE_MISMATCH) {
+          read_base = read.aligned_sequence[read_i];
         }
 
         size_t col = ref_i - image_start_pos;
         if (read_base && 0 <= col && col < ref_bases.size()) {
-          uint8_t base_quality = read.aligned_quality()[read_i];
+          uint8_t base_quality = read.aligned_quality[read_i];
           // Bail out if we found this read had a low-quality base at the
           // call site.
-          if (ref_i == dv_call.variant().start() &&
+          if (ref_i == dv_call.variant.start &&
               base_quality < options_.read_requirements().min_base_quality()) {
             return false;
           }
           char ref_base = ref_bases[col];
           // Calculate channel values
-          for (const DeepVariantChannelEnum channel_enum : channel_enums) {
-            if (!channels_enum_to_blank.contains(channel_enum)) {
-              CHECK_LT(col, ref_bases.size());
-              CHECK_GE(col, 0);
-              int index = channel_enum_to_index_[channel_enum];
-              channel_objects[channel_enum]->FillReadBase(
-                  data[index], col, read_base, ref_base, base_quality, read,
-                  read_i, dv_call, alt_alleles);
-            }
+          for (const auto& [index, channel] : active_channels) {
+            channel->FillReadBase(data[index], col, read_base, ref_base,
+                                  base_quality, read, read_i, dv_call,
+                                  alt_alleles, is_scaled_mismatch, op_len);
           }
         }
         return true;
@@ -166,10 +169,23 @@ bool Channels::CalculateChannels(
   return CalculateBaseLevelData(read, action_per_cigar_unit);
 }
 
+bool Channels::CalculateChannels(
+    std::vector<std::vector<unsigned char>>& data,
+    absl::Span<const DeepVariantChannelEnum> channel_enums, const Read& read,
+    absl::string_view ref_bases, const DeepVariantCall& dv_call,
+    const std::vector<std::string>& alt_alleles, int image_start_pos,
+    const absl::flat_hash_set<DeepVariantChannelEnum>& channels_enum_to_blank) {
+  return CalculateChannels(data, channel_enums, read, ref_bases,
+                           DeepVariantCallStruct::FromProto(dv_call),
+                           alt_alleles, image_start_pos,
+                           channels_enum_to_blank);
+}
+
 // Calculate values for channels that depend on information at the
 // granularity of bases within the read and/or reference sequence.
 bool Channels::CalculateBaseLevelData(
-    const Read& read, std::function<bool(int, int, const CigarUnit::Operation&)>
+    const Read& read, std::function<bool(int, int,
+                          const nucleus::CigarOpType&, bool, int)>
                           action_per_cigar_unit) {
   // In the following, we iterate over alignment information for each
   // base of read creating an association between a reference index,
@@ -210,42 +226,42 @@ bool Channels::CalculateBaseLevelData(
   // Any other CIGAR op:
   //   Fatal error, at present; later we should fail with a status encoding.
 
-  int ref_i = read.alignment().position().position();
+  int ref_i = read.alignment.position.position;
   int read_i = 0;
   bool ok = true;
-  for (const auto& cigar_elt : read.alignment().cigar()) {
-    const CigarUnit::Operation& op = cigar_elt.operation();
-    int op_len = cigar_elt.operation_length();
+  for (const auto& cigar_elt : read.alignment.cigar) {
+    const nucleus::CigarOpType& op = cigar_elt.operation;
+    int op_len = cigar_elt.operation_length;
 
     switch (op) {
-      case CigarUnit::ALIGNMENT_MATCH:
-      case CigarUnit::SEQUENCE_MATCH:
-      case CigarUnit::SEQUENCE_MISMATCH:
+      case nucleus::CigarOpType::ALIGNMENT_MATCH:
+      case nucleus::CigarOpType::SEQUENCE_MATCH:
+      case nucleus::CigarOpType::SEQUENCE_MISMATCH:
         // Alignment op.
         for (int i = 0; i < op_len; i++) {
-          ok = ok && action_per_cigar_unit(ref_i, read_i, op);
+          ok = ok && action_per_cigar_unit(ref_i, read_i, op, false, op_len);
           ref_i++;
           read_i++;
         }
         break;
-      case CigarUnit::INSERT:
-      case CigarUnit::CLIP_SOFT:
+      case nucleus::CigarOpType::INSERT:
+      case nucleus::CigarOpType::CLIP_SOFT:
         // Insert op.
         if (ref_i > 0) {
-          ok = action_per_cigar_unit(ref_i - 1, read_i, op);
+          ok = action_per_cigar_unit(ref_i - 1, read_i, op, true, op_len);
         }
         read_i += op_len;
         break;
-      case CigarUnit::DELETE:
-      case CigarUnit::SKIP:
+      case nucleus::CigarOpType::DELETE:
+      case nucleus::CigarOpType::SKIP:
         // Delete op.
         if (read_i > 0) {
-          ok = action_per_cigar_unit(ref_i, read_i - 1, op);
+          ok = action_per_cigar_unit(ref_i, read_i - 1, op, false, op_len);
         }
         ref_i += op_len;
         break;
-      case CigarUnit::CLIP_HARD:
-      case CigarUnit::PAD:
+      case nucleus::CigarOpType::CLIP_HARD:
+      case nucleus::CigarOpType::PAD:
         // Ignored ops.  Do nothing.
         break;
       default:
@@ -307,19 +323,6 @@ int Channels::getMaxEnumValue(
     }
   }
   return maxEnumValue;
-}
-// Scales an input vector to pixel range 0-254
-std::vector<std::uint8_t> Channels::ScaleColorVector(
-    std::vector<std::uint8_t>& channel_values, float max_val) {
-  for (int i = 0; i < channel_values.size(); i++) {
-    int value = channel_values[i];
-    if (static_cast<float>(value) > max_val) {
-      value = max_val;
-    }
-    channel_values[i] = static_cast<int>(kMaxPixelValueAsFloat *
-                                         (static_cast<float>(value) / max_val));
-  }
-  return channel_values;
 }
 //---------------//
 // Base Channels //
@@ -438,6 +441,9 @@ std::unique_ptr<Channel> Channels::ChannelEnumToObject(
     case DeepVariantChannelEnum::CH_INTER_HOMOPOLYMER_INSERTION_QUALITY:
       return std::unique_ptr<Channel>(
           new InterHomopolymerInsertionQualityChannel(width, options));
+    case DeepVariantChannelEnum::CH_INSERTION_LENGTH_BASE_DIFFERS_FROM_REF:
+      return std::unique_ptr<Channel>(
+          new InsertionLengthBaseDiffersFromRefChannel(width, options));
     default:
       LOG(FATAL) << "Channel '" << DeepVariantChannelEnum_Name(channel_enum)
                  << "' is unimplemented and should have a corresponding "
@@ -507,6 +513,9 @@ DeepVariantChannelEnum Channels::ChannelStrToEnum(const std::string& channel) {
   }
   if (channel == ch_inter_homopolymer_insertion_quality) {
     return DeepVariantChannelEnum::CH_INTER_HOMOPOLYMER_INSERTION_QUALITY;
+  }
+  if (channel == ch_insertion_length_base_differs_from_ref) {
+    return DeepVariantChannelEnum::CH_INSERTION_LENGTH_BASE_DIFFERS_FROM_REF;
   }
   CHECK(false) << "Channel '" << channel << "' should have a corresponding "
                << "enum in DeepVariantChannelEnum.";

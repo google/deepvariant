@@ -29,11 +29,31 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from third_party.nucleus.io import fasta
-from third_party.nucleus.testing import test_utils
-from third_party.nucleus.util import ranges
 from deepvariant.protos import realigner_pb2
 from deepvariant.realigner import window_selector
+from third_party.nucleus.io import fasta
+from third_party.nucleus.io.python import read_struct
+from third_party.nucleus.testing import test_utils
+from third_party.nucleus.util import ranges
+
+_old_make_read = test_utils.make_read
+
+
+class MakeReadWrapper:
+
+  def __call__(self, *args, **kwargs):
+    return read_struct.ReadStructFromProto(_old_make_read(*args, **kwargs))
+
+  @property
+  def counter(self):
+    return _old_make_read.counter
+
+  @counter.setter
+  def counter(self, value):
+    _old_make_read.counter = value
+
+
+test_utils.make_read = MakeReadWrapper()
 
 
 class AlleleCountLinearWindowSelectorTest(parameterized.TestCase):

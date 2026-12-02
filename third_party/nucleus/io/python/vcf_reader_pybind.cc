@@ -30,7 +30,6 @@
  *
  */
 
-#include "pybind11/cast.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
 #include <pybind11/pybind11.h>
@@ -38,6 +37,9 @@
 
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/vcf_reader.h"
 #include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
 #include "pybind11_protobuf/native_proto_caster.h"
@@ -55,39 +57,81 @@ PYBIND11_MODULE(vcf_reader, m) {
                   py::arg("header"))
       .def("iterate",
            [](VcfReader& self) {
-             auto cpp_result = self.Iterate();
-             auto ret0 = py::cast(std::move(cpp_result));
-             auto postproc = py::module_::import(
-                 "third_party.nucleus.io.clif_postproc");
-             return postproc.attr("WrappedVariantIterable")(ret0);
+             auto it = self.Iterate();
+             if (!it.ok()) {
+               throw py::value_error(it.status().ToString());
+             }
+             if (it.ValueOrDie() == nullptr) {
+               throw py::value_error(
+                   "Cannot create concurrent iterator on VcfReader. Another "
+                   "iterator is still active. Try wrapping your call to the "
+                   "iterator in a `with` block or materializing the entire "
+                   "iterable explicitly.");
+             }
+             return it.ConsumeValueOrDie();
            })
       .def(
           "query",
+          [](VcfReader& self, const nucleus::RangeStruct& region) {
+            auto it = self.Query(region);
+            if (!it.ok()) {
+              throw py::value_error(it.status().ToString());
+            }
+            if (it.ValueOrDie() == nullptr) {
+              throw py::value_error(
+                  "Cannot create concurrent iterator on VcfReader. Another "
+                  "iterator is still active. Try wrapping your call to the "
+                  "iterator in a `with` block or materializing the entire "
+                  "iterable explicitly.");
+            }
+            return it.ConsumeValueOrDie();
+          },
+          py::arg("region"))
+      .def(
+          "query",
           [](VcfReader& self, const nucleus::genomics::v1::Range& region) {
-            auto cpp_result = self.Query(region);
-            auto ret0 = py::cast(std::move(cpp_result));
-            auto postproc = py::module_::import(
-                "third_party.nucleus.io.clif_postproc");
-            return postproc.attr("WrappedVariantIterable")(ret0);
+            auto it = self.Query(region);
+            if (!it.ok()) {
+              throw py::value_error(it.status().ToString());
+            }
+            if (it.ValueOrDie() == nullptr) {
+              throw py::value_error(
+                  "Cannot create concurrent iterator on VcfReader. Another "
+                  "iterator is still active. Try wrapping your call to the "
+                  "iterator in a `with` block or materializing the entire "
+                  "iterable explicitly.");
+            }
+            return it.ConsumeValueOrDie();
           },
           py::arg("region"))
       .def(
           "from_string",
           [](::nucleus::VcfReader* self, const absl::string_view& vcf_line) {
             nucleus::genomics::v1::Variant v;
-            StatusOr<bool> cpp_result = self->FromStringPython(vcf_line, &v);
-            py::object ret0 = py::cast(std::move(cpp_result));
-            py::object ret1 = py::cast(std::move(v));
-            auto postproc = py::module_::import(
-                "third_party.nucleus.io.clif_postproc");
-            return postproc.attr("ValueErrorOnFalse")(ret0, ret1);
+            ::nucleus::Status status = self->FromString(vcf_line, &v);
+            if (!status.ok()) {
+              throw py::value_error(status.ToString());
+            }
+            return v;
           },
           py::arg("vcf_line"))
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](VcfReader& self, py::args) { return self.Close(); })
       .def_property_readonly("header", &VcfReader::Header);
   py::classh<VariantIterable>(m, "VariantIterable")
-      .def("PythonNext", &VariantIterable::PythonNext, py::arg("variant"))
+      .def("__iter__", [](py::object self) { return self; })
+      .def("__next__",
+           [](VariantIterable& self) {
+             nucleus::genomics::v1::Variant record;
+             StatusOr<bool> status = self.Next(&record);
+             if (!status.ok()) {
+               throw py::value_error(status.status().ToString());
+             }
+             if (!status.ValueOrDie()) {
+               throw py::stop_iteration();
+             }
+             return record;
+           })
       .def("Release", &VariantIterable::Release)
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__",

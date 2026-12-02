@@ -38,7 +38,9 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 
 namespace learning {
@@ -55,7 +57,7 @@ AlleleFrequencyChannel::AlleleFrequencyChannel(
 void AlleleFrequencyChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!allele_frequency_color_.has_value()) {
     float allele_frequency = ReadAlleleFrequency(dv_call, read, alt_alleles);
@@ -87,18 +89,18 @@ unsigned char AlleleFrequencyChannel::AlleleFrequencyColor(
 
 // Get the allele frequency of the alt allele that is carried by a read.
 float AlleleFrequencyChannel::ReadAlleleFrequency(
-    const DeepVariantCall& dv_call, const Read& read,
+    const DeepVariantCallStruct& dv_call, const Read& read,
     absl::Span<const std::string> alt_alleles) {
   std::string key =
-      (read.fragment_name() + "/" + std::to_string(read.read_number()));
+      absl::StrCat(read.fragment_name, "/", std::to_string(read.read_number));
 
   // Iterate over all alts, not just alt_alleles.
-  for (const std::string& alt_allele : dv_call.variant().alternate_bases()) {
-    const auto& allele_support = dv_call.allele_support();
+  for (const std::string& alt_allele : dv_call.variant.alternate_bases) {
+    const auto& allele_support = dv_call.allele_support;
     auto it_read = allele_support.find(alt_allele);
 
     if (it_read != allele_support.end()) {
-      const auto& supp_read_names = it_read->second.read_names();
+      const auto& supp_read_names = it_read->second;
       for (const std::string& read_name : supp_read_names) {
         const bool alt_in_alt_alleles =
             std::find(alt_alleles.begin(), alt_alleles.end(), alt_allele) !=
@@ -106,8 +108,8 @@ float AlleleFrequencyChannel::ReadAlleleFrequency(
         // If the read supports an alt we are currently considering, return the
         // associated allele frequency.
         if (read_name == key && alt_in_alt_alleles) {
-          auto it = dv_call.allele_frequency().find(alt_allele);
-          if (it != dv_call.allele_frequency().end())
+          auto it = dv_call.allele_frequency.find(alt_allele);
+          if (it != dv_call.allele_frequency.end())
             return it->second;
           else
             return 0;

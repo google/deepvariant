@@ -12,7 +12,9 @@ cc_library(
     srcs = ["channel.cc"],
     hdrs = ["channel.h"],
     deps = [
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -27,7 +29,9 @@ cc_library(
     hdrs = ["mapping_quality_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -42,12 +46,16 @@ cc_library(
     hdrs = ["allele_sample_probability_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -57,7 +65,9 @@ cc_library(
     hdrs = ["avg_base_quality_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -79,7 +89,9 @@ cc_library(
     hdrs = ["gap_compressed_identity_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -94,7 +106,9 @@ cc_library(
     hdrs = ["gc_content_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -109,7 +123,9 @@ cc_library(
     hdrs = ["homopolymer_weighted_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -125,13 +141,17 @@ cc_library(
     hdrs = ["read_supports_variant_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -142,7 +162,9 @@ cc_library(
     hdrs = ["read_supports_variant_fuzzy_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -151,7 +173,6 @@ cc_library(
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
-        "@com_google_protobuf//:protobuf_lite",
     ],
 )
 
@@ -161,6 +182,7 @@ cc_test(
     deps = [
         ":read_supports_variant_fuzzy_channel",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
         "//third_party/nucleus/util:cpp_utils",
@@ -176,7 +198,9 @@ cc_library(
     hdrs = ["identity_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -191,7 +215,9 @@ cc_library(
     hdrs = ["read_base_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -206,7 +232,9 @@ cc_library(
     hdrs = ["read_mapping_percent_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -221,12 +249,15 @@ cc_library(
     hdrs = ["allele_frequency_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
         "//third_party/nucleus/protos:struct_cc_pb2",
         "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -237,7 +268,9 @@ cc_library(
     hdrs = ["is_homopolymer_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -253,7 +286,9 @@ cc_library(
     hdrs = ["strand_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -268,7 +303,9 @@ cc_library(
     hdrs = ["insert_size_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -283,7 +320,9 @@ cc_library(
     hdrs = ["haplotype_tag_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -299,7 +338,9 @@ cc_library(
     hdrs = ["base_methylation_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:sam_reader",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
@@ -316,7 +357,9 @@ cc_library(
     hdrs = ["base_6ma_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:sam_reader",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
@@ -333,7 +376,9 @@ cc_library(
     hdrs = ["base_quality_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -348,7 +393,26 @@ cc_library(
     hdrs = ["base_differs_from_ref_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
+        "//third_party/nucleus/protos:cigar_cc_pb2",
+        "//third_party/nucleus/protos:position_cc_pb2",
+        "//third_party/nucleus/protos:reads_cc_pb2",
+        "//third_party/nucleus/protos:struct_cc_pb2",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+    ],
+)
+
+cc_library(
+    name = "insertion_length_base_differs_from_ref_channel",
+    srcs = ["insertion_length_base_differs_from_ref_channel.cc"],
+    hdrs = ["insertion_length_base_differs_from_ref_channel.h"],
+    deps = [
+        ":channel",
+        "//deepvariant:deep_variant_call_struct",
+        "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -363,7 +427,9 @@ cc_library(
     hdrs = ["blank_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:cigar_cc_pb2",
         "//third_party/nucleus/protos:position_cc_pb2",
         "//third_party/nucleus/protos:reads_cc_pb2",
@@ -378,7 +444,9 @@ cc_library(
     hdrs = ["supplementary_alignment_channel.h"],
     deps = [
         ":channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
     ],
 )
@@ -391,8 +459,8 @@ cc_library(
         ":channel",
         ":channel_utils",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
-        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -403,7 +471,9 @@ cc_library(
     deps = [
         ":channel",
         ":homopolymer_indel_quality_channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
     ],
 )
@@ -415,7 +485,9 @@ cc_library(
     deps = [
         ":channel",
         ":homopolymer_indel_quality_channel",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
     ],
 )
@@ -427,9 +499,31 @@ cc_library(
     deps = [
         ":channel",
         ":channel_utils",
+        "//deepvariant:deep_variant_call_struct",
         "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/protos:reads_cc_pb2",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "homopolymer_quality_channels_test",
+    srcs = ["homopolymer_quality_channels_test.cc"],
+    deps = [
+        ":channel_utils",
+        ":homopolymer_deletion_quality_channel",
+        ":homopolymer_insertion_quality_channel",
+        ":inter_homopolymer_insertion_quality_channel",
+        "//deepvariant:deep_variant_call_struct",
+        "//deepvariant:testing_utils",
+        "//deepvariant/protos:deepvariant_cc_pb2",
+        "//third_party/nucleus/io:read_struct",
+        "//third_party/nucleus/protos:reads_cc_pb2",
+        "//third_party/nucleus/testing:cpp_test_utils",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@org_tensorflow//tensorflow/core:test",
     ],
 )

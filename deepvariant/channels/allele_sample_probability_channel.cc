@@ -38,44 +38,45 @@
 #include <string>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "absl/algorithm/container.h"
+#include "absl/strings/str_cat.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 
 namespace learning::genomics::deepvariant {
 
 using learning::genomics::deepvariant::DeepVariantCall;
-using nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 
 void AlleleSampleProbabilityChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   int total_reads = 0;
   int total_reads_supporting_allele = 0;
   const std::string read_key =
-      (read.fragment_name() + "/" + std::to_string(read.read_number()));
+      absl::StrCat(read.fragment_name, "/", std::to_string(read.read_number));
 
   bool found_allele_group = false;
-  for (const auto& [allele, reads] : dv_call.allele_support()) {
-    total_reads += reads.read_names_size();
-    for (const auto& read_name : reads.read_names()) {
-      if (read_name == read_key) {
-        total_reads_supporting_allele = reads.read_names_size();
-        found_allele_group = true;
-        break;
-      }
-    }
-    if (found_allele_group) {
-      break;
+  // Sum every group: allele_support is a hash map with unspecified
+  // iteration order, so stopping at the read's group would make the total
+  // order-dependent.
+  for (const auto& [allele, reads] : dv_call.allele_support) {
+    total_reads += reads.size();
+    if (!found_allele_group && absl::c_linear_search(reads, read_key)) {
+      total_reads_supporting_allele = reads.size();
+      found_allele_group = true;
     }
   }
 
   if (!found_allele_group) {
-    total_reads_supporting_allele = dv_call.ref_support().size();
+    total_reads_supporting_allele = dv_call.ref_support.size();
   }
 
-  total_reads += dv_call.ref_support().size();
+  total_reads += dv_call.ref_support.size();
   data[col] = ScaleColor(total_reads_supporting_allele, total_reads);
 }
 

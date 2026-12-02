@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 
 namespace learning {
@@ -44,7 +45,7 @@ namespace deepvariant {
 void BaseQualityChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   data[col] = ScaleColor(base_quality, options_.base_quality_cap());
 }

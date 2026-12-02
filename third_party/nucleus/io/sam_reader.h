@@ -39,19 +39,21 @@
 #include "absl/strings/string_view.h"
 #include "htslib/hts.h"
 #include "htslib/sam.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/io/reader_base.h"
 #include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/util/samplers.h"
-#include "third_party/nucleus/core/status.h"
-#include "third_party/nucleus/core/statusor.h"
 
 namespace nucleus {
 
 // Alias for the abstract base class for SAM record iterables.
-using SamIterable = Iterable<nucleus::genomics::v1::Read>;
+using SamIterable = Iterable<nucleus::ReadStruct>;
 
 // Define constants for the base modification types.
 const char k5mC[] = "5mC";
@@ -115,6 +117,10 @@ class SamReader : public Reader {
     return FromFile(reads_path, "", options);
   }
 
+  // Parses only the SAM header from reads_path without loading an index file.
+  static StatusOr<nucleus::genomics::v1::SamHeader> ParseHeader(
+      const string& reads_path);
+
   ~SamReader();
 
   // Disable assignment/copy operations
@@ -148,6 +154,7 @@ class SamReader : public Reader {
   // be returned.
   StatusOr<std::shared_ptr<SamIterable>> Query(
       const nucleus::genomics::v1::Range& region) const;
+  StatusOr<std::shared_ptr<SamIterable>> Query(const RangeStruct& region) const;
 
   // Returns True if this SamReader loaded an index file.
   bool HasIndex() const { return idx_ != nullptr; }
@@ -160,7 +167,13 @@ class SamReader : public Reader {
   // not use it! Returns a Status indicating whether the enter was successful.
   ::nucleus::Status PythonEnter() const { return ::nucleus::Status(); }
 
-  bool KeepRead(const nucleus::genomics::v1::Read& read) const;
+  bool KeepRead(const nucleus::ReadStruct& read) const;
+
+  // Checks only the downsampling fraction, advancing the RNG state. Returns
+  // true if the read should be kept based on the downsample_fraction alone.
+  // This is separated from KeepRead so the sampler can be checked before
+  // the expensive ConvertToPb conversion.
+  bool KeepDownsampled() const;
 
   const nucleus::genomics::v1::SamReaderOptions& options() const {
     return options_;
@@ -199,17 +212,29 @@ class SamReader : public Reader {
 
 namespace sam_reader_internal {
 
-// Returns false if Read does not satisfy all of the ReadRequirements.
+// Returns false if Read doesn't satisfy all of the ReadRequirements.
 bool ReadSatisfiesRequirements(
-    const nucleus::genomics::v1::Read& read,
+    const nucleus::ReadStruct& read,
     const nucleus::genomics::v1::ReadRequirements& requirements);
 
+// Validates that a BAM record's tid and mtid fall within [-1, h->n_targets)
+// and have non-null target_name entries when >= 0.
+::nucleus::Status ValidateRecordContigIds(const bam_hdr_t* h, const bam1_t* b);
+
+// Converts a raw htslib BAM record into a ReadStruct.
+::nucleus::Status ConvertToPb(
+    const bam_hdr_t* h, const bam1_t* b,
+    const nucleus::genomics::v1::SamReaderOptions& options,
+    nucleus::ReadStruct* read_message);
 
 }  // namespace sam_reader_internal
 
-
 std::map<string, string> ParseBaseModifications(
-    const nucleus::genomics::v1::Read& read);
+    const nucleus::ReadStruct& read);
+
+// Parses only the SAM header from reads_path without loading an index file.
+StatusOr<nucleus::genomics::v1::SamHeader> ParseSamHeader(
+    const string& reads_path);
 
 }  // namespace nucleus
 

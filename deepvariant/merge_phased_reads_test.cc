@@ -358,6 +358,61 @@ TEST(MergeReads, NotEnoughOverlapBetweenGroups) {
               testing::ElementsAreArray(expected));
 }
 
+TEST(MergeReads, StitchesAcrossUnphasedIntronicGroup) {
+  Merger merger;
+  MergerPeer::SetUnmergedReads(
+      merger,
+      {
+          // Shard 0, region 1 (phased exon 1)
+          {.fragment_name = "read_1",
+           .phase = 1,
+           .region_order = 1,
+           .shard = 0},
+          {.fragment_name = "read_2",
+           .phase = 1,
+           .region_order = 1,
+           .shard = 0},
+          {.fragment_name = "read_3",
+           .phase = 2,
+           .region_order = 1,
+           .shard = 0},
+          // Shard 1, region 1 (unphased intronic partition: all reads phase 0)
+          {.fragment_name = "read_1",
+           .phase = 0,
+           .region_order = 1,
+           .shard = 1},
+          {.fragment_name = "read_2",
+           .phase = 0,
+           .region_order = 1,
+           .shard = 1},
+          {.fragment_name = "read_3",
+           .phase = 0,
+           .region_order = 1,
+           .shard = 1},
+          // Shard 0, region 2 (phased exon 2 with flipped phase relative to
+          // exon 1)
+          {.fragment_name = "read_1",
+           .phase = 2,
+           .region_order = 2,
+           .shard = 0},
+          {.fragment_name = "read_2",
+           .phase = 2,
+           .region_order = 2,
+           .shard = 0},
+          {.fragment_name = "read_3",
+           .phase = 1,
+           .region_order = 2,
+           .shard = 0},
+      });
+  std::vector<MergedPhaseRead> expected = {
+      {.fragment_name = "read_1", .phase = 1, .phase_dist = {{0, 1}, {1, 2}}},
+      {.fragment_name = "read_2", .phase = 1, .phase_dist = {{0, 1}, {1, 2}}},
+      {.fragment_name = "read_3", .phase = 2, .phase_dist = {{0, 1}, {2, 2}}}};
+
+  merger.MergeReads("");
+  EXPECT_THAT(MergerPeer::merged_reads(merger),
+              testing::ElementsAreArray(expected));
+}
 
 }  // namespace deepvariant
 }  // namespace genomics

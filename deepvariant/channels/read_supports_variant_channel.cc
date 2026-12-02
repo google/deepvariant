@@ -31,14 +31,16 @@
 
 #include "deepvariant/channels/read_supports_variant_channel.h"
 
-#include <algorithm>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
+#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 namespace learning {
 namespace genomics {
@@ -54,7 +56,7 @@ ReadSupportsVariantChannel::ReadSupportsVariantChannel(
 void ReadSupportsVariantChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!supports_variant_color_.has_value()) {
     int read_supports_alt = ReadSupportsAlt(dv_call, read, alt_alleles);
@@ -73,29 +75,23 @@ void ReadSupportsVariantChannel::FillRefBase(
 // Does this read support ref, one of the alternative alleles, or an allele we
 // aren't considering?
 int ReadSupportsVariantChannel::ReadSupportsAlt(
-    const DeepVariantCall& dv_call, const Read& read,
+    const DeepVariantCallStruct& dv_call, const Read& read,
     absl::Span<const std::string> alt_alleles) {
-  std::string key =
-      (read.fragment_name() + "/" + std::to_string(read.read_number()));
+  std::string key = absl::StrCat(read.fragment_name, "/", read.read_number);
+  const auto& allele_support = dv_call.allele_support;
 
   // Iterate over all alts, not just alt_alleles.
-  for (const std::string& alt_allele : dv_call.variant().alternate_bases()) {
-    const auto& allele_support = dv_call.allele_support();
-    const bool alt_allele_present_in_call =
-        allele_support.find(alt_allele) != allele_support.cend();
-
-    if (alt_allele_present_in_call) {
-      const auto& supp_read_names = allele_support.at(alt_allele).read_names();
+  for (const std::string& alt_allele : dv_call.variant.alternate_bases) {
+    auto it = allele_support.find(alt_allele);
+    if (it != allele_support.cend()) {
+      const bool alt_in_alt_alleles =
+          absl::c_linear_search(alt_alleles, alt_allele);
+      const auto& supp_read_names = it->second;
       for (const std::string& read_name : supp_read_names) {
-        const bool alt_in_alt_alleles =
-            std::find(alt_alleles.begin(), alt_alleles.end(), alt_allele) !=
-            alt_alleles.end();
         // Read can support an alt we are currently considering (1), a different
         // alt not present in alt_alleles (2), or ref (0).
-        if (read_name == key && alt_in_alt_alleles) {
-          return 1;
-        } else if (read_name == key && !alt_in_alt_alleles) {
-          return 2;
+        if (read_name == key) {
+          return alt_in_alt_alleles ? 1 : 2;
         }
       }
     }

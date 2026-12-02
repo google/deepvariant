@@ -45,19 +45,21 @@ Flags:
 --docker_source Where to pull the Docker image from. Default: google/deepsomatic.
 --bin_version Version of DeepSomatic docker to use
 --customized_model Path to checkpoint directory containing model checkpoint.
---regions Regions passed into both variant calling and som.py.
+--regions Regions passed into both variant calling and Aardvark evaluation.
 --sample_name_normal Sample name to use for normal bam.
 --sample_name_tumor Sample name to use for tumor bam.
 --make_examples_extra_args Flags for make_examples, specified as "flag1=param1,flag2=param2".
 --call_variants_extra_args Flags for call_variants, specified as "flag1=param1,flag2=param2".
 --postprocess_variants_extra_args Flags for postprocess_variants, specified as "flag1=param1,flag2=param2".
---model_preset Preset case study to run: WGS, WES, PACBIO, ONT, FFPE_WGS, FFPE_WES, FFPE_WGS_TUMOR_ONLY, FFPE_WES_TUMOR_ONLY, WGS_TUMOR_ONLY, WES_TUMOR_ONLY, PACBIO_TUMOR_ONLY, ONT_TUMOR_ONLY.
+--model_preset Preset case study to run: WGS, WES, PACBIO, ONT, FFPE_WGS, FFPE_WES, WGS_HG008, PACBIO_HG008, ONT_HG008, WGS_TUMOR_ONLY_HG008, PACBIO_TUMOR_ONLY_HG008, ONT_TUMOR_ONLY_HG008, FFPE_WGS_TUMOR_ONLY, FFPE_WES_TUMOR_ONLY, WGS_TUMOR_ONLY, WES_TUMOR_ONLY, PACBIO_TUMOR_ONLY, ONT_TUMOR_ONLY.
 --pon_filtering Path to PON (panel of normal) VCF. If set, pass --pon_filtering to postprocess_variants.
+--pon_min_af Minimum INFO/AF required for a PON record with AF to filter a call (passed to run_deepsomatic).
+--somatic_min_prob_ratio Minimum P(somatic)/(P(germline)+P(somatic)) ratio for high-purity tumor-only calling (passed to run_deepsomatic).
 --population_vcfs Path to VCFs containing population allele frequencies. Use wildcard pattern.
 --proposed_variants Path to VCF containing proposed variants. In make_examples_extra_args, you must also specify variant_caller=vcf_candidate_importer but not proposed_variants.
 --save_intermediate_results (true|false) If True, keep intermediate outputs from make_examples and call_variants.
---sompy_docker_source Where to pull the som.py Docker image from. Default: pkrusche/hap.py.
---skip_sompy (true|false) If True, skip the som.py evaluation.
+--aardvark_docker_image Docker image to use for Aardvark evaluation. Default: quay.io/biocontainers/aardvark:0.10.5--h4349ce8_0.
+--skip_aardvark (true|false) If True, skip the Aardvark evaluation. (Alias: --skip_sompy)
 --report_title Optional title for reports (VCF stats report and make_examples runtime report).
 
 If model_preset is not specified, the below flags are required:
@@ -80,11 +82,12 @@ USE_CANDIDATE_PARTITION=false
 USE_DEFAULT_PON_FILTERING=false
 USE_GPU=false
 SAVE_INTERMEDIATE_RESULTS=false
-SKIP_SOMPY=false
+SKIP_AARDVARK=false
 # Strings; sorted alphabetically.
+AARDVARK_DOCKER_IMAGE="quay.io/biocontainers/aardvark:0.10.5--h4349ce8_0"
 unset BAM_NORMAL
 BAM_TUMOR=""
-BIN_VERSION="1.10.0"
+BIN_VERSION="1.11.0"
 CALL_VARIANTS_ARGS=""
 CAPTURE_BED=""
 CUSTOMIZED_MODEL=""
@@ -94,6 +97,7 @@ MODEL_PRESET=""
 MODEL_TYPE=""
 NUM_SHARDS="$(nproc)"
 PON_FILTERING=""
+PON_MIN_AF=""
 POPULATION_VCFS=""
 POSTPROCESS_VARIANTS_ARGS=""
 PROPOSED_VARIANTS=""
@@ -102,7 +106,7 @@ REGIONS=""
 REPORT_TITLE=""
 SAMPLE_NAME_NORMAL=""
 SAMPLE_NAME_TUMOR=""
-SOMPY_DOCKER_SOURCE="pkrusche/hap.py"
+SOMATIC_MIN_PROB_RATIO=""
 TRUTH_BED=""
 TRUTH_VCF=""
 
@@ -148,10 +152,10 @@ while (( "$#" )); do
       shift # Remove argument name from processing
       shift # Remove argument value from processing
       ;;
-    --skip_sompy)
-      SKIP_SOMPY="$2"
-      if [[ "${SKIP_SOMPY}" != "true" ]] && [[ "${SKIP_SOMPY}" != "false" ]]; then
-        echo "Error: --SKIP_SOMPY needs to have value (true|false)." >&2
+    --skip_aardvark|--skip_sompy)
+      SKIP_AARDVARK="$2"
+      if [[ "${SKIP_AARDVARK}" != "true" ]] && [[ "${SKIP_AARDVARK}" != "false" ]]; then
+        echo "Error: $1 needs to have value (true|false)." >&2
         echo "$USAGE" >&2
         exit 1
       fi
@@ -263,6 +267,16 @@ while (( "$#" )); do
       shift # Remove argument name from processing
       shift # Remove argument value from processing
       ;;
+    --pon_min_af)
+      PON_MIN_AF="$2"
+      shift # Remove argument name from processing
+      shift # Remove argument value from processing
+      ;;
+    --somatic_min_prob_ratio)
+      SOMATIC_MIN_PROB_RATIO="$2"
+      shift # Remove argument name from processing
+      shift # Remove argument value from processing
+      ;;
     --population_vcfs)
       POPULATION_VCFS="$2"
       shift # Remove argument name from processing
@@ -273,8 +287,13 @@ while (( "$#" )); do
       shift # Remove argument name from processing
       shift # Remove argument value from processing
       ;;
+    --aardvark_docker_image)
+      AARDVARK_DOCKER_IMAGE="$2"
+      shift # Remove argument name from processing
+      shift # Remove argument value from processing
+      ;;
     --sompy_docker_source)
-      SOMPY_DOCKER_SOURCE="$2"
+      echo "Warning: --sompy_docker_source is deprecated and ignored; use --aardvark_docker_image instead." >&2
       shift # Remove argument name from processing
       shift # Remove argument value from processing
       ;;
@@ -313,10 +332,12 @@ done
 ## Presets
 # These settings specify the commonly run case studies
 GCS_DATA_DIR="gs://deepvariant"  # Or you can use "https://storage.googleapis.com/deepvariant"
+NIST_HG008_FTP="https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data_somatic/HG008/Liss_lab"
+NIST_HG008_TRUTH_FTP="${NIST_HG008_FTP}/analysis/NIST_HG008-T_somatic-smvar_DraftBenchmark_V0.4-20261006/GRCh38"
 BASE="${HOME}/custom-case-study"
 
 declare -a extra_args
-declare -a sompy_args
+declare -a prepare_args
 declare -a docker_args
 
 if [[ "${MODEL_PRESET}" = "WGS" ]]; then
@@ -327,7 +348,7 @@ if [[ "${MODEL_PRESET}" = "WGS" ]]; then
   BAM_NORMAL="${BAM_NORMAL:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-wgs-case-study/S1395_WGS_NS_N_1.bwa.dedup.bam}"
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-wgs-case-study/S1395_WGS_NS_T_1.bwa.dedup.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 elif [[ "${MODEL_PRESET}" = "WGS_TUMOR_ONLY" ]]; then
   MODEL_TYPE="WGS_TUMOR_ONLY"
   BASE="${HOME}/deepsomatic-case-studies"
@@ -336,7 +357,7 @@ elif [[ "${MODEL_PRESET}" = "WGS_TUMOR_ONLY" ]]; then
   BAM_NORMAL=""
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-wgs-case-study/S1395_WGS_NS_T_1.bwa.dedup.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 elif [[ "${MODEL_PRESET}" = "WES" ]]; then
    MODEL_TYPE="WES"
   BASE="${HOME}/deepsomatic-case-studies"
@@ -375,7 +396,7 @@ elif [[ "${MODEL_PRESET}" = "PACBIO" ]]; then
   fi
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-pacbio-case-study/HCC1395.pacbio.tumor.GRCh38.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 elif [[ "${MODEL_PRESET}" = "PACBIO_TUMOR_ONLY" ]]; then
   MODEL_TYPE="PACBIO_TUMOR_ONLY"
   BASE="${HOME}/deepsomatic-case-studies"
@@ -383,7 +404,7 @@ elif [[ "${MODEL_PRESET}" = "PACBIO_TUMOR_ONLY" ]]; then
   BAM_NORMAL=""
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-pacbio-case-study/HCC1395.pacbio.tumor.GRCh38.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 elif [[ "${MODEL_PRESET}" = "ONT" ]]; then
   MODEL_TYPE="ONT"
   BASE="${HOME}/deepsomatic-case-studies"
@@ -394,7 +415,7 @@ elif [[ "${MODEL_PRESET}" = "ONT" ]]; then
   SAMPLE_NAME_TUMOR="1395_tumor_ont"
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-ont-case-study/1395_Tumor_ONT.50x.GRCh38.sorted.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 elif [[ "${MODEL_PRESET}" = "ONT_TUMOR_ONLY" ]]; then
   MODEL_TYPE="ONT_TUMOR_ONLY"
   BASE="${HOME}/deepsomatic-case-studies"
@@ -405,7 +426,7 @@ elif [[ "${MODEL_PRESET}" = "ONT_TUMOR_ONLY" ]]; then
   SAMPLE_NAME_TUMOR="1395_tumor_ont"
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-ont-case-study/1395_Tumor_ONT.50x.GRCh38.sorted.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 
 elif [[ "${MODEL_PRESET}" = "FFPE_WGS" ]]; then
   MODEL_TYPE="FFPE_WGS"
@@ -418,7 +439,7 @@ elif [[ "${MODEL_PRESET}" = "FFPE_WGS" ]]; then
   SAMPLE_NAME_TUMOR="1395_tumor_ffpe_wgs"
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-ffpe-wgs-case-study/FFG_IL_T_6h.bwa.dedup.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 
 elif [[ "${MODEL_PRESET}" = "FFPE_WES" ]]; then
   MODEL_TYPE="FFPE_WES"
@@ -444,7 +465,7 @@ elif [[ "${MODEL_PRESET}" = "FFPE_WGS_TUMOR_ONLY" ]]; then
   SAMPLE_NAME_TUMOR="1395_tumor_ffpe_wgs"
   BAM_TUMOR="${BAM_TUMOR:=${GCS_DATA_DIR}/deepsomatic-case-studies/deepsomatic-ffpe-wgs-case-study/FFG_IL_T_6h.bwa.dedup.bam}"
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
-  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
+  TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.curated_hp14_tr15_slop3.bed}"
 
 elif [[ "${MODEL_PRESET}" = "FFPE_WES_TUMOR_ONLY" ]]; then
   MODEL_TYPE="FFPE_WES_TUMOR_ONLY"
@@ -459,9 +480,78 @@ elif [[ "${MODEL_PRESET}" = "FFPE_WES_TUMOR_ONLY" ]]; then
   TRUTH_VCF="${TRUTH_VCF:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/high-confidence_sINDEL_sSNV_in_HC_regions_v1.2.1.merged.vcf.gz}"
   TRUTH_BED="${TRUTH_BED:=${GCS_DATA_DIR}/deepsomatic-case-studies/SEQC2-S1395-truth/High-Confidence_Regions_v1.2.bed}"
 
+elif [[ "${MODEL_PRESET}" = "WGS_HG008" ]]; then
+  MODEL_TYPE="WGS"
+  BASE="${HOME}/deepsomatic-case-studies"
+
+  REF="${REF:=${GCS_DATA_DIR}/deepsomatic-case-studies/GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta}"
+  BAM_NORMAL="${BAM_NORMAL:=${NIST_HG008_FTP}/BCM_Illumina-WGS_20240313/HG008-N-D_Illumina_169x_GRCh38-GIABv3.bam}"
+  BAM_TUMOR="${BAM_TUMOR:=${NIST_HG008_FTP}/BCM_Illumina-WGS_20240313/HG008-T_Illumina_195x_GRCh38-GIABv3.bam}"
+  SAMPLE_NAME_NORMAL="${SAMPLE_NAME_NORMAL:=HG008_normal}"
+  SAMPLE_NAME_TUMOR="${SAMPLE_NAME_TUMOR:=HG008_tumor}"
+  TRUTH_VCF="${TRUTH_VCF:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed}"
+
+elif [[ "${MODEL_PRESET}" = "PACBIO_HG008" ]]; then
+  MODEL_TYPE="PACBIO"
+  BASE="${HOME}/deepsomatic-case-studies"
+
+  REF="${REF:=${GCS_DATA_DIR}/deepsomatic-case-studies/GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta}"
+  BAM_NORMAL="${BAM_NORMAL:=${NIST_HG008_FTP}/BCM_Revio_20240313/HG008-N-D_PacBio-HiFi-Revio_20240313_68x_GRCh38-GIABv3.bam}"
+  BAM_TUMOR="${BAM_TUMOR:=${NIST_HG008_FTP}/BCM_Revio_20240313/HG008-T_PacBio-HiFi-Revio_20240313_106x_GRCh38-GIABv3.bam}"
+  SAMPLE_NAME_NORMAL="${SAMPLE_NAME_NORMAL:=HG008_normal}"
+  SAMPLE_NAME_TUMOR="${SAMPLE_NAME_TUMOR:=HG008_tumor}"
+  TRUTH_VCF="${TRUTH_VCF:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed}"
+
+elif [[ "${MODEL_PRESET}" = "ONT_HG008" ]]; then
+  MODEL_TYPE="ONT"
+  BASE="${HOME}/deepsomatic-case-studies"
+
+  REF="${REF:=${GCS_DATA_DIR}/deepsomatic-case-studies/GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta}"
+  BAM_NORMAL="${BAM_NORMAL:=${NIST_HG008_FTP}/Northeastern_ONT-std_20240422/HG008-N-D_GRCh38-GIABv3_ONT-R1041-dorado_0.5.3_5mC_5hmC_94x.bam}"
+  BAM_TUMOR="${BAM_TUMOR:=${NIST_HG008_FTP}/UCSC_ONT_20231003/HG008-T_GRCh38_GIABv3_ONT-R10.4.1-doradov0.3.4-5mCG-5hmC_63x_UCSC_20230905.bam}"
+  SAMPLE_NAME_NORMAL="${SAMPLE_NAME_NORMAL:=HG008_normal}"
+  SAMPLE_NAME_TUMOR="${SAMPLE_NAME_TUMOR:=HG008_tumor}"
+  TRUTH_VCF="${TRUTH_VCF:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed}"
+
+elif [[ "${MODEL_PRESET}" = "WGS_TUMOR_ONLY_HG008" ]]; then
+  MODEL_TYPE="WGS_TUMOR_ONLY"
+  BASE="${HOME}/deepsomatic-case-studies"
+
+  REF="${REF:=${GCS_DATA_DIR}/deepsomatic-case-studies/GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta}"
+  BAM_NORMAL=""
+  BAM_TUMOR="${BAM_TUMOR:=${NIST_HG008_FTP}/BCM_Illumina-WGS_20240313/HG008-T_Illumina_195x_GRCh38-GIABv3.bam}"
+  SAMPLE_NAME_TUMOR="${SAMPLE_NAME_TUMOR:=HG008_tumor}"
+  TRUTH_VCF="${TRUTH_VCF:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed}"
+
+elif [[ "${MODEL_PRESET}" = "PACBIO_TUMOR_ONLY_HG008" ]]; then
+  MODEL_TYPE="PACBIO_TUMOR_ONLY"
+  BASE="${HOME}/deepsomatic-case-studies"
+
+  REF="${REF:=${GCS_DATA_DIR}/deepsomatic-case-studies/GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta}"
+  BAM_NORMAL=""
+  BAM_TUMOR="${BAM_TUMOR:=${NIST_HG008_FTP}/BCM_Revio_20240313/HG008-T_PacBio-HiFi-Revio_20240313_106x_GRCh38-GIABv3.bam}"
+  SAMPLE_NAME_TUMOR="${SAMPLE_NAME_TUMOR:=HG008_tumor}"
+  TRUTH_VCF="${TRUTH_VCF:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed}"
+
+elif [[ "${MODEL_PRESET}" = "ONT_TUMOR_ONLY_HG008" ]]; then
+  MODEL_TYPE="ONT_TUMOR_ONLY"
+  BASE="${HOME}/deepsomatic-case-studies"
+
+  REF="${REF:=${GCS_DATA_DIR}/deepsomatic-case-studies/GRCh38_GIABv3_no_alt_analysis_set_maskedGRC_decoys_MAP2K3_KMT2C_KCNJ18.fasta}"
+  BAM_NORMAL=""
+  BAM_TUMOR="${BAM_TUMOR:=${NIST_HG008_FTP}/UCSC_ONT_20231003/HG008-T_GRCh38_GIABv3_ONT-R10.4.1-doradov0.3.4-5mCG-5hmC_63x_UCSC_20230905.bam}"
+  SAMPLE_NAME_TUMOR="${SAMPLE_NAME_TUMOR:=HG008_tumor}"
+  TRUTH_VCF="${TRUTH_VCF:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_tumorvariants.vcf.gz}"
+  TRUTH_BED="${TRUTH_BED:=${NIST_HG008_TRUTH_FTP}/HG008-T_somatic_smvar_benchmark_v0.4_GRCh38_all.bed}"
+
 else
   if [[ -n "${MODEL_PRESET}" ]]; then
-    echo "Error: --model_preset must be one of WGS, WES, PACBIO, ONT, FFPE_WGS, FFPE_WES, FFPE_WGS_TUMOR_ONLY, FFPE_WES_TUMOR_ONLY, WGS_TUMOR_ONLY, WES_TUMOR_ONLY, PACBIO_TUMOR_ONLY, ONT_TUMOR_ONLY." >&2
+    echo "Error: --model_preset must be one of WGS, WES, PACBIO, ONT, FFPE_WGS, FFPE_WES, WGS_HG008, PACBIO_HG008, ONT_HG008, WGS_TUMOR_ONLY_HG008, PACBIO_TUMOR_ONLY_HG008, ONT_TUMOR_ONLY_HG008, FFPE_WGS_TUMOR_ONLY, FFPE_WES_TUMOR_ONLY, WGS_TUMOR_ONLY, WES_TUMOR_ONLY, PACBIO_TUMOR_ONLY, ONT_TUMOR_ONLY." >&2
     exit 1
   fi
 fi
@@ -494,7 +584,7 @@ fi
 
 if [[ ! -z "${CAPTURE_BED}" ]]; then
   extra_args+=( --regions "/input/$(basename "$CAPTURE_BED")")
-  sompy_args+=( -T "${INPUT_DIR}/$(basename $CAPTURE_BED)")
+  prepare_args+=( --capture_bed "${INPUT_DIR}/$(basename "$CAPTURE_BED")")
 fi
 
 if [[ "${SAVE_INTERMEDIATE_RESULTS}" == "true" ]]; then
@@ -516,10 +606,11 @@ echo "BUILD_DOCKER: ${BUILD_DOCKER}"
 echo "DRY_RUN: ${DRY_RUN}"
 echo "USE_GPU: ${USE_GPU}"
 echo "SAVE_INTERMEDIATE_RESULTS: ${SAVE_INTERMEDIATE_RESULTS}"
-echo "SKIP_SOMPY: ${SKIP_SOMPY}"
+echo "SKIP_AARDVARK: ${SKIP_AARDVARK}"
 echo "USE_CANDIDATE_PARTITION: ${USE_CANDIDATE_PARTITION}"
 echo "USE_DEFAULT_PON_FILTERING: ${USE_DEFAULT_PON_FILTERING}"
 echo "# Strings; sorted alphabetically."
+echo "AARDVARK_DOCKER_IMAGE: ${AARDVARK_DOCKER_IMAGE}"
 echo "BAM_NORMAL: ${BAM_NORMAL}"
 echo "BAM_TUMOR: ${BAM_TUMOR}"
 echo "DOCKER_SOURCE: ${DOCKER_SOURCE}"
@@ -537,7 +628,6 @@ echo "PROPOSED_VARIANTS: ${PROPOSED_VARIANTS}"
 echo "REF: ${REF}"
 echo "REGIONS: ${REGIONS}"
 echo "REPORT_TITLE: ${REPORT_TITLE}"
-echo "SOMPY_DOCKER_SOURCE: ${SOMPY_DOCKER_SOURCE}"
 echo "TRUTH_BED: ${TRUTH_BED}"
 echo "TRUTH_VCF: ${TRUTH_VCF}"
 echo "========================="
@@ -563,7 +653,11 @@ function copy_gs_or_http_file() {
     local trimmed_file
     trimmed_file=$(echo "$file_item" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
     if [[ "$trimmed_file" == http* ]]; then
-      if curl --output /dev/null --silent --head --fail "$trimmed_file"; then
+      local status=0
+      run --skip-dry-run-print curl -L --retry 5 --connect-timeout 15 \
+        --max-time 60 --output /dev/null --silent --head --fail \
+        "\"${trimmed_file}\"" || status=1
+      if [[ "${status}" == 0 ]]; then
         run echo "Copying from \"$trimmed_file\" to \"$2\""
         run aria2c -c -x10 -s10 "$trimmed_file" -d "$2"
       else
@@ -571,7 +665,7 @@ function copy_gs_or_http_file() {
       fi
     elif [[ "$trimmed_file" == gs://* ]]; then
       status=0
-      run --skip-dry-run-print gsutil -q stat "$trimmed_file" || status=1
+      run --skip-dry-run-print gcloud storage objects list --stat "$trimmed_file" || status=1
       if [[ $status == 0 ]]; then
         run echo "Copying from \"$trimmed_file\" to \"$2\""
         # Skip the file if it exists.
@@ -661,6 +755,126 @@ function copy_data() {
   fi
 }
 
+function verify_required_file() {
+  local file_path="$1"
+  local label="$2"
+  if [[ ! -s "${file_path}" ]]; then
+    echo "Error: Required ${label} file is missing or empty after copy_data:" \
+      "${file_path}" >&2
+    exit 1
+  fi
+}
+
+function verify_bam_and_index_files() {
+  local bam_list="$1"
+  local label="$2"
+  local -a bam_items=()
+  local bam_item
+  IFS=',' read -r -a bam_items <<< "${bam_list}"
+  for bam_item in "${bam_items[@]}"; do
+    local trimmed_bam
+    trimmed_bam=$(
+      echo "${bam_item}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+    )
+    if [[ -z "${trimmed_bam}" ]]; then
+      continue
+    fi
+    local bam_base
+    bam_base=$(basename -- "${trimmed_bam}")
+    verify_required_file "${INPUT_DIR}/${bam_base}" "${label}"
+    if [[ "${trimmed_bam}" == *".cram" ]]; then
+      local crai_short
+      crai_short=$(basename -- "${trimmed_bam%.cram}.crai")
+      if [[ ! -s "${INPUT_DIR}/${crai_short}" ]] && \
+         [[ ! -s "${INPUT_DIR}/${bam_base}.crai" ]]; then
+        echo "Error: Required ${label} index (.crai) is missing or empty" \
+          "after copy_data for ${bam_base}" >&2
+        exit 1
+      fi
+    else
+      local bai_short
+      bai_short=$(basename -- "${trimmed_bam%.bam}.bai")
+      if [[ ! -s "${INPUT_DIR}/${bai_short}" ]] && \
+         [[ ! -s "${INPUT_DIR}/${bam_base}.bai" ]]; then
+        echo "Error: Required ${label} index (.bai) is missing or empty" \
+          "after copy_data for ${bam_base}" >&2
+        exit 1
+      fi
+    fi
+  done
+}
+
+function verify_copied_data() {
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    return
+  fi
+
+  if [[ -z "${REF}" ]]; then
+    echo "Error: Need to set --ref" >&2
+    exit 1
+  fi
+  local ref_base
+  ref_base=$(basename -- "${REF}")
+  verify_required_file "${INPUT_DIR}/${ref_base}.gz" "reference FASTA"
+  if [[ ! -s "${INPUT_DIR}/${ref_base}.gz.fai" ]] && \
+     [[ ! -s "${INPUT_DIR}/${ref_base}.fai" ]]; then
+    echo "Error: Required reference FASTA index (.fai) is missing or empty" \
+      "after copy_data for ${ref_base}" >&2
+    exit 1
+  fi
+  if [[ ! -s "${INPUT_DIR}/${ref_base}.gz.gzi" ]] && \
+     [[ ! -s "${INPUT_DIR}/${ref_base}.gzi" ]]; then
+    echo "Error: Required reference bgzip index (.gzi) is missing or empty" \
+      "after copy_data for ${ref_base}.gz" >&2
+    exit 1
+  fi
+
+  verify_bam_and_index_files "${BAM_TUMOR}" "tumor alignment"
+  if [[ -n "${BAM_NORMAL}" ]]; then
+    verify_bam_and_index_files "${BAM_NORMAL}" "normal alignment"
+  fi
+
+  if [[ "${SKIP_AARDVARK}" == "false" ]]; then
+    if [[ -z "${TRUTH_BED}" ]] || [[ -z "${TRUTH_VCF}" ]]; then
+      echo "Error: --truth_bed and --truth_vcf are required unless" \
+        "--skip_aardvark is true." >&2
+      exit 1
+    fi
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${TRUTH_BED}")" "truth BED"
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${TRUTH_VCF}")" "truth VCF"
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${TRUTH_VCF}").tbi" "truth VCF index (.tbi)"
+  fi
+
+  if [[ -n "${CAPTURE_BED}" ]]; then
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${CAPTURE_BED}")" "capture BED"
+  fi
+  if [[ -n "${PROPOSED_VARIANTS}" ]]; then
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${PROPOSED_VARIANTS}")" \
+      "proposed variants VCF"
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${PROPOSED_VARIANTS}").tbi" \
+      "proposed variants index (.tbi)"
+  fi
+  if [[ -n "${REGIONS}" ]]; then
+    if [[ "${REGIONS}" == http* ]] || [[ "${REGIONS}" == gs://* ]]; then
+      verify_required_file \
+        "${INPUT_DIR}/$(basename -- "${REGIONS}")" "regions BED"
+    fi
+  fi
+  if [[ -n "${PON_FILTERING}" ]]; then
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${PON_FILTERING}")" "PON VCF"
+    verify_required_file \
+      "${INPUT_DIR}/$(basename -- "${PON_FILTERING}").tbi" \
+      "PON VCF index (.tbi)"
+  fi
+}
+
 function setup_test() {
   if [[ "${DRY_RUN}" == "true" ]]; then
     return
@@ -722,12 +936,11 @@ function get_docker_image() {
       tf.test.is_gpu_available() or exit(1)' \
       2> /dev/null || exit 1"
   fi
-  # Pull som.py image earlier too. If there's any issues we can fail early.
-  if [[ "${SKIP_SOMPY}" == "false" ]]; then
-    SOMPY_VERSION="v0.3.9"
+  # Pull Aardvark image earlier too. If there's any issues we can fail early.
+  if [[ "${SKIP_AARDVARK}" == "false" ]]; then
     # Pulling twice in case the first one times out.
-    run "sudo docker pull ${SOMPY_DOCKER_SOURCE}:${SOMPY_VERSION} || \
-      (sleep 5 ; sudo docker pull ${SOMPY_DOCKER_SOURCE}:${SOMPY_VERSION})"
+    run "sudo docker pull ${AARDVARK_DOCKER_IMAGE} || \
+      (sleep 5 ; sudo docker pull ${AARDVARK_DOCKER_IMAGE})"
   fi
 }
 
@@ -736,7 +949,7 @@ function setup_args() {
     run echo "Copy from gs:// path ${CUSTOMIZED_MODEL} to ${INPUT_DIR}/"
     # Check if it's saved Model
     saved_modelpath=${CUSTOMIZED_MODEL}/saved_model.pb
-    using_saved_model=$(gsutil -q stat "$saved_modelpath" || echo 1)
+    using_saved_model=$(gcloud storage objects list --stat "$saved_modelpath" || echo 1)
     if [[ $using_saved_model != 1 ]]; then
       echo "Using saved model"
       run mkdir -p "${INPUT_DIR}/savedmodel"
@@ -745,11 +958,12 @@ function setup_args() {
       extra_args+=( --customized_model "/input/savedmodel")
     else
       echo "Using checkpoint"
-      run gcloud storage cp "${CUSTOMIZED_MODEL}".data-00000-of-00001 "${INPUT_DIR}/model.ckpt.data-00000-of-00001"
-      run gcloud storage cp "${CUSTOMIZED_MODEL}".index "${INPUT_DIR}/model.ckpt.index"
+      run gcloud storage cp "${CUSTOMIZED_MODEL}".data-* "${INPUT_DIR}/"
+      run gcloud storage cp "${CUSTOMIZED_MODEL}".index "${INPUT_DIR}/"
+      model_prefix="$(basename "${CUSTOMIZED_MODEL}")"
       CUSTOMIZED_MODEL_DIR="$(dirname "${CUSTOMIZED_MODEL}")"
-      run "gcloud storage cp ${CUSTOMIZED_MODEL_DIR}/example_info.json ${INPUT_DIR}/example_info.json"
-      extra_args+=( --customized_model "/input/model.ckpt")
+      run "gcloud storage cp ${CUSTOMIZED_MODEL_DIR}/example_info.json ${INPUT_DIR}/example_info.json" || true
+      extra_args+=( --customized_model "/input/${model_prefix}")
     fi
   else
     run echo "No custom model specified."
@@ -778,10 +992,10 @@ function setup_args() {
   if [[ -n "${REGIONS}" ]]; then
     if [[ "${REGIONS}" = http* ]] || [[ "${REGIONS}" = gs://* ]]; then
       extra_args+=( --regions "/input/$(basename "$REGIONS")")
-      sompy_args+=( -T "${INPUT_DIR}/$(basename "$REGIONS")")
+      prepare_args+=( --regions "${INPUT_DIR}/$(basename "$REGIONS")")
     else
-      extra_args+=( --regions "${REGIONS}")
-      sompy_args+=( -l "${REGIONS}")
+      extra_args+=( --regions "\"${REGIONS}\"")
+      prepare_args+=( --regions "\"${REGIONS}\"")
     fi
   fi
   # If you're running an older version (before 1.2) that doesn't have this flag,
@@ -821,6 +1035,12 @@ function run_deepsomatic_with_docker() {
   if [[ ! -z "${PON_FILTERING}" ]]; then
     extra_args+=( --pon_filtering "/input/$(basename "$PON_FILTERING")" )
   fi
+  if [[ ! -z "${PON_MIN_AF}" ]]; then
+    extra_args+=( --pon_min_af "${PON_MIN_AF}" )
+  fi
+  if [[ ! -z "${SOMATIC_MIN_PROB_RATIO}" ]]; then
+    extra_args+=( --somatic_min_prob_ratio "${SOMATIC_MIN_PROB_RATIO}" )
+  fi
   if [[ ! -z "${SAMPLE_NAME_NORMAL}" ]]; then
     extra_args+=( --sample_name_normal "${SAMPLE_NAME_NORMAL}" )
   fi
@@ -850,35 +1070,62 @@ function run_deepsomatic_with_docker() {
   echo
 }
 
-function run_sompy() {
-  ## Evaluation: run som.py
-  run echo "Start evaluation with som.py..."
-  UNCOMPRESSED_REF="${INPUT_DIR}/$(basename $REF)"
-  # Uncompress fa into  a writable directory. Index file was downloaded earlier.
-  # shellcheck disable=SC2027
-  # shellcheck disable=SC2046
-  # shellcheck disable=SC2086
-  run "zcat <"${INPUT_DIR}/$(basename $REF).gz" >"${UNCOMPRESSED_REF}""
+function run_aardvark() {
+  ## Evaluation: prepare somatic VCFs/BED and run aardvark compare
+  run echo "Start evaluation with Aardvark..."
+  UNCOMPRESSED_REF="${INPUT_DIR}/$(basename "$REF")"
+  REF_FAI="${UNCOMPRESSED_REF}.fai"
+  if [[ "${DRY_RUN}" != "true" ]] && [[ ! -f "${REF_FAI}" ]] && [[ -f "${UNCOMPRESSED_REF}.gz.fai" ]]; then
+    cp "${UNCOMPRESSED_REF}.gz.fai" "${REF_FAI}"
+  fi
+  if [[ "${DRY_RUN}" == "true" ]] || [[ ! -f "${UNCOMPRESSED_REF}" ]]; then
+    # Uncompress fa into a writable directory. Index file was downloaded earlier.
+    # shellcheck disable=SC2027
+    # shellcheck disable=SC2046
+    # shellcheck disable=SC2086
+    run "zcat <"${INPUT_DIR}/$(basename $REF).gz" >"${UNCOMPRESSED_REF}""
+  fi
 
-  SOMPY_VERSION="v0.3.9"
+  AARDVARK_PREP_DIR="${OUTPUT_DIR}/$2.prepared"
   # shellcheck disable=SC2027
   # shellcheck disable=SC2046
   # shellcheck disable=SC2086
   # shellcheck disable=SC2145
   run "( sudo docker run -i \
-  -v "${INPUT_DIR}:${INPUT_DIR}" \
-  -v "${OUTPUT_DIR}:${OUTPUT_DIR}" \
-  ${SOMPY_DOCKER_SOURCE}:${SOMPY_VERSION} /opt/hap.py/bin/som.py \
-    "${INPUT_DIR}/$(basename $TRUTH_VCF)" \
-    "${OUTPUT_DIR}/$1" \
-    --restrict-regions "${INPUT_DIR}/$(basename $TRUTH_BED)" \
-    -r "${UNCOMPRESSED_REF}" \
-    -o "${OUTPUT_DIR}/$2.output" \
-    --feature-table generic \
-    ${sompy_args[@]-} \
+    -v "${INPUT_DIR}:${INPUT_DIR}" \
+    -v "${OUTPUT_DIR}:${OUTPUT_DIR}" \
+    "${IMAGE}" \
+    prepare_somatic_aardvark \
+      --query_vcf "${OUTPUT_DIR}/$1" \
+      --truth_vcf "${INPUT_DIR}/$(basename $TRUTH_VCF)" \
+      --truth_bed "${INPUT_DIR}/$(basename $TRUTH_BED)" \
+      --ref_fai "${REF_FAI}" \
+      --output_dir "${AARDVARK_PREP_DIR}" \
+      --threads "${NUM_SHARDS}" \
+      ${prepare_args[@]-} \
+  ) 2>&1 | tee "${LOG_DIR}/$2_prepare.log""
+
+  # shellcheck disable=SC2027
+  # shellcheck disable=SC2046
+  # shellcheck disable=SC2086
+  # shellcheck disable=SC2145
+  run "( sudo docker run -i \
+    -v "${INPUT_DIR}:${INPUT_DIR}" \
+    -v "${OUTPUT_DIR}:${OUTPUT_DIR}" \
+    "${AARDVARK_DOCKER_IMAGE}" \
+    aardvark compare \
+      --reference "${UNCOMPRESSED_REF}" \
+      --truth-vcf "${AARDVARK_PREP_DIR}/truth.prepared.vcf.gz" \
+      --query-vcf "${AARDVARK_PREP_DIR}/query.prepared.vcf.gz" \
+      --regions "${AARDVARK_PREP_DIR}/eval_regions.bed" \
+      --compare-label "$2" \
+      --threads "${NUM_SHARDS}" \
+      --output-dir "${OUTPUT_DIR}/$2.output" \
   ) 2>&1 | tee "${LOG_DIR}/$2.log""
   if [[ "${DRY_RUN}" != "true" ]]; then
-    echo "${SOMPY_VERSION}" > "${LOG_DIR}/sompy_version.log"
+    echo "${AARDVARK_DOCKER_IMAGE}" > "${LOG_DIR}/aardvark_version.log"
+    awk -F'\t' 'NR==1 || ($2=="GT" && $3=="ALL" && ($4=="PASS" || $4=="ALL"))' \
+      "${OUTPUT_DIR}/$2.output/summary.tsv" | column -t -s $'\t'
   fi
   run echo "Done."
 }
@@ -890,19 +1137,13 @@ function main() {
   # Get or build Docker image first, before downloading data.
   # They're independent steps, but might be nice to know if the Docker soource
   # doesn't exist.
-  if [[ ${DOCKER_SOURCE} =~ ^gcr.io ]] || [[ ${SOMPY_DOCKER_SOURCE} =~ ^gcr.io ]]; then
-    run "gcloud auth print-access-token | sudo docker login -u oauth2accesstoken --password-stdin https://gcr.io"
-  fi
   get_docker_image
   copy_data
+  verify_copied_data
   setup_args
   run_deepsomatic_with_docker
-  if [[ "${SKIP_SOMPY}" == "false" ]]; then
-    if [[ "${DRY_RUN}" == "true" ]]; then
-      run_sompy "${OUTPUT_VCF}" "sompy"
-    else
-      run_sompy "${OUTPUT_VCF}" "sompy" 2>&1 | tee "${LOG_DIR}/sompy.log"
-    fi
+  if [[ "${SKIP_AARDVARK}" == "false" ]]; then
+    run_aardvark "${OUTPUT_VCF}" "aardvark"
   fi
 }
 

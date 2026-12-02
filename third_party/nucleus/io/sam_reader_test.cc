@@ -32,6 +32,7 @@
 
 #include "third_party/nucleus/io/sam_reader.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -43,13 +44,40 @@
 #include <gmock/gmock-more-matchers.h>
 
 #include "tensorflow/core/platform/test.h"
+#include "absl/strings/str_cat.h"
+#include "htslib/hts.h"
+#include "htslib/sam.h"
+#include "third_party/nucleus/core/status_matchers.h"
+#include "third_party/nucleus/io/hts_path.h"
 #include "third_party/nucleus/io/sam_writer.h"
 #include "third_party/nucleus/testing/protocol-buffer-matchers.h"
 #include "third_party/nucleus/testing/test_utils.h"
 #include "third_party/nucleus/util/utils.h"
-#include "third_party/nucleus/core/status_matchers.h"
 
 namespace nucleus {
+
+std::vector<nucleus::genomics::v1::Read> GetProtos(
+    const std::unique_ptr<SamReader>& reader) {
+  std::vector<nucleus::genomics::v1::Read> protos;
+  auto iter = reader->Iterate();
+  if (iter.ok()) {
+    for (const auto& rs : as_vector(iter.ValueOrDie())) {
+      protos.push_back(ReadStructToProto(rs));
+    }
+  }
+  return protos;
+}
+
+std::vector<nucleus::genomics::v1::Read> GetProtos(
+    const StatusOr<std::shared_ptr<SamIterable>>& status_or_iter) {
+  std::vector<nucleus::genomics::v1::Read> protos;
+  if (status_or_iter.ok()) {
+    for (const auto& rs : as_vector(status_or_iter.ValueOrDie())) {
+      protos.push_back(ReadStructToProto(rs));
+    }
+  }
+  return protos;
+}
 
 using nucleus::genomics::v1::LinearAlignment;
 using nucleus::genomics::v1::Range;
@@ -61,6 +89,7 @@ using nucleus::proto::IgnoringFieldPaths;
 using nucleus::proto::Partially;
 using std::vector;
 using ::testing::IsEmpty;
+
 using ::testing::Key;
 using ::testing::Pointwise;
 using ::testing::SizeIs;
@@ -81,16 +110,41 @@ TEST(ReadBamFile, MatchesGolden) {
           .ValueOrDie());
   vector<Read> golden =
       ReadProtosFromTFRecord<Read>(GetTestData(kSamGoldStandardFilename));
-  EXPECT_THAT(
-      as_vector(reader->Iterate()),
-      Pointwise(IgnoringFieldPaths({"info"}, EqualsProto()), golden));
+  EXPECT_THAT(GetProtos(reader),
+              Pointwise(IgnoringFieldPaths({"info"}, EqualsProto()), golden));
 }
 
 TEST(SamReaderTest, TestIteration) {
   std::unique_ptr<SamReader> reader = std::move(
       SamReader::FromFile(GetTestData(kSamTestFilename), SamReaderOptions())
           .ValueOrDie());
-  EXPECT_THAT(as_vector(reader->Iterate()), SizeIs(6));
+  EXPECT_THAT(GetProtos(reader), SizeIs(6));
+}
+
+TEST(SamReaderTest, ParseHeaderMatchesFromFile) {
+  std::unique_ptr<SamReader> reader = std::move(
+      SamReader::FromFile(GetTestData(kSamTestFilename), SamReaderOptions())
+          .ValueOrDie());
+  SamHeader header_from_file =
+      ParseSamHeader(GetTestData(kSamTestFilename)).ValueOrDie();
+  EXPECT_THAT(header_from_file, EqualsProto(reader->Header()));
+
+  std::unique_ptr<SamReader> bam_reader = std::move(
+      SamReader::FromFile(GetTestData(kBamTestFilename), SamReaderOptions())
+          .ValueOrDie());
+  SamHeader bam_header_from_file =
+      ParseSamHeader(GetTestData(kBamTestFilename)).ValueOrDie();
+  EXPECT_THAT(bam_header_from_file, EqualsProto(bam_reader->Header()));
+}
+
+TEST(SamReaderTest, ParseHeaderFailsOnMissingFile) {
+  EXPECT_THAT(ParseSamHeader("missing.bam"),
+              IsNotOKWithMessage("Could not open missing.bam"));
+}
+
+TEST(SamReaderTest, ParseHeaderFailsOnHeaderlessSam) {
+  EXPECT_THAT(ParseSamHeader(GetTestData("headerless.sam")),
+              IsNotOKWithMessage("Could not parse file with bad SAM header"));
 }
 
 // test_oq.sam is used for this test where original scores all set to 'C'
@@ -107,7 +161,7 @@ TEST(SamReaderTest, TestAlignedQualityOQ) {
 
   // Test compares aligned_quality field that is read from test_oq.sam with
   // golden set.
-  auto reads = as_vector(reader->Iterate());
+  auto reads = GetProtos(reader);
   std::vector<Read> golden;
   for (const auto& record : reads) {
     Read golden_read;
@@ -138,7 +192,7 @@ TEST(SamReaderTest, TestAlignedQualityOQWhenTagIsNotPresent) {
 
   // Test compares aligned_quality field that is read from test_oq.sam with
   // golden set.
-  auto reads = as_vector(reader->Iterate());
+  auto reads = GetProtos(reader);
   std::vector<Read> golden;
   for (const auto& record : reads) {
     EXPECT_EQ(record.aligned_quality().size(), 0);
@@ -156,6 +210,172 @@ TEST(SamReaderTest, TestFailIfParseAuxFieldsIsNotSetWithUseOriginalOqualities) {
       "to true");
 }
 
+// Verify that strip_base_quality_scores produces reads identical to normal reads
+// except that aligned_quality is replaced with zeros. This is the same result
+// as preprocessing a BAM with: samtools view | awk '{$11="*"}' | samtools view
+TEST(SamReaderTest, TestStripBaseQualityScoresMatchesNormalExceptQuality) {
+  // Read normally.
+  auto normal_reader = std::move(
+      SamReader::FromFile(GetTestData(kSamTestFilename), SamReaderOptions())
+          .ValueOrDie());
+  auto normal_reads = GetProtos(normal_reader);
+
+  // Read with quality stripping.
+  SamReaderOptions strip_options;
+  strip_options.set_strip_base_quality_scores(true);
+  auto strip_reader = std::move(
+      SamReader::FromFile(GetTestData(kSamTestFilename), strip_options)
+          .ValueOrDie());
+  auto stripped_reads = GetProtos(strip_reader);
+
+  ASSERT_EQ(normal_reads.size(), stripped_reads.size());
+  for (size_t i = 0; i < normal_reads.size(); ++i) {
+    const auto& normal = normal_reads[i];
+    const auto& stripped = stripped_reads[i];
+
+    // Everything except aligned_quality should be identical.
+    EXPECT_THAT(stripped,
+                IgnoringFieldPaths({"aligned_quality"}, EqualsProto(normal)));
+
+    // aligned_quality should be all-zeros with the same length as the
+    // normal read's aligned_sequence.
+    EXPECT_EQ(stripped.aligned_quality().size(),
+              normal.aligned_sequence().size());
+    for (char c : stripped.aligned_quality()) {
+      EXPECT_EQ(c, '\0');
+    }
+
+    // Sanity check: the normal read should have had real quality scores.
+    EXPECT_FALSE(normal.aligned_quality().empty());
+  }
+}
+
+// Verifies that the early downsampling optimization in SamIterableBase::Next
+// produces the same read count as the Python test_downsampling test in
+// sam_test.py. The expected counts are deterministic for a given seed because
+// FractionalSampler uses a seeded mt19937_64.
+TEST(SamReaderTest, TestDownsamplingIterate) {
+  // These expected counts match the Python test: 'iterate' mode with test.bam.
+  // test.bam has 106 reads and the expected counts below are the same ones
+  // verified in sam_test.py test_downsampling with seed=12345.
+  struct TestCase {
+    double fraction;
+    int seed;
+    size_t expected_count;
+  };
+  std::vector<TestCase> cases = {
+      {1.0, 12345, 106}, {0.5, 12345, 59}, {0.25, 12345, 31}};
+  for (const auto& tc : cases) {
+    SamReaderOptions options;
+    options.set_downsample_fraction(tc.fraction);
+    options.set_random_seed(tc.seed);
+    auto reader =
+        std::move(SamReader::FromFile(GetTestData(kBamTestFilename), options)
+                      .ValueOrDie());
+    auto reads = GetProtos(reader);
+    EXPECT_EQ(reads.size(), tc.expected_count)
+        << "fraction=" << tc.fraction << " seed=" << tc.seed;
+  }
+}
+
+// Verifies that downsampling is deterministic: identical seeds produce
+// identical reads, while different seeds produce different downsampled sets.
+TEST(SamReaderTest, TestDownsamplingSeeded) {
+  auto get_reads = [](double fraction, int seed) {
+    SamReaderOptions options;
+    options.set_downsample_fraction(fraction);
+    options.set_random_seed(seed);
+    auto reader =
+        std::move(SamReader::FromFile(GetTestData(kBamTestFilename), options)
+                      .ValueOrDie());
+    return GetProtos(reader);
+  };
+
+  auto reads_seed42_a = get_reads(0.5, 42);
+  auto reads_seed42_b = get_reads(0.5, 42);
+  auto reads_seed999 = get_reads(0.5, 999);
+
+  // Same seed produces identical reads.
+  ASSERT_EQ(reads_seed42_a.size(), reads_seed42_b.size());
+  for (size_t i = 0; i < reads_seed42_a.size(); ++i) {
+    EXPECT_EQ(reads_seed42_a[i].fragment_name(),
+              reads_seed42_b[i].fragment_name());
+  }
+
+  // Different seeds produce different read sets.
+  bool identical = (reads_seed42_a.size() == reads_seed999.size());
+  if (identical) {
+    for (size_t i = 0; i < reads_seed42_a.size(); ++i) {
+      if (reads_seed42_a[i].fragment_name() !=
+          reads_seed999[i].fragment_name()) {
+        identical = false;
+        break;
+      }
+    }
+  }
+  EXPECT_FALSE(identical);
+}
+
+// Verifies that ReadRequirements filtering works correctly in conjunction with
+// downsampling, specifically exercising the RawReadSatisfiesRequirements fast
+// path in SamIterableBase::Next.
+TEST(SamReaderTest, TestDownsamplingWithReadRequirements) {
+  // Test 1: On test.sam (6 reads), filtering unaligned reads (1 unmapped).
+  {
+    auto make_options = [](double fraction) {
+      SamReaderOptions options;
+      options.mutable_read_requirements()->set_keep_unaligned(false);
+      options.set_downsample_fraction(fraction);
+      options.set_random_seed(12345);
+      return options;
+    };
+    auto reads_no_ds = GetProtos(std::move(
+        SamReader::FromFile(GetTestData(kSamTestFilename), make_options(0.0))
+            .ValueOrDie()));
+    auto reads_ds_full = GetProtos(std::move(
+        SamReader::FromFile(GetTestData(kSamTestFilename), make_options(1.0))
+            .ValueOrDie()));
+    EXPECT_EQ(reads_no_ds.size(), 5);
+    ASSERT_EQ(reads_ds_full.size(), reads_no_ds.size());
+    for (size_t i = 0; i < reads_no_ds.size(); ++i) {
+      EXPECT_EQ(reads_ds_full[i].fragment_name(),
+                reads_no_ds[i].fragment_name());
+    }
+  }
+
+  // Test 2: On test.bam (106 reads), filtering by min_mapping_quality=38.
+  {
+    auto make_options = [](double fraction) {
+      SamReaderOptions options;
+      options.mutable_read_requirements()->set_keep_unaligned(false);
+      options.mutable_read_requirements()->set_min_mapping_quality(38);
+      options.set_downsample_fraction(fraction);
+      options.set_random_seed(12345);
+      return options;
+    };
+    auto reads_no_ds = GetProtos(std::move(
+        SamReader::FromFile(GetTestData(kBamTestFilename), make_options(0.0))
+            .ValueOrDie()));
+    auto reads_ds_full = GetProtos(std::move(
+        SamReader::FromFile(GetTestData(kBamTestFilename), make_options(1.0))
+            .ValueOrDie()));
+    auto reads_ds_half = GetProtos(std::move(
+        SamReader::FromFile(GetTestData(kBamTestFilename), make_options(0.5))
+            .ValueOrDie()));
+
+    EXPECT_EQ(reads_no_ds.size(), 104);
+    ASSERT_EQ(reads_ds_full.size(), reads_no_ds.size());
+    for (size_t i = 0; i < reads_no_ds.size(); ++i) {
+      EXPECT_EQ(reads_ds_full[i].fragment_name(),
+                reads_no_ds[i].fragment_name());
+    }
+    for (const auto& read : reads_ds_half) {
+      EXPECT_TRUE(read.has_alignment());
+      EXPECT_GE(read.alignment().mapping_quality(), 38);
+    }
+  }
+}
+
 TEST(SamReaderTest, TestEmptyAuxFieldsToKeepReadsEverything) {
   SamReaderOptions samReaderOptions;
   samReaderOptions.set_aux_field_handling(
@@ -163,7 +383,7 @@ TEST(SamReaderTest, TestEmptyAuxFieldsToKeepReadsEverything) {
   std::unique_ptr<SamReader> reader = std::move(
       SamReader::FromFile(GetTestData(kSamTestFilename), samReaderOptions)
           .ValueOrDie());
-  auto reads = as_vector(reader->Iterate());
+  auto reads = GetProtos(reader);
   EXPECT_THAT(reads[0].info(),
               UnorderedElementsAre(Key("NM"), Key("MD"), Key("AS"), Key("XS"),
                                    Key("RG")));
@@ -178,7 +398,7 @@ TEST(SamReaderTest, TestSetAuxFieldsToKeep) {
   std::unique_ptr<SamReader> reader = std::move(
       SamReader::FromFile(GetTestData(kSamTestFilename), samReaderOptions)
           .ValueOrDie());
-  auto reads = as_vector(reader->Iterate());
+  auto reads = GetProtos(reader);
   EXPECT_THAT(reads[0].info(), UnorderedElementsAre(Key("NM")));
 }
 
@@ -202,7 +422,7 @@ TEST(SamReaderTest, TestIterationRespectsReadRequirements) {
   std::unique_ptr<SamReader> reader = std::move(
       SamReader::FromFile(GetTestData(kSamTestFilename), options)
           .ValueOrDie());
-  EXPECT_THAT(as_vector(reader->Iterate()), SizeIs(5));
+  EXPECT_THAT(GetProtos(reader), SizeIs(5));
 }
 
 TEST(SamReaderTest, TestSamHeaderExtraction) {
@@ -261,7 +481,7 @@ TEST(SamReaderTest, TestMatePosition) {
     std::unique_ptr<SamReader> reader = std::move(
         SamReader::FromFile(GetTestData(kBamTestFilename), SamReaderOptions())
             .ValueOrDie());
-    std::vector<Read> reads = as_vector(reader->Iterate());
+    std::vector<Read> reads = GetProtos(reader);
     Read r = reads[0];
     EXPECT_TRUE(r.has_next_mate_position());
     r.mutable_next_mate_position()->set_position(-1);
@@ -277,7 +497,7 @@ TEST(SamReaderTest, TestMatePosition) {
   {
     std::unique_ptr<SamReader> reader = std::move(
         SamReader::FromFile(output_filename, SamReaderOptions()).ValueOrDie());
-    std::vector<Read> reads = as_vector(reader->Iterate());
+    std::vector<Read> reads = GetProtos(reader);
     ASSERT_EQ(1u, reads.size());
     auto read = reads[0];
     EXPECT_FALSE(read.has_next_mate_position());
@@ -308,19 +528,19 @@ class SamReaderQueryTest : public ::testing::Test {
 //   chr20:10,010,000-10,011,000 | wc -l
 */
 TEST_F(SamReaderQueryTest, SimpleQueriesWork) {
-  EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr20", 9999999, 10000000))),
+  EXPECT_THAT(GetProtos(reader_->Query(MakeRange("chr20", 9999999, 10000000))),
               SizeIs(45));
-  EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr20", 9999999, 10000100))),
+  EXPECT_THAT(GetProtos(reader_->Query(MakeRange("chr20", 9999999, 10000100))),
               SizeIs(106));
-  EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr20", 999999, 10000000))),
+  EXPECT_THAT(GetProtos(reader_->Query(MakeRange("chr20", 999999, 10000000))),
               SizeIs(45));
-  EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr20", 999999, 100000000))),
+  EXPECT_THAT(GetProtos(reader_->Query(MakeRange("chr20", 999999, 100000000))),
               SizeIs(106));
-  EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr20", 999999, 2000000))),
+  EXPECT_THAT(GetProtos(reader_->Query(MakeRange("chr20", 999999, 2000000))),
               IsEmpty());
-  EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr10", 9999999, 10000000))),
+  EXPECT_THAT(GetProtos(reader_->Query(MakeRange("chr10", 9999999, 10000000))),
               IsEmpty());
-  EXPECT_THAT(as_vector(reader_->Query(MakeRange("chr1", 0, 100000000))),
+  EXPECT_THAT(GetProtos(reader_->Query(MakeRange("chr1", 0, 100000000))),
               IsEmpty());
 }
 
@@ -335,36 +555,32 @@ TEST_F(SamReaderQueryTest, ThatRangeIsExactlyCorrect) {
   const int end_exclusive0 = 10000010;
 
   // To start, our read is present in the full interval query over it.
-  EXPECT_THAT(as_vector(reader_->Query(
+  EXPECT_THAT(GetProtos(reader_->Query(
                   MakeRange(chrom, start_inclusive0, end_exclusive0))),
               Contains(Partially(EqualsProto<Read>(read_proto))));
   // The read occurs when it fully spans the interval.
-  EXPECT_THAT(as_vector(reader_->Query(
+  EXPECT_THAT(GetProtos(reader_->Query(
                   MakeRange(chrom, start_inclusive0 + 1, end_exclusive0 - 1))),
               Contains(Partially(EqualsProto<Read>(read_proto))));
   // The read occurs when the read starts/ends within the interval.
-  EXPECT_THAT(
-      as_vector(
-          reader_->Query(
-              MakeRange(chrom, start_inclusive0 + 5, end_exclusive0 + 5))),
-      Contains(Partially(EqualsProto<Read>(read_proto))));
-  EXPECT_THAT(
-      as_vector(
-          reader_->Query(
-              MakeRange(chrom, start_inclusive0 - 5, end_exclusive0 - 5))),
-      Contains(Partially(EqualsProto<Read>(read_proto))));
+  EXPECT_THAT(GetProtos(reader_->Query(
+                  MakeRange(chrom, start_inclusive0 + 5, end_exclusive0 + 5))),
+              Contains(Partially(EqualsProto<Read>(read_proto))));
+  EXPECT_THAT(GetProtos(reader_->Query(
+                  MakeRange(chrom, start_inclusive0 - 5, end_exclusive0 - 5))),
+              Contains(Partially(EqualsProto<Read>(read_proto))));
 
   // Tests that the read occurs exactly when the interval end overlaps the first
   // base of the read from the left.
   const int left_start = start_inclusive0 - 10;
   EXPECT_THAT(
       // start_inclusive0 + 1 includes the first left base of the read.
-      as_vector(reader_->Query(
-          MakeRange(chrom, left_start, start_inclusive0 + 1))),
+      GetProtos(
+          reader_->Query(MakeRange(chrom, left_start, start_inclusive0 + 1))),
       Contains(Partially(EqualsProto<Read>(read_proto))));
   EXPECT_THAT(
       // start_inclusive0 *does not* include the first left base of the read.
-      as_vector(reader_->Query(MakeRange(chrom, left_start, start_inclusive0))),
+      GetProtos(reader_->Query(MakeRange(chrom, left_start, start_inclusive0))),
       Not(Contains(Partially(EqualsProto<Read>(read_proto)))));
 
   // Tests that the read occurs exactly when the interval start overlaps the
@@ -372,12 +588,12 @@ TEST_F(SamReaderQueryTest, ThatRangeIsExactlyCorrect) {
   const int right_end = end_exclusive0 + 10;
   EXPECT_THAT(
       // end_exclusive0 - 1 includes the last base of the read.
-      as_vector(
+      GetProtos(
           reader_->Query(MakeRange(chrom, end_exclusive0 - 1, right_end))),
       Contains(Partially(EqualsProto<Read>(read_proto))));
   EXPECT_THAT(
       // end_exclusive0 *does not* include the last base of the read.
-      as_vector(reader_->Query(MakeRange(chrom, end_exclusive0, right_end))),
+      GetProtos(reader_->Query(MakeRange(chrom, end_exclusive0, right_end))),
       Not(Contains(Partially(EqualsProto<Read>(read_proto)))));
 }
 
@@ -392,28 +608,28 @@ TEST_F(SamReaderQueryTest, QueriedRespectsReadRequirements) {
   Range range = MakeRange("chr20", 9999999, 10000100);
 
   // Without any read requirements we have 106 reads.
-  EXPECT_THAT(as_vector(reader_->Query(range)), SizeIs(106));
+  EXPECT_THAT(GetProtos(reader_->Query(range)), SizeIs(106));
 
   // Initializing the read requirements enforces things like proper placement,
   // which cuts out one read.
   options_.mutable_read_requirements();
   RecreateReader();
-  EXPECT_THAT(as_vector(reader_->Query(range)), SizeIs(105));
+  EXPECT_THAT(GetProtos(reader_->Query(range)), SizeIs(105));
 
   // There are two reads that don't have a MAPQ60. The 0 MAPQ is flagged as
   // unmapped, and there is another with MAPQ of 37. We test below that we get
   // the right number of reads for each configuration of requirements.
   options_.mutable_read_requirements()->set_keep_unaligned(true);
   RecreateReader();
-  EXPECT_THAT(as_vector(reader_->Query(range)), SizeIs(106));
+  EXPECT_THAT(GetProtos(reader_->Query(range)), SizeIs(106));
 
   options_.mutable_read_requirements()->set_keep_unaligned(false);
   RecreateReader();
-  EXPECT_THAT(as_vector(reader_->Query(range)), SizeIs(105));
+  EXPECT_THAT(GetProtos(reader_->Query(range)), SizeIs(105));
 
   options_.mutable_read_requirements()->set_min_mapping_quality(38);
   RecreateReader();
-  EXPECT_THAT(as_vector(reader_->Query(range)), SizeIs(104));
+  EXPECT_THAT(GetProtos(reader_->Query(range)), SizeIs(104));
 }
 
 TEST_F(SamReaderQueryTest, ReadAfterClose) {
@@ -425,15 +641,23 @@ TEST_F(SamReaderQueryTest, ReadAfterClose) {
 }
 
 TEST_F(SamReaderQueryTest, NextFailsOnReleasedIterable) {
-  Read read;
   std::shared_ptr<SamIterable> it = reader_->Iterate().ValueOrDie();
   ASSERT_THAT(it->Release(), IsOK());
-  EXPECT_THAT(it->Next(&read), IsNotOKWithMessage("Reader is not alive"));
+  ReadStruct read_struct;
+  EXPECT_THAT(it->Next(&read_struct),
+              IsNotOKWithMessage("Reader is not alive"));
 }
 
 namespace sam_reader_internal {
 
 class ReadRequirementTest : public ::testing::Test {
+ protected:
+  bool ReadSatisfiesRequirements(const Read& read,
+                                 const ReadRequirements& reqs) {
+    return sam_reader_internal::ReadSatisfiesRequirements(
+        ProtoToReadStruct(read), reqs);
+  }
+
  protected:
   Read read_;
   ReadRequirements reqs_;
@@ -550,7 +774,8 @@ TEST(Parse5mCAuxTagTest, BasicCase) {
   const std::vector<int> ml = {1, 2, 3, 4, 5};
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
-  std::string c_m_str = ParseBaseModifications(read)[nucleus::k5mC];
+  std::string c_m_str =
+      ParseBaseModifications(ProtoToReadStruct(read))[nucleus::k5mC];
   std::vector<uint8_t> methylated_sites(c_m_str.begin(), c_m_str.end());
   std::vector<std::uint8_t> expected{0, 0, 0, 1,
                                      0, 0, 0, 2,
@@ -570,7 +795,8 @@ TEST(Parse5mCAuxTagTest, MultipleModifications) {
   const std::vector<int> ml = {1, 1, 1, 1, 1, 2, 2, 2, 2, 2};
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
-  std::string c_m_str = ParseBaseModifications(read)[nucleus::k5mC];
+  std::string c_m_str =
+      ParseBaseModifications(ProtoToReadStruct(read))[nucleus::k5mC];
   std::vector<uint8_t> methylated_sites(c_m_str.begin(), c_m_str.end());
   std::vector<std::uint8_t> expected{0, 0, 0, 2,
                                      0, 0, 0, 2,
@@ -590,7 +816,8 @@ TEST(Parse5mCAuxTagTest, ThreeModifications) {
   const std::vector<int> ml = {1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1};
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
-  std::string c_m_str = ParseBaseModifications(read)[nucleus::k5mC];
+  std::string c_m_str =
+      ParseBaseModifications(ProtoToReadStruct(read))[nucleus::k5mC];
   std::vector<uint8_t> methylated_sites(c_m_str.begin(), c_m_str.end());
   std::vector<uint8_t> expected{0, 0, 0, 2,
                                      0, 0, 0, 2,
@@ -610,7 +837,8 @@ TEST(Parse5mCAuxTagTest, VariableMMDelta) {
   const std::vector<int> ml = {0, 0, 0, 0, 0, 1, 2};
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
-  std::string c_m_str = ParseBaseModifications(read)[nucleus::k5mC];
+  std::string c_m_str =
+      ParseBaseModifications(ProtoToReadStruct(read))[nucleus::k5mC];
   std::vector<uint8_t> methylated_sites(c_m_str.begin(), c_m_str.end());
   std::vector<uint8_t> expected{1, 0, 0,
                                      0, 0, 0,
@@ -632,7 +860,8 @@ TEST(Parse5mCAuxTagTest, ReverseStrandModifications) {
   const std::vector<int> ml = {1, 1, 1, 1, 1};
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
-  std::string c_m_str = ParseBaseModifications(read)[nucleus::k5mC];
+  std::string c_m_str =
+      ParseBaseModifications(ProtoToReadStruct(read))[nucleus::k5mC];
   std::vector<uint8_t> methylated_sites(c_m_str.begin(), c_m_str.end());
   std::vector<uint8_t> expected{0, 0, 0, 0, 0, 1, 1, 1, 1, 1};
   EXPECT_EQ(methylated_sites, expected);
@@ -649,7 +878,7 @@ TEST(Parse5mCAuxTagTest, MismatchMNTag) {
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
   nucleus::SetInfoField("MN", 11, &read);  // Read with mismatched length.
-  auto base_modifications = ParseBaseModifications(read);
+  auto base_modifications = ParseBaseModifications(ProtoToReadStruct(read));
   EXPECT_TRUE(base_modifications.empty());
 }
 
@@ -664,7 +893,7 @@ TEST(Parse5mCAuxTagTest, MatchMNTag) {
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
   nucleus::SetInfoField("MN", 10, &read);  // Read with matched length.
-  auto base_modifications = ParseBaseModifications(read);
+  auto base_modifications = ParseBaseModifications(ProtoToReadStruct(read));
   EXPECT_FALSE(base_modifications.empty());
 }
 
@@ -678,7 +907,7 @@ TEST(Parse6mATagTest, Parse5mCand6mA) {
   const std::vector<int> ml = {7, 8, 9, 1, 2, 3, 4};
   nucleus::SetInfoField("MM",  mm, &read);
   nucleus::SetInfoField("ML", ml, &read);
-  auto base_modifications = ParseBaseModifications(read);
+  auto base_modifications = ParseBaseModifications(ProtoToReadStruct(read));
   std::string c_5mc_str = base_modifications[nucleus::k5mC];
   std::string c_6ma_str = base_modifications[nucleus::k6mA];
   std::vector<uint8_t> bm_5mc_sites(c_5mc_str.begin(), c_5mc_str.end());
@@ -696,7 +925,6 @@ TEST(Parse6mATagTest, Parse5mCand6mA) {
                                     4, 0, 0, 0};
   EXPECT_EQ(bm_6ma_sites, expected_6ma);
 }
-
 
 }  // namespace sam_reader_internal
 

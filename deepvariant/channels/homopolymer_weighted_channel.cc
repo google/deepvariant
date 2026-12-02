@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/strings/string_view.h"
 
@@ -55,7 +56,7 @@ HomopolymerWeightedChannel::HomopolymerWeightedChannel(
 void HomopolymerWeightedChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!read_homopolymer_weighted_color_vector_.has_value()) {
     std::vector<std::uint8_t> homopolymer_weighted = HomopolymerWeighted(read);
@@ -71,7 +72,7 @@ void HomopolymerWeightedChannel::FillRefBase(
     const std::string& ref_bases) {
   if (!ref_homopolymer_weighted_color_vector_.has_value()) {
     Read refRead;
-    refRead.set_aligned_sequence(ref_bases);
+    refRead.aligned_sequence = ref_bases;
     std::vector<std::uint8_t> homopolymer_weighted =
         HomopolymerWeighted(refRead);
     ref_homopolymer_weighted_color_vector_ =
@@ -86,8 +87,8 @@ std::vector<std::uint8_t> HomopolymerWeightedChannel::HomopolymerWeighted(
   // Generates a vector reflecting the number of repeats observed.
   // ATCGGGAA
   // 11133322
-  std::vector<std::uint8_t> homopolymer(read.aligned_sequence().size(), 0);
-  const absl::string_view seq = read.aligned_sequence();
+  std::vector<std::uint8_t> homopolymer(read.aligned_sequence.size(), 0);
+  const absl::string_view seq = read.aligned_sequence;
   int current_weight = 1;
   for (int i = 1; i < seq.size(); i++) {
     if (seq[i] == seq[i - 1]) {

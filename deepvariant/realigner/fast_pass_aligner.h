@@ -32,32 +32,31 @@
 #ifndef LEARNING_GENOMICS_DEEPVARIANT_REALIGNER_FAST_PASS_ALIGNER_H_
 #define LEARNING_GENOMICS_DEEPVARIANT_REALIGNER_FAST_PASS_ALIGNER_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
-#include <list>
-#include <map>
 #include <memory>
-#include <set>
-#include <utility>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "deepvariant/protos/realigner.pb.h"
+#include "deepvariant/realigner/global_align_simd.h"
 #include "deepvariant/realigner/ssw.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/node_hash_map.h"
-#include "absl/memory/memory.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
 #include "third_party/nucleus/protos/reads.pb.h"
-#include "re2/re2.h"
 
 namespace learning {
 namespace genomics {
 namespace deepvariant {
 
-using nucleus::genomics::v1::CigarUnit;
+using nucleus::ReadStruct;
+
 using nucleus::genomics::v1::LinearAlignment;
-using nucleus::genomics::v1::Position;
 
 struct ReadId {
   ReadId() : is_set(false), id(0) {}
@@ -103,7 +102,8 @@ struct KmerOccurrence {
 // position.
 struct ReadAlignment {
   static constexpr uint16_t kNotAligned = std::numeric_limits<uint16_t>::max();
-  ReadAlignment() : position(kNotAligned), cigar(""), score(0) {}
+  ReadAlignment()
+      : position(kNotAligned), read_aligned_from_pos(0), cigar(""), score(0) {}
 
   ReadAlignment(uint16_t position_param, absl::string_view cigar_param,
                 int score_param)
@@ -111,16 +111,21 @@ struct ReadAlignment {
 
   bool operator==(const ReadAlignment& that) const {
     return score == that.score && position == that.position &&
-           cigar == that.cigar;
+           cigar == that.cigar &&
+           read_aligned_from_pos == that.read_aligned_from_pos;
   }
 
   void reset() {
     score = 0;
     position = kNotAligned;
     cigar = "";
+    read_aligned_from_pos = 0;
   }
 
   uint16_t position;
+  // If read is partially aligned to haplotype, this field is set to the
+  // position in the haplotype where the read is aligned from.
+  uint16_t read_aligned_from_pos = 0;
   string cigar;
   int score;
 };
@@ -128,15 +133,14 @@ struct ReadAlignment {
 // Cigar operation is defined by operation type and its length.
 struct CigarOp {
   CigarOp()
-      : operation(nucleus::genomics::v1::CigarUnit::OPERATION_UNSPECIFIED),
-        length(0) {}
-  CigarOp(CigarUnit::Operation op, int len) : operation(op), length(len) {}
+      : operation(nucleus::CigarOpType::OPERATION_UNSPECIFIED), length(0) {}
+  CigarOp(nucleus::CigarOpType op, int len) : operation(op), length(len) {}
 
   bool operator==(const CigarOp& that) const {
     return operation == that.operation && length == that.length;
   }
 
-  CigarUnit::Operation operation;
+  nucleus::CigarOpType operation;
   int length;
 };
 
@@ -148,10 +152,13 @@ struct CigarOp {
 // is a number of matched bases. This way we can order haplotypes by number of
 // supporting reads.
 struct HaplotypeReadsAlignment {
-  HaplotypeReadsAlignment() : haplotype_index(0), haplotype_score(0) {}
+  HaplotypeReadsAlignment()
+      : haplotype_index(0), haplotype_score(0), haplotype_to_ref_score(0) {}
   HaplotypeReadsAlignment(size_t haplotype_index, int score,
                           absl::Span<const ReadAlignment> read_alignment_scores)
-      : haplotype_index(haplotype_index), haplotype_score(score) {
+      : haplotype_index(haplotype_index),
+        haplotype_score(score),
+        haplotype_to_ref_score(0) {
     this->read_alignment_scores.assign(read_alignment_scores.begin(),
                                        read_alignment_scores.end());
   }
@@ -182,8 +189,8 @@ struct HaplotypeReadsAlignment {
   // Cigar string for haplotype against reference alignment.
   string cigar;
 
-  // Cigar as a list of CigarOp
-  std::list<CigarOp> cigar_ops;
+  // Cigar as a vector of CigarOp
+  std::vector<CigarOp> cigar_ops;
 
   // Hypolotype to reference position.
   uint64_t ref_pos;
@@ -196,6 +203,15 @@ struct HaplotypeReadsAlignment {
 
   // If true the haplotype is a reference.
   bool is_reference;
+
+  // Alignment score for haplotype against reference.
+  int haplotype_to_ref_score = 0;
+};
+
+struct OriginalAlignmentInfo {
+  bool is_aligned = false;
+  int left_soft_clips = 0;
+  int right_soft_clips = 0;
 };
 
 // Calculate a shift for each position of a haplotype from a haplotype to
@@ -203,10 +219,15 @@ struct HaplotypeReadsAlignment {
 void SetPositionsMap(size_t haplotype_size,
                      HaplotypeReadsAlignment* hyplotype_alignment);
 
-void MergeCigarOp(const CigarOp& op, int read_len, std::list<CigarOp>* cigar);
+// Merges `op` onto the end of `cigar` without exceeding `read_len` aligned
+// bases. If `op` cancels a trailing INS/DEL, only one base is cancelled and
+// the rest of `op` is dropped.
+void MergeCigarOp(const CigarOp& op, int read_len, std::vector<CigarOp>* cigar);
+
+std::optional<uint64_t> EncodeKmer(absl::string_view kmer);
 
 using KmerIndexType =
-    absl::flat_hash_map<absl::string_view, std::vector<KmerOccurrence>>;
+    absl::flat_hash_map<uint64_t, std::vector<KmerOccurrence>>;
 
 // Align a set of reads to a target sequence.
 // This class is intended for realigning reads to haplotypes (graph paths)
@@ -233,24 +254,42 @@ using KmerIndexType =
 // alignment for the final result.
 class FastPassAligner {
  public:
+  void Reset();
   void set_reference(absl::string_view reference);
   void set_reads(const std::vector<string>& reads);
+  void set_reads(absl::Span<const nucleus::ReadStruct> reads);
   std::vector<string> get_reads() const { return reads_; }
   void set_ref_start(absl::string_view chromosome, uint64_t position);
   void set_haplotypes(const std::vector<string>& haplotypes);
   void set_normalize_reads(bool normalize_reads) {
     normalize_reads_ = normalize_reads;
   }
+  void set_diagnostics_dir(absl::string_view diagnostics_dir) {
+    diagnostics_dir_ = string(diagnostics_dir);
+  }
+  void set_contig_length(int64_t contig_length) {
+    contig_length_ = contig_length;
+  }
+  void set_use_dbg_exp(bool use_dbg_exp) { use_dbg_exp_ = use_dbg_exp; }
+  void set_global_haplotype_alignment(bool global_haplotype_alignment) {
+    global_haplotype_alignment_ = global_haplotype_alignment;
+  }
+  void set_global_read_alignment(bool global_read_alignment) {
+    global_read_alignment_ = global_read_alignment;
+  }
   uint8_t get_match_score() const { return match_score_; }
   uint8_t get_mismatch_penalty() const { return mismatch_penalty_; }
   void set_options(const AlignerOptions& options);
+  void set_haplotype_options(const AlignerOptions& options);
   void set_is_debug(bool is_debug) { debug_out_ = is_debug; }
   void set_debug_read_id(int read_id) { debug_read_id_ = read_id; }
   void set_ref_prefix_len(int ref_prefix_len) {
     ref_prefix_len_ = ref_prefix_len;
+    check_coverage_ = (ref_prefix_len_ > 0 || ref_suffix_len_ > 0);
   }
   void set_ref_suffix_len(int ref_suffix_len) {
     ref_suffix_len_ = ref_suffix_len;
+    check_coverage_ = (ref_prefix_len_ > 0 || ref_suffix_len_ > 0);
   }
   int16_t get_ssw_alignment_score_threshold() const {
     return ssw_alignment_score_threshold_;
@@ -260,18 +299,56 @@ class FastPassAligner {
   // then by merging haplotype to reference cigars and reads to haplotype
   // cigars.
   // This function is an entry point for FastPassAligner.
-  std::unique_ptr<std::vector<nucleus::genomics::v1::Read>> AlignReads(
-      absl::Span<const nucleus::genomics::v1::Read> reads_param);
+  std::unique_ptr<std::vector<nucleus::ReadStruct>> AlignReads(
+      absl::Span<const nucleus::ReadStruct> reads_param);
+
+  // Alternative way to align reads instead of SSW. This is needed to allow
+  // alignment of shorter haplotypes without introducing artificial indels.
+  // Global alignment is performed using DP algorithm with the scoring schema
+  // defined by match_score_, mismatch_penalty_, gap_opening_penalty_,
+  // gap_extending_penalty_. To make it global alignment, the first row and
+  // first column of the DP matrix are initialized to 0. In addition the
+  // best score in the DP matrix is searched along the last row rather than
+  // using the bottom right corner of the matrix.
+  struct GlobalAlignment {
+    GlobalAlignment()
+        : sw_score(0),
+          ref_begin(0),
+          ref_end(0),
+          query_begin(0),
+          query_end(0),
+          cigar_string("") {}
+    int sw_score;
+    int ref_begin;
+    int ref_end;
+    int query_begin;
+    int query_end;
+    std::string cigar_string;
+  };
+
+  GlobalAlignment GlobalAlign(absl::string_view query, absl::string_view target,
+                              int edge_range = 0) const;
 
   // Build K-mer index for all reads.
   void BuildIndex();
 
   KmerIndexType GetKmerIndex() const { return kmer_index_; }
 
+  // Alingn reads to haplotypes by simply comparing strings. This way we will
+  // be able align all the reads that are aligned to haplotypes w/o indels.
+  void FastAlignReadsToHaplotypes();
+
+  // Update position map for each haplotype. Position map stores shifts for
+  // each position of a haplotype in respect to haplotype to reference
+  // alignment. This map helps to quickly calculate reference position for
+  // a read from a read to haplotype alignment.
+  void CalculatePositionMaps();
+
   // Align all reads to a haplotype using fast pass alignment.
   void FastAlignReadsToHaplotype(
       absl::string_view haplotype, int* haplotype_score,
-      std::vector<ReadAlignment>* haplotype_read_alignment_scores);
+      std::vector<ReadAlignment>* haplotype_read_alignment_scores,
+      int hap_index = 0);
 
   // Align reads to haplotypes using SSW library. Only reads that could not
   // be aligned with FastAlignReadsToHaplotype are aligned here.
@@ -307,27 +384,34 @@ class FastPassAligner {
   //    operations of length 1 at a time.
   // 3. Different logic is implemented for each type of merges: =:=, DEL:=,
   //    =:DEL, INS:=, =:INS, DEL:DEL, INS:INS, DEL:INS
-  void CalculateReadToRefAlignment(
-      size_t read_index,
-      const ReadAlignment& read_to_haplotype_alignment,
-      const std::list<CigarOp>& haplotype_to_ref_cigar_ops_input,
-      std::list<CigarOp>* read_to_ref_cigar_ops) const;
+  bool CalculateReadToRefAlignment(
+      size_t read_index, const ReadAlignment& read_to_haplotype_alignment,
+      absl::Span<const CigarOp> haplotype_to_ref_cigar_ops_input,
+      std::vector<CigarOp>* read_to_ref_cigar_ops) const;
 
-  bool IsAlignmentNormalized(
-    const std::list<CigarOp>& cigar,
-    int ref_offset,
-    absl::string_view read_sequence) const;
+  bool IsAlignmentNormalized(absl::Span<const CigarOp> cigar, int ref_offset,
+                             absl::string_view read_sequence) const;
 
   // Replace each read alignment with the better one (if available), otherwise
   // an original alignment is preserved.
-  // realigned_reads param is eventually passed to Python wrapped in unique_ptr
-  // as per clif requirements.
+  // realigned_reads param is eventually passed to Python wrapped in unique_ptr.
   void RealignReadsToReference(
-      absl::Span<const nucleus::genomics::v1::Read> reads,
-      std::unique_ptr<std::vector<nucleus::genomics::v1::Read>>*
-          realigned_reads);
+      absl::Span<const nucleus::ReadStruct> reads,
+      std::unique_ptr<std::vector<nucleus::ReadStruct>>* realigned_reads);
+
+  bool HasSoftClips(const Alignment& alignment) const;
 
   void CalculateSswAlignmentScoreThreshold();
+
+  int FastAlignStrings(absl::string_view s1, absl::string_view s2,
+                       int max_mismatches, int* num_of_mismatches) const;
+
+  enum ClipSide { kClipSideLeft, kClipSideRight };
+  int FastAlignStringsWithSoftClips(absl::string_view s1, absl::string_view s2,
+                                    ClipSide clip_side, int* soft_clip_length,
+                                    int* num_of_mismatches) const;
+
+  const std::vector<string>& get_haplotypes() const { return haplotypes_; }
 
  private:
   // Reference sequence for the window
@@ -348,8 +432,14 @@ class FastPassAligner {
   // and their align position.
   KmerIndexType kmer_index_;
 
+  std::vector<OriginalAlignmentInfo> original_alignments_;
+
   // Vector of reads that need to be realigned
   std::vector<string> reads_;
+
+  // Mapping from original read index to unique read index in reads_
+  std::vector<size_t> read_to_unique_map_;
+  std::vector<int> unique_read_counts_;
 
   // K-mer size that is used for indexing input reads
   int kmer_size_ = 32;
@@ -377,6 +467,7 @@ class FastPassAligner {
   uint8_t gap_opening_penalty_ = 8;
   uint8_t gap_extending_penalty_ = 1;
   bool force_alignment_ = false;
+  bool use_dbg_exp_ = false;
 
   // Threshold is calculated from this flag using the following formula.
   // score_threshold = match_score_ * read_size_ * <similarity_threshold_>
@@ -391,29 +482,46 @@ class FastPassAligner {
   bool debug_out_ = false;
   int debug_read_id_ = 0;
 
-  int ref_prefix_len_;
-  int ref_suffix_len_;
+  int ref_prefix_len_ = 0;
+  int ref_suffix_len_ = 0;
+  bool check_coverage_ = false;
 
   // Set to the same value of --normalize_reads flag from make_examples.
   bool normalize_reads_ = false;
 
-  // Alingn reads to haplotypes by simply comparing strings. This way we will
-  // be able align all the reads that are aligned to haplotypes w/o indels.
-  void FastAlignReadsToHaplotypes();
+  bool global_haplotype_alignment_ = false;
+  bool global_read_alignment_ = false;
+
+  uint8_t hap_match_score_ = 4;
+  uint8_t hap_mismatch_penalty_ = 6;
+  uint8_t hap_gap_opening_penalty_ = 8;
+  uint8_t hap_gap_extending_penalty_ = 1;
+  bool has_hap_options_ = false;
+
+  string diagnostics_dir_;
+  int64_t contig_length_ = 0;
+
+  // Used for debug output.
+  void WriteHaplotypesToBam();
 
   void AddReadToIndex(absl::string_view read, ReadId read_id);
 
-  void AddKmerToIndex(absl::string_view kmer, ReadId read_id,
-                      KmerOffset pos);
+  void AddKmerToIndex(uint64_t kmer, ReadId read_id, KmerOffset pos);
 
-  int FastAlignStrings(absl::string_view s1, absl::string_view s2,
-                       int max_mismatches, int* num_of_mismatches) const;
+  void PopulateDpMatrix(absl::string_view query, absl::string_view target,
+                        int edge_range, std::vector<int>& M,
+                        std::vector<int>& E, std::vector<int>& F) const;
 
-  // Update position map for each haplotype. Position map stores shifts for
-  // each position of a haplotype in respect to haplotype to reference
-  // alignment. This map helps to quickly calculate reference position for
-  // a read from a read to haplotype alignment.
-  void CalculatePositionMaps();
+  GlobalAlignment BackTrackBestAlignment(absl::string_view query,
+                                         absl::string_view target,
+                                         absl::Span<const int> M,
+                                         absl::Span<const int> E,
+                                         absl::Span<const int> F) const;
+  // Reusable scratch buffers for global alignment to avoid heap churn.
+  mutable SimdDpScratch simd_scratch_;
+  mutable std::vector<int> scalar_m_;
+  mutable std::vector<int> scalar_e_;
+  mutable std::vector<int> scalar_f_;
 };
 
 }  // namespace deepvariant

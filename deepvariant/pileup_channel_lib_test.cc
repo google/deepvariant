@@ -54,51 +54,22 @@
 #include "deepvariant/channels/read_supports_variant_fuzzy_channel.h"
 #include "deepvariant/channels/strand_channel.h"
 #include "deepvariant/channels/supplementary_alignment_channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "deepvariant/testing_utils.h"
 #include "tensorflow/core/platform/test.h"
 #include "absl/container/flat_hash_set.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/struct.pb.h"
-#include "third_party/nucleus/testing/test_utils.h"
 
-using nucleus::genomics::v1::Read;
+using Read = nucleus::ReadStruct;
 
 namespace learning {
 namespace genomics {
 namespace deepvariant {
 
 using ::testing::ValuesIn;
-
-TEST(ScaleColorVector, BasicCase) {
-  PileupImageOptions options{};
-  Channels channel_set{options};
-  std::vector<std::uint8_t> test_vector{5, 10, 25};
-  std::vector<std::uint8_t> expect_vector{25, 50, 127};
-  EXPECT_EQ(channel_set.ScaleColorVector(test_vector, 50), expect_vector);
-}
-
-TEST(ScaleColorVectorLarge, OverMaxCase) {
-  PileupImageOptions options{};
-  Channels channel_set{options};
-  std::vector<std::uint8_t> test_vector;
-  test_vector.resize(500);
-  for (int i = 0; i < test_vector.size(); i++) {
-    test_vector[i] = i + 1;
-  }
-  test_vector =
-      channel_set.ScaleColorVector(test_vector, kMaxPixelValueAsFloat);
-  std::uint8_t j = 0;
-  for (auto& i : test_vector) {
-    j++;
-    if (i < kMaxPixelValueAsFloat) {
-      EXPECT_EQ(i, j);
-    } else {
-      EXPECT_EQ(i, static_cast<int>(kMaxPixelValueAsFloat));
-    }
-  }
-}
 
 TEST(BaseColor, A) {
   PileupImageOptions options{};
@@ -171,7 +142,7 @@ TEST(StrandColor, NegativeStrand) {
 TEST(ReadSupportsAlt, AlleleUnsupporting) {
   PileupImageOptions options{};
   ReadSupportsVariantChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"});
+  Read read = MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "test_read");
   DeepVariantCall dv_call = DeepVariantCall::default_instance();
   std::vector<std::string> alt_alleles = {};
 
@@ -182,8 +153,8 @@ TEST(ReadSupportsAlt, AlleleUnsupporting) {
 TEST(ReadSupportsAlt, AlleleSupporting) {
   PileupImageOptions options{};
   ReadSupportsVariantChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG1");
-  read.set_read_number(1);
+  Read read = MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG1");
+  read.read_number = 1;
 
   DeepVariantCall_SupportingReads dv_supporting_reads =
       DeepVariantCall_SupportingReads::default_instance();
@@ -206,8 +177,8 @@ TEST(ReadSupportsAlt, AlleleSupporting) {
 TEST(ReadSupportsAlt, OtherAlleleSupporting) {
   PileupImageOptions options{};
   ReadSupportsVariantChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG2");
-  read.set_read_number(2);
+  Read read = MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG2");
+  read.read_number = 2;
 
   DeepVariantCall_SupportingReads dv_supporting_reads =
       DeepVariantCall_SupportingReads::default_instance();
@@ -230,7 +201,7 @@ TEST(ReadSupportsAlt, OtherAlleleSupporting) {
 TEST(ReadSupportsAltFuzzy, AlleleUnsupporting) {
   PileupImageOptions options{};
   ReadSupportsVariantFuzzyChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"});
+  Read read = MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "test_read");
   DeepVariantCall dv_call = DeepVariantCall::default_instance();
   std::vector<std::string> alt_alleles = {};
 
@@ -241,8 +212,8 @@ TEST(ReadSupportsAltFuzzy, AlleleUnsupporting) {
 TEST(ReadSupportsAltFuzzy, AlleleSupporting) {
   PileupImageOptions options{};
   ReadSupportsVariantFuzzyChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG1");
-  read.set_read_number(1);
+  Read read = MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG1");
+  read.read_number = 1;
 
   DeepVariantCall_SupportingReads dv_supporting_reads =
       DeepVariantCall_SupportingReads::default_instance();
@@ -265,8 +236,8 @@ TEST(ReadSupportsAltFuzzy, AlleleSupporting) {
 TEST(ReadSupportsAltFuzzy, OtherAlleleSupporting) {
   PileupImageOptions options{};
   ReadSupportsVariantFuzzyChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG2");
-  read.set_read_number(2);
+  Read read = MakeRead("chr1", 1, "GGGCGCTTTT", {"8M"}, "FRAG2");
+  read.read_number = 2;
 
   DeepVariantCall_SupportingReads dv_supporting_reads =
       DeepVariantCall_SupportingReads::default_instance();
@@ -291,14 +262,14 @@ TEST(ReadSupportsAltFuzzy, OtherAlleleFuzzySupporting) {
   ReadSupportsVariantFuzzyChannel channel(/*width=*/100, options);
   // Creating 3 reads that support different alt alleles.
   Read read_1 = MakeRead("chr1", 1, "GGGCGCTT", {"8M"}, "Read1", /*hp_tag=*/1);
-  read_1.set_read_number(1);
+  read_1.read_number = 1;
   Read read_2 = MakeRead("chr1", 1, "GGGCGCT", {"8M"}, "Read2", /*hp_tag=*/1);
-  read_2.set_read_number(1);
+  read_2.read_number = 1;
   Read read_3 = MakeRead("chr1", 1, "GGGCGCTTT", {"8M"}, "Read3", /*hp_tag=*/1);
-  read_3.set_read_number(1);
+  read_3.read_number = 1;
   // Read4 supports allele on a different phase.
   Read read_4 = MakeRead("chr1", 1, "GGGCGC", {"8M"}, "Read4", /*hp_tag=*/2);
-  read_4.set_read_number(1);
+  read_4.read_number = 1;
 
   DeepVariantCall_SupportingReads dv_supporting_reads_1 =
       DeepVariantCall_SupportingReads::default_instance();
@@ -386,6 +357,24 @@ TEST(MatchesRefColor, BaseMistmatch) {
   EXPECT_EQ(match, kMaxPixelValueAsFloat);
 }
 
+TEST(MatchesRefColor, BaseMaxInsertionLengthMatch) {
+  PileupImageOptions options{};
+  Channels channel_set{options};
+  options.set_reference_matching_read_alpha(1);
+  options.set_reference_mismatching_read_alpha(0);
+  int match = channel_set.MatchesRefColor(true, options);
+  EXPECT_EQ(match, kMaxPixelValueAsFloat);
+}
+
+TEST(MatchesRefColor, BaseMaxInsertionLengthMismatch) {
+  PileupImageOptions options{};
+  Channels channel_set{options};
+  options.set_reference_matching_read_alpha(0);
+  options.set_reference_mismatching_read_alpha(1);
+  int match = channel_set.MatchesRefColor(false, options);
+  EXPECT_EQ(match, kMaxPixelValueAsFloat);
+}
+
 TEST(SupportsAltColor, AlleleSupporting) {
   PileupImageOptions options{};
   options.set_allele_unsupporting_read_alpha(1.0);
@@ -419,7 +408,7 @@ TEST(SupportsAltColor, OtherAlleleSupporting) {
 TEST(ReadMappingPercentTest, BasicCase) {
   PileupImageOptions options{};
   ReadMappingPercentChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"5M", "5D"});
+  Read read = MakeRead("chr1", 1, "AAAAATTTTT", {"5M", "5D"}, "test_read");
   std::uint8_t rmp = channel.ReadMappingPercent(read);
   EXPECT_EQ(rmp, 50);
 }
@@ -427,9 +416,9 @@ TEST(ReadMappingPercentTest, BasicCase) {
 TEST(AvgBaseQualityTest, BasicCase) {
   PileupImageOptions options{};
   AvgBaseQualityChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"10M"});
-  for (size_t i = 0; i < read.aligned_sequence().size(); ++i) {
-    read.mutable_aligned_quality()->at(i) = i + 1;
+  Read read = MakeRead("chr1", 1, "AAAAATTTTT", {"10M"}, "test_read");
+  for (size_t i = 0; i < read.aligned_sequence.size(); ++i) {
+    read.aligned_quality[i] = i + 1;
   }
   std::uint8_t rmp = channel.AvgBaseQuality(read);
   EXPECT_EQ(rmp, 5);
@@ -438,9 +427,9 @@ TEST(AvgBaseQualityTest, BasicCase) {
 TEST(AvgBaseQualityTest, BaseQualityTooHigh) {
   PileupImageOptions options{};
   AvgBaseQualityChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"10M"});
-  for (size_t i = 0; i < read.aligned_sequence().size(); ++i) {
-    read.mutable_aligned_quality()->at(i) = 100;
+  Read read = MakeRead("chr1", 1, "AAAAATTTTT", {"10M"}, "test_read");
+  for (size_t i = 0; i < read.aligned_sequence.size(); ++i) {
+    read.aligned_quality[i] = 100;
   }
   EXPECT_DEATH(channel.AvgBaseQuality(read),
                "Encountered base quality outside of bounds");
@@ -449,7 +438,8 @@ TEST(AvgBaseQualityTest, BaseQualityTooHigh) {
 TEST(IdentityTest, BasicCase) {
   PileupImageOptions options{};
   IdentityChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"5M", "1I", "4M"});
+  Read read =
+      MakeRead("chr1", 1, "AAAAATTTTT", {"5M", "1I", "4M"}, "test_read");
   std::uint8_t id = channel.Identity(read);
   EXPECT_EQ(id, 90);
 }
@@ -457,7 +447,8 @@ TEST(IdentityTest, BasicCase) {
 TEST(IdentityTest, PacBioStyleCigar) {
   PileupImageOptions options{};
   IdentityChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"5=", "1X", "4="});
+  Read read =
+      MakeRead("chr1", 1, "AAAAATTTTT", {"5=", "1X", "4="}, "test_read");
   std::uint8_t id = channel.Identity(read);
   EXPECT_EQ(id, 90);
 }
@@ -465,7 +456,8 @@ TEST(IdentityTest, PacBioStyleCigar) {
 TEST(GapCompressedIdentityTest, InsertionCase) {
   PileupImageOptions options{};
   GapCompressedIdentityChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"3M", "4I", "3M"});
+  Read read =
+      MakeRead("chr1", 1, "AAAAATTTTT", {"3M", "4I", "3M"}, "test_read");
   std::uint8_t id = channel.GapCompressedIdentity(read);
   EXPECT_EQ(id, 85);
 }
@@ -473,7 +465,8 @@ TEST(GapCompressedIdentityTest, InsertionCase) {
 TEST(GapCompressedIdentityTest, DeletionCase) {
   PileupImageOptions options{};
   GapCompressedIdentityChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"3M", "4D", "3M"});
+  Read read =
+      MakeRead("chr1", 1, "AAAAATTTTT", {"3M", "4D", "3M"}, "test_read");
   std::uint8_t id = channel.GapCompressedIdentity(read);
   EXPECT_EQ(id, 85);
 }
@@ -482,7 +475,7 @@ TEST(GapCompressedIdentityTest, PacBioStyleCigar) {
   PileupImageOptions options{};
   GapCompressedIdentityChannel channel(/*width=*/100, options);
   Read read =
-      nucleus::MakeRead("chr1", 1, "AAAAATTTTT", {"3=", "2X", "2I", "3="});
+      MakeRead("chr1", 1, "AAAAATTTTT", {"3=", "2X", "2I", "3="}, "test_read");
   std::uint8_t id = channel.GapCompressedIdentity(read);
   EXPECT_EQ(id, 66);
 }
@@ -490,7 +483,7 @@ TEST(GapCompressedIdentityTest, PacBioStyleCigar) {
 TEST(GcContestTest, AllGc) {
   PileupImageOptions options{};
   GcContentChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGGGCCCCC", {"10M"});
+  Read read = MakeRead("chr1", 1, "GGGGGCCCCC", {"10M"}, "test_read");
   std::uint8_t gc = channel.GcContent(read);
   EXPECT_EQ(gc, 100);
 }
@@ -498,7 +491,7 @@ TEST(GcContestTest, AllGc) {
 TEST(GcContestTest, HalfGc) {
   PileupImageOptions options{};
   GcContentChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGGGTTTTT", {"10M"});
+  Read read = MakeRead("chr1", 1, "GGGGGTTTTT", {"10M"}, "test_read");
   std::uint8_t gc = channel.GcContent(read);
   EXPECT_EQ(gc, 50);
 }
@@ -506,7 +499,7 @@ TEST(GcContestTest, HalfGc) {
 TEST(IsHomoPolymerTest, IsHomopolymerBeginning) {
   PileupImageOptions options{};
   IsHomopolymerChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GGGATAATA", {"9M"});
+  Read read = MakeRead("chr1", 1, "GGGATAATA", {"9M"}, "test_read");
   std::vector<std::uint8_t> is_homopolymer = channel.IsHomopolymer(read);
   std::vector<std::uint8_t> expected{1, 1, 1, 0, 0, 0, 0, 0, 0};
   EXPECT_EQ(is_homopolymer, expected);
@@ -515,7 +508,7 @@ TEST(IsHomoPolymerTest, IsHomopolymerBeginning) {
 TEST(IsHomoPolymerTest, IsHomopolymerMiddle) {
   PileupImageOptions options{};
   IsHomopolymerChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "ATTGGGTTA", {"9M"});
+  Read read = MakeRead("chr1", 1, "ATTGGGTTA", {"9M"}, "test_read");
   std::vector<std::uint8_t> is_homopolymer = channel.IsHomopolymer(read);
   std::vector<std::uint8_t> expected{0, 0, 0, 1, 1, 1, 0, 0, 0};
   EXPECT_EQ(is_homopolymer, expected);
@@ -524,7 +517,7 @@ TEST(IsHomoPolymerTest, IsHomopolymerMiddle) {
 TEST(IsHomoPolymerTest, IsHomopolymerEnd) {
   PileupImageOptions options{};
   IsHomopolymerChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "ATAATAGGG", {"9M"});
+  Read read = MakeRead("chr1", 1, "ATAATAGGG", {"9M"}, "test_read");
   std::vector<std::uint8_t> is_homopolymer = channel.IsHomopolymer(read);
   std::vector<std::uint8_t> expected{0, 0, 0, 0, 0, 0, 1, 1, 1};
   EXPECT_EQ(is_homopolymer, expected);
@@ -533,7 +526,7 @@ TEST(IsHomoPolymerTest, IsHomopolymerEnd) {
 TEST(IsHomoPolymerTest, IsHomopolymerAll) {
   PileupImageOptions options{};
   IsHomopolymerChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "AAAAAAAAA", {"9M"});
+  Read read = MakeRead("chr1", 1, "AAAAAAAAA", {"9M"}, "test_read");
   std::vector<std::uint8_t> is_homopolymer = channel.IsHomopolymer(read);
   std::vector<std::uint8_t> expected{1, 1, 1, 1, 1, 1, 1, 1, 1};
   EXPECT_EQ(is_homopolymer, expected);
@@ -542,7 +535,7 @@ TEST(IsHomoPolymerTest, IsHomopolymerAll) {
 TEST(HomoPolymerWeightedTest, BasicCase) {
   PileupImageOptions options{};
   HomopolymerWeightedChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"});
+  Read read = MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"}, "test_read");
   std::vector<std::uint8_t> w_homopolymer = channel.HomopolymerWeighted(read);
   std::vector<std::uint8_t> expected{1, 1, 2, 2, 3, 3, 3, 4,
                                      4, 4, 4, 5, 5, 5, 5, 5};
@@ -555,7 +548,7 @@ TEST(HomoPolymerWeightedTest, WeightedHomoPolymerMax) {
   std::string bases;
   bases.insert(0, 20, 'A');
   bases.insert(0, 10, 'G');
-  Read read = nucleus::MakeRead("chr1", 1, bases, {"60M"});
+  Read read = MakeRead("chr1", 1, bases, {"60M"}, "test_read");
   std::vector<std::uint8_t> w_homopolymer = channel.HomopolymerWeighted(read);
   std::vector<std::uint8_t> expected;
   expected.insert(expected.begin(), 20, 20);
@@ -566,8 +559,8 @@ TEST(HomoPolymerWeightedTest, WeightedHomoPolymerMax) {
 TEST(ReadInsertSizeTest, BasicCase) {
   PileupImageOptions options{};
   InsertSizeChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"});
-  read.set_fragment_length(22);
+  Read read = MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"}, "test_read");
+  read.fragment_length = 22;
   std::vector<std::uint8_t> w_insert_size = channel.ReadInsertSize(read);
   std::vector<std::uint8_t> expected{5, 5, 5, 5, 5, 5, 5, 5,
                                      5, 5, 5, 5, 5, 5, 5, 5};
@@ -577,8 +570,8 @@ TEST(ReadInsertSizeTest, BasicCase) {
 TEST(ReadInsertSizeTest, NegativeValueCase) {
   PileupImageOptions options{};
   InsertSizeChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"});
-  read.set_fragment_length(-22);
+  Read read = MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"}, "test_read");
+  read.fragment_length = -22;
   std::vector<std::uint8_t> w_insert_size = channel.ReadInsertSize(read);
   std::vector<std::uint8_t> expected{5, 5, 5, 5, 5, 5, 5, 5,
                                      5, 5, 5, 5, 5, 5, 5, 5};
@@ -588,8 +581,8 @@ TEST(ReadInsertSizeTest, NegativeValueCase) {
 TEST(ReadInsertSizeTest, ExceedsLimit) {
   PileupImageOptions options{};
   InsertSizeChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"});
-  read.set_fragment_length(1001);
+  Read read = MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"}, "test_read");
+  read.fragment_length = 1001;
   std::vector<std::uint8_t> w_insert_size = channel.ReadInsertSize(read);
   std::vector<std::uint8_t> expected{254, 254, 254, 254, 254, 254, 254, 254,
                                      254, 254, 254, 254, 254, 254, 254, 254};
@@ -599,7 +592,7 @@ TEST(ReadInsertSizeTest, ExceedsLimit) {
 TEST(ReadInsertSizeTest, NoValue) {
   PileupImageOptions options{};
   InsertSizeChannel channel(/*width=*/100, options);
-  Read read = nucleus::MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"});
+  Read read = MakeRead("chr1", 1, "GATTGGGCCCCAAAAA", {"15M"}, "test_read");
   std::vector<std::uint8_t> w_insert_size = channel.ReadInsertSize(read);
   std::vector<std::uint8_t> expected{0, 0, 0, 0, 0, 0, 0, 0,
                                      0, 0, 0, 0, 0, 0, 0, 0};
@@ -612,10 +605,10 @@ TEST(SupplementaryAlignmentChannelTest, ReadIsSupplementary) {
   options.set_allele_supporting_read_alpha(1.0);
   SupplementaryAlignmentChannel channel(/*width=*/1, options);
   std::vector<unsigned char> data(1);
-  Read read = nucleus::MakeRead("chr1", 1, "A", {"1M"});
-  read.set_supplementary_alignment(true);
-  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0,
-                       DeepVariantCall::default_instance(), {});
+  Read read = MakeRead("chr1", 1, "A", {"1M"}, "test_read");
+  read.supplementary_alignment = true;
+  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0, DeepVariantCallStruct(),
+                       {});
   EXPECT_EQ(data[0], 254);
 }
 
@@ -625,10 +618,10 @@ TEST(SupplementaryAlignmentChannelTest, ReadIsNotSupplementary) {
   options.set_allele_supporting_read_alpha(1.0);
   SupplementaryAlignmentChannel channel(/*width=*/1, options);
   std::vector<unsigned char> data(1);
-  Read read = nucleus::MakeRead("chr1", 1, "A", {"1M"});
-  read.set_supplementary_alignment(false);
-  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0,
-                       DeepVariantCall::default_instance(), {});
+  Read read = MakeRead("chr1", 1, "A", {"1M"}, "test_read");
+  read.supplementary_alignment = false;
+  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0, DeepVariantCallStruct(),
+                       {});
   EXPECT_EQ(data[0], 0);
 }
 
@@ -636,14 +629,15 @@ TEST(AlleleSampleProbabilityChannelTest, ReadSupportsAlt) {
   PileupImageOptions options;
   AlleleSampleProbabilityChannel channel(/*width=*/1, options);
   std::vector<unsigned char> data(1);
-  Read read = nucleus::MakeRead("chr1", 1, "A", {"1M"}, "read1");
+  Read read = MakeRead("chr1", 1, "A", {"1M"}, "read1");
 
   DeepVariantCall dv_call;
   (*dv_call.mutable_allele_support())["A"].add_read_names("read1/0");
   (*dv_call.mutable_allele_support())["A"].add_read_names("read2/0");
   dv_call.add_ref_support("read3/0");
 
-  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0, dv_call, {});
+  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0,
+                       DeepVariantCallStruct::FromProto(dv_call), {});
   // 2 reads support alt "A", 1 read supports ref. Total reads = 3.
   // The read "read1" supports alt "A", which has 2 supporting reads.
   // So, the value should be sqrt(2/3) * 254 = 207.
@@ -654,14 +648,15 @@ TEST(AlleleSampleProbabilityChannelTest, ReadSupportsRef) {
   PileupImageOptions options;
   AlleleSampleProbabilityChannel channel(/*width=*/1, options);
   std::vector<unsigned char> data(1);
-  Read read = nucleus::MakeRead("chr1", 1, "A", {"1M"}, "read3");
+  Read read = MakeRead("chr1", 1, "A", {"1M"}, "read3");
 
   DeepVariantCall dv_call;
   (*dv_call.mutable_allele_support())["A"].add_read_names("read1/0");
   (*dv_call.mutable_allele_support())["A"].add_read_names("read2/0");
   dv_call.add_ref_support("read3/0");
 
-  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0, dv_call, {});
+  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0,
+                       DeepVariantCallStruct::FromProto(dv_call), {});
   // 2 reads support alt "A", 1 read supports ref. Total reads = 3.
   // The read "read3" supports the ref, which has 1 supporting read.
   // So, the value should be sqrt(1/3) * 254 = 146.
@@ -672,18 +667,44 @@ TEST(AlleleSampleProbabilityChannelTest, NoSupportingReads) {
   PileupImageOptions options;
   AlleleSampleProbabilityChannel channel(/*width=*/1, options);
   std::vector<unsigned char> data(1);
-  Read read = nucleus::MakeRead("chr1", 1, "A", {"1M"}, "read4");
+  Read read = MakeRead("chr1", 1, "A", {"1M"}, "read4");
 
   DeepVariantCall dv_call;
   (*dv_call.mutable_allele_support())["A"].add_read_names("read1/0");
   (*dv_call.mutable_allele_support())["A"].add_read_names("read2/0");
   dv_call.add_ref_support("read3/0");
 
-  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0, dv_call, {});
+  channel.FillReadBase(data, 0, 'A', 'A', 0, read, 0,
+                       DeepVariantCallStruct::FromProto(dv_call), {});
   // The read "read4" is not in the list of supporting reads.
   // The current implementation defaults to ref support, which is 1.
   // So, the value should be sqrt(1/3) * 254 = 146.
   EXPECT_EQ(data[0], 146);
+}
+
+TEST(AlleleSampleProbabilityChannelTest, TotalCountsAllAlleleGroups) {
+  PileupImageOptions options;
+  AlleleSampleProbabilityChannel channel(/*width=*/1, options);
+
+  DeepVariantCall dv_call;
+  (*dv_call.mutable_allele_support())["C"].add_read_names("read1/0");
+  (*dv_call.mutable_allele_support())["G"].add_read_names("read2/0");
+  (*dv_call.mutable_allele_support())["G"].add_read_names("read3/0");
+  dv_call.add_ref_support("read4/0");
+
+  // Total is 4 for every read, whatever order allele_support is visited in.
+  std::vector<unsigned char> data(1);
+  channel.FillReadBase(data, 0, 'C', 'A', 0,
+                       MakeRead("chr1", 1, "C", {"1M"}, "read1"), 0,
+                       DeepVariantCallStruct::FromProto(dv_call), {});
+  // sqrt(1/4) * 254 = 127.
+  EXPECT_EQ(data[0], 127);
+
+  channel.FillReadBase(data, 0, 'G', 'A', 0,
+                       MakeRead("chr1", 1, "G", {"1M"}, "read2"), 0,
+                       DeepVariantCallStruct::FromProto(dv_call), {});
+  // sqrt(2/4) * 254 = 179.6, truncated to 179.
+  EXPECT_EQ(data[0], 179);
 }
 
 struct GetChannelDataTestData {
@@ -726,13 +747,10 @@ TEST_P(GetChannelDataTest, ReadData) {
       DeepVariantChannelEnum::CH_SUPPLEMENTARY_ALIGNMENT,
   };
 
-  Read ref_read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTTAT", {"11M"});
-  Read read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTTAT", {"11M"});
-  read.set_fragment_length(MaxFragmentLength);
-  const int base_quality = 33;
-  for (size_t i = 0; i < read.aligned_sequence().size(); ++i) {
-    read.mutable_aligned_quality()->at(i) = base_quality;
-  }
+  std::string ref_aligned_sequence = "GGGCGCTTTTAT";
+  Read read = MakeRead("chr1", 1, "GGGCGCTTTTAT", {"11M"}, "test_read");
+  read.fragment_length = MaxFragmentLength;
+  read.aligned_quality = std::string(12, 33);
 
   DeepVariantCall dv_call = DeepVariantCall::default_instance();
   std::vector<std::string> alt_alleles = {};
@@ -740,11 +758,11 @@ TEST_P(GetChannelDataTest, ReadData) {
   std::vector<std::vector<unsigned char>> data =
       std::vector<std::vector<unsigned char>>(channel_enums.size());
   for (int i = 0; i < channel_enums.size(); ++i) {
-    data[i] = std::vector<unsigned char>(ref_read.aligned_sequence().size());
+    data[i] = std::vector<unsigned char>(ref_aligned_sequence.size());
   }
-  channel_set.CalculateChannels(data, channel_enums, read,
-                                ref_read.aligned_sequence(), dv_call,
-                                alt_alleles, 0, param.channels_enum_to_blank);
+  channel_set.CalculateChannels(data, channel_enums, read, ref_aligned_sequence,
+                                dv_call, alt_alleles, 0,
+                                param.channels_enum_to_blank);
   if (!param.channels_enum_to_blank.contains(
           DeepVariantChannelEnum::CH_READ_BASE)) {
     EXPECT_EQ(data[channel_set.GetChannelIndex(
@@ -877,19 +895,13 @@ TEST(GetRefChannelDataTest, ReadData) {
       DeepVariantChannelEnum::CH_BLANK,
       DeepVariantChannelEnum::CH_INSERT_SIZE};
 
-  Read ref_read = nucleus::MakeRead("chr1", 1, "GGGCGCTTTTAT", {"11M"});
-  const int base_quality = 33;
-  for (size_t i = 0; i < ref_read.aligned_sequence().size(); ++i) {
-    ref_read.mutable_aligned_quality()->at(i) = base_quality;
-  }
+  std::string ref_aligned_sequence = "GGGCGCTTTTAT";
   std::vector<std::vector<unsigned char>> ref_data =
       std::vector<std::vector<unsigned char>>(channel_enums.size());
   for (int i = 0; i < channel_enums.size(); ++i) {
-    ref_data[i] =
-        std::vector<unsigned char>(ref_read.aligned_sequence().size());
+    ref_data[i] = std::vector<unsigned char>(ref_aligned_sequence.size());
   }
-  channel_set.CalculateRefRows(ref_data, channel_enums,
-                               ref_read.aligned_sequence());
+  channel_set.CalculateRefRows(ref_data, channel_enums, ref_aligned_sequence);
 
   EXPECT_EQ(ref_data[channel_set.GetChannelIndex(
                 DeepVariantChannelEnum::CH_READ_BASE)][10],

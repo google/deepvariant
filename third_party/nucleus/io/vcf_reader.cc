@@ -41,17 +41,20 @@
 #include <vector>
 
 #include "absl/memory/memory.h"
+#include "absl/strings/str_cat.h"
 #include "htslib/kstring.h"
+#include "htslib/tbx.h"
 #include "htslib/vcf.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
 #include "third_party/nucleus/io/hts_path.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/vcf_conversion.h"
 #include "third_party/nucleus/protos/range.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/util/math.h"
 #include "third_party/nucleus/util/utils.h"
-#include "third_party/nucleus/core/status.h"
-#include "third_party/nucleus/core/statusor.h"
 #include "google/protobuf/map.h"
 #include "google/protobuf/repeated_field.h"
 
@@ -204,20 +207,25 @@ StatusOr<std::shared_ptr<VariantIterable>> VcfReader::Iterate() {
 
 StatusOr<std::shared_ptr<VariantIterable>> VcfReader::Query(
     const Range& region) {
+  return Query(ProtoToRangeStruct(region));
+}
+
+StatusOr<std::shared_ptr<VariantIterable>> VcfReader::Query(
+    const RangeStruct& region) {
   if (fp_ == nullptr)
     return ::nucleus::FailedPrecondition("Cannot Query a closed VcfReader.");
   if (!HasIndex()) {
     return ::nucleus::FailedPrecondition("Cannot query without an index");
   }
 
-  const char* reference_name = region.reference_name().c_str();
+  const char* reference_name = region.reference_name.c_str();
   if (bcf_hdr_name2id(header_, reference_name) < 0) {
     return ::nucleus::NotFound(
-        absl::StrCat("Unknown reference_name '", region.reference_name(), "'"));
+        absl::StrCat("Unknown reference_name '", region.reference_name, "'"));
   }
-  if (region.start() < 0 || region.start() >= region.end())
+  if (region.start < 0 || region.start >= region.end)
     return ::nucleus::InvalidArgument(
-        absl::StrCat("Malformed region '", region.ShortDebugString(), "'"));
+        absl::StrCat("Malformed region '", region.ToString(), "'"));
 
   // Get the tid (index of reference_name in our tabix index),
   const int tid = tbx_name2id(idx_, reference_name);
@@ -225,10 +233,10 @@ StatusOr<std::shared_ptr<VariantIterable>> VcfReader::Query(
   if (tid >= 0) {
     // Note that query is 0-based inclusive on start and exclusive on end,
     // matching exactly the logic of our Range.
-    iter = tbx_itr_queryi(idx_, tid, region.start(), region.end());
+    iter = tbx_itr_queryi(idx_, tid, region.start, region.end);
     if (iter == nullptr) {
       return ::nucleus::NotFound(
-          absl::StrCat("region '", region.ShortDebugString(),
+          absl::StrCat("region '", region.ToString(),
                        "' returned an invalid hts_itr_queryi result"));
     }
   }  // implicit else case:
@@ -241,18 +249,19 @@ StatusOr<std::shared_ptr<VariantIterable>> VcfReader::Query(
 ::nucleus::Status VcfReader::FromString(const absl::string_view& vcf_line,
                                         nucleus::genomics::v1::Variant* v) {
   size_t len = vcf_line.length();
-  std::unique_ptr<char[]> cstr{new char[len + 1]};
-  std::strncpy(cstr.get(), vcf_line.data(), len);
-  *(cstr.get() + len) = '\0';
-  kstring_t str = {.l = len + 1, .m = len + 1, .s = cstr.get()};
+  char* cstr = static_cast<char*>(malloc(len + 1));
+  std::strncpy(cstr, vcf_line.data(), len);
+  cstr[len] = '\0';
+  kstring_t str = {.l = len, .m = len + 1, .s = cstr};
 
   // vcf_parse1 returns -1 on critical errors and 0 otherwise. BCF_ERR_CTG_UNDEF
   // and BCF_ERR_TAG_UNDEF indicate missing header definitions, and are
   // non-critical errors. Ignore these missing header definitions because they
   // are common in the wild.
   if (vcf_parse1(&str, header_, bcf1_) < 0) {
+    free(str.s);
     return ::nucleus::DataLoss(
-        absl::StrCat("Failed to parse VCF record: ", cstr.get()));
+        absl::StrCat("Failed to parse VCF record: ", str.s));
   }
   if (bcf1_->errcode == BCF_ERR_CTG_UNDEF ||
       bcf1_->errcode == BCF_ERR_TAG_UNDEF) {
@@ -261,22 +270,16 @@ StatusOr<std::shared_ptr<VariantIterable>> VcfReader::Query(
   }
 
   if (bcf1_->errcode != 0) {
+    free(str.s);
     return ::nucleus::DataLoss(absl::StrCat(
         "Failed to parse VCF record with errcode: ", bcf1_->errcode));
   }
 
   NUCLEUS_RETURN_IF_ERROR(RecordConverter().ConvertToPb(header_, bcf1_, v));
+  free(str.s);
   return ::nucleus::Status();
 }
 
-StatusOr<bool> VcfReader::FromStringPython(const absl::string_view& vcf_line,
-                                           nucleus::genomics::v1::Variant* v) {
-  ::nucleus::Status s = FromString(vcf_line, v);
-  if (!s.ok()) {
-    return s;
-  }
-  return true;
-}
 
 ::nucleus::Status VcfReader::Close() {
   if (fp_ == nullptr)

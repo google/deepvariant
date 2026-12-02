@@ -27,26 +27,23 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 """Utilities for Range overlap detection."""
-
-from __future__ import absolute_import
-from __future__ import division
-from __future__ import print_function
-
+import array
 import collections
 import re
-from typing import Dict, Iterable, Optional, Sequence
+from typing import Dict, Iterable, Optional, Sequence, Union
 
 from absl import logging
 from etils import epath
 import intervaltree
-import six
+import numpy as np
 
 from third_party.nucleus.io import bed
+from third_party.nucleus.io import gfile
+from third_party.nucleus.io.python import range_struct
 from third_party.nucleus.protos import position_pb2
 from third_party.nucleus.protos import range_pb2
 from third_party.nucleus.protos import reference_pb2
 from third_party.nucleus.protos import variants_pb2
-
 
 # Regular expressions for matching literal chr:start-stop strings.
 _REGION_LITERAL_REGEXP = re.compile(r'^(\S+):([0-9,]+)-([0-9,]+)$')
@@ -61,7 +58,7 @@ _POSITION_LITERAL_REGEXP = re.compile(r'^(\S+):([0-9,]+)$')
 _LOG_EVERY_N_RANGES_IN_RANGESET_INIT = 250000
 
 
-class RangeSet(object):
+class RangeSet:
   """Fast overlap detection of a genomic position against a database of Ranges.
 
   Enables O(log n) computation of whether a point chr:pos falls within one of a
@@ -127,7 +124,7 @@ class RangeSet(object):
         logging.info('Adding interval %s to intervaltree', to_literal(range_))
 
     # Merge overlapping / adjacent intervals in each tree.
-    for tree in six.itervalues(self._by_chr):
+    for tree in self._by_chr.values():
       tree.merge_overlaps(strict=False)
 
   def __iter__(self):
@@ -139,9 +136,7 @@ class RangeSet(object):
       contig.pos_in_fasta integer key for the associated contig. These objects
       are new range protos so can be freely modified.
     """
-    for refname in sorted(
-        six.iterkeys(self._by_chr), key=self._contig_sort_key_fn
-    ):
+    for refname in sorted(self._by_chr.keys(), key=self._contig_sort_key_fn):
       for start, end, _ in sorted(self._by_chr[refname]):
         yield make_range(refname, start, end)
 
@@ -262,7 +257,7 @@ class RangeSet(object):
       intersected_intervals = []
       # pylint: disable=protected-access
       # So we can intersect intervals within each contig separately.
-      for refname, intervals in six.iteritems(intersected._by_chr):
+      for refname, intervals in intersected._by_chr.items():
         # If refname is present in other, intersect those two IntervalTrees
         # directly and add those contigs to our growing list of intersected
         # intervals. If refname isn't present, all of the intervals on refname
@@ -289,7 +284,7 @@ class RangeSet(object):
         RangeSet.
     """
     # pylint: disable=protected-access
-    for chrname, chr_intervals in six.iteritems(other._by_chr):
+    for chrname, chr_intervals in other._by_chr.items():
       # If refname is present in self, difference those two IntervalTrees.
       self_intervals = self._by_chr.get(chrname, None)
       if self_intervals:
@@ -301,7 +296,7 @@ class RangeSet(object):
 
   def __len__(self):
     """Gets the number of ranges used by this RangeSet."""
-    return sum(len(for_chr) for for_chr in six.itervalues(self._by_chr))
+    return sum(len(for_chr) for for_chr in self._by_chr.values())
 
   def __nonzero__(self):
     """Returns True if this RangeSet is not empty."""
@@ -337,7 +332,7 @@ class RangeSet(object):
       return False
     return chr_ranges.overlaps(pos)
 
-  def partition(self, max_size):
+  def partition(self, max_size: int, as_struct: bool = True):
     """Splits our intervals so that none are larger than max_size.
 
     Slices up the intervals in this RangeSet into a equivalent set of intervals
@@ -352,10 +347,12 @@ class RangeSet(object):
 
     Args:
       max_size: int > 0. The maximum size of any interval.
+      as_struct: bool. If True (default), returns nucleus.RangeStruct. If False,
+        returns nucleus.genomics.v1.Range proto.
 
     Yields:
-      nucleus.genomics.v1.Range protos, in sorted order (see comment about order
-      in __iter__).
+      nucleus.RangeStruct or nucleus.genomics.v1.Range protos, in sorted order
+      (see comment about order in __iter__).
 
     Raises:
       ValueError: if max_size <= 0.
@@ -363,10 +360,11 @@ class RangeSet(object):
     if max_size <= 0:
       raise ValueError('max_size must be > 0: {}'.format(max_size))
 
+    range_maker = make_range_struct if as_struct else make_range_proto
     for interval in self:
       refname = interval.reference_name
       for pos in range(interval.start, interval.end, max_size):
-        yield make_range(refname, pos, min(interval.end, pos + max_size))
+        yield range_maker(refname, pos, min(interval.end, pos + max_size))
 
   def envelops(self, chrom, start, end):
     """Returns True iff some range in this RangeSet envelops the range.
@@ -394,6 +392,124 @@ class RangeSet(object):
       return any(ov.begin <= start and ov.end >= end for ov in overlap_set)
 
 
+class CompactRangeSet:
+  """Read-only RangeSet for very large interval files (e.g. 10M+ BED lines).
+
+  RangeSet stores each interval as Python objects in an intervaltree, which
+  takes about 1 KB of memory per interval. CompactRangeSet stores the merged
+  intervals of each contig in two sorted int64 numpy arrays (16 bytes per
+  interval) and answers queries by binary search. As in RangeSet, overlapping
+  and adjacent intervals are merged. Only queries and iteration are supported,
+  not set operations such as `intersection` or `exclude_regions`.
+  """
+
+  def __init__(
+      self,
+      ranges: Optional[
+          Iterable[Union[range_struct.RangeStruct, range_pb2.Range]]
+      ] = None,
+  ):
+    """Builds the set from `ranges`, objects with reference_name/start/end."""
+    starts = collections.defaultdict(lambda: array.array('q'))
+    ends = collections.defaultdict(lambda: array.array('q'))
+    for range_ in ranges or []:
+      starts[range_.reference_name].append(range_.start)
+      ends[range_.reference_name].append(range_.end)
+    # Pop each contig's raw arrays once merged, to keep peak memory low.
+    self._by_chr = {
+        name: _merge_intervals(name, starts.pop(name), ends.pop(name))
+        for name in list(starts)
+    }
+
+  @classmethod
+  def from_bed(
+      cls, source, intersect_ranges=None, enable_logging=True
+  ) -> 'CompactRangeSet':
+    """Reads the intervals in BED file `source`; args are as in bed_parser."""
+    range_set = cls(bed_parser(source, intersect_ranges, enable_logging))
+    if enable_logging:
+      logging.info(
+          'Loaded %d merged intervals from %s.', len(range_set), source
+      )
+    return range_set
+
+  def __iter__(self):
+    """Yields each merged interval, sorted by contig name, then position."""
+    for name in sorted(self._by_chr):
+      starts, ends = self._by_chr[name]
+      for start, end in zip(starts.tolist(), ends.tolist()):
+        yield make_range(name, start, end)
+
+  def __len__(self):
+    """Returns the number of merged intervals."""
+    return sum(len(starts) for starts, _ in self._by_chr.values())
+
+  def __bool__(self):
+    return bool(self._by_chr)
+
+  def overlaps_range(self, chrom: str, start: int, end: int) -> bool:
+    """Returns True if [`start`, `end`) on `chrom` overlaps any interval."""
+    intervals = self._by_chr.get(chrom)
+    if intervals is None or start >= end:
+      return False
+    starts, ends = intervals
+    # Merged intervals are disjoint and sorted, so the last one that starts
+    # before `end` also has the largest end among them.
+    i = int(np.searchsorted(starts, end)) - 1
+    return i >= 0 and bool(ends[i] > start)
+
+  def overlaps(self, chrom: str, pos: int) -> bool:
+    """Returns True if `chrom`:`pos` (0-based) is in any interval."""
+    return self.overlaps_range(chrom, pos, pos + 1)
+
+  def variant_overlaps(
+      self,
+      variant: variants_pb2.Variant,
+      empty_set_return_value: bool = True,
+  ) -> bool:
+    """Same as RangeSet.variant_overlaps: checks the variant's start."""
+    if not self:
+      return empty_set_return_value
+    return self.overlaps(variant.reference_name, variant.start)
+
+
+def _merge_intervals(
+    chrom: str, starts: array.array, ends: array.array
+) -> tuple[np.ndarray, np.ndarray]:
+  """Sorts and merges overlapping or adjacent [start, end) intervals.
+
+  Args:
+    chrom: Contig name of the intervals, used in error messages.
+    starts: Start of each interval.
+    ends: End of each interval, in the same order as `starts`.
+
+  Returns:
+    (merged_starts, merged_ends), sorted int64 arrays of disjoint intervals.
+
+  Raises:
+    ValueError: if an interval has end <= start. RangeSet (intervaltree) also
+      rejects these.
+  """
+  starts = np.asarray(starts, dtype=np.int64)
+  ends = np.asarray(ends, dtype=np.int64)
+  empty = np.flatnonzero(ends <= starts)
+  if empty.size:
+    i = empty[0]
+    raise ValueError(
+        f'Empty interval {chrom}:{starts[i]}-{ends[i]} (end <= start).'
+    )
+  order = np.argsort(starts, kind='stable')
+  starts = starts[order]
+  max_ends = np.maximum.accumulate(ends[order])
+  # An interval starts a new merged interval if it begins after the end of
+  # everything before it (a gap of at least one base).
+  is_first = np.empty(len(starts), dtype=bool)
+  is_first[0] = True
+  is_first[1:] = starts[1:] > max_ends[:-1]
+  is_last = np.append(is_first[1:], True)
+  return starts[is_first], max_ends[is_last]
+
+
 def make_position(chrom, position, reverse_strand=False):
   """Returns a nucleus.genomics.v1.Position.
 
@@ -407,9 +523,8 @@ def make_position(chrom, position, reverse_strand=False):
       reference_name=chrom, position=position, reverse_strand=reverse_strand
   )
 
-
 def make_range(chrom, start, end):
-  """Returns a nucleus.genomics.v1.Range.
+  """Returns a nucleus.RangeStruct.
 
   Args:
     chrom: str. The chromosome name.
@@ -417,9 +532,28 @@ def make_range(chrom, start, end):
     end: int. The end position (0-based, exclusive) of this range.
 
   Returns:
-    A nucleus.genomics.v1.Range.
+    A nucleus.RangeStruct object.
+  """
+  return range_struct.RangeStruct(chrom, start, end)
+
+
+make_range_struct = make_range
+
+
+def make_range_proto(chrom, start, end):
+  """Returns a nucleus.genomics.v1.Range protobuf message.
+
+  Args:
+    chrom: str. The chromosome name.
+    start: int. The start position (0-based, inclusive) of this range.
+    end: int. The end position (0-based, exclusive) of this range.
+
+  Returns:
+    A nucleus.genomics.v1.Range object.
   """
   return range_pb2.Range(reference_name=chrom, start=start, end=end)
+
+
 
 
 def position_overlaps(chrom, pos, interval):
@@ -428,7 +562,7 @@ def position_overlaps(chrom, pos, interval):
   Args:
     chrom: str. The chromosome name.
     pos: int. The position (0-based, inclusive).
-    interval: nucleus.genomics.v1.Range object.
+    interval: nucleus.RangeStruct or nucleus.genomics.v1.Range object.
 
   Returns:
     True if interval overlaps chr:pos.
@@ -437,13 +571,12 @@ def position_overlaps(chrom, pos, interval):
       chrom == interval.reference_name and interval.start <= pos < interval.end
   )
 
-
 def ranges_overlap(i1, i2):
   """Returns True iff ranges i1 and i2 overlap.
 
   Args:
-    i1: nucleus.genomics.v1.Range object.
-    i2: nucleus.genomics.v1.Range object.
+    i1: nucleus.RangeStruct or nucleus.genomics.v1.Range object.
+    i2: nucleus.RangeStruct or nucleus.genomics.v1.Range object.
 
   Returns:
     True if and only if i1 and i2 overlap.
@@ -454,8 +587,7 @@ def ranges_overlap(i1, i2):
       and i1.start < i2.end
   )
 
-
-def bedpe_parser(filename: str) -> Iterable[range_pb2.Range]:
+def bedpe_parser(filename: str) -> Iterable[range_struct.RangeStruct]:
   """Parses Range objects from a BEDPE-formatted file object.
 
   See http://bedtools.readthedocs.org/en/latest/content/general-usage.html
@@ -469,7 +601,7 @@ def bedpe_parser(filename: str) -> Iterable[range_pb2.Range]:
     filename: file name of a BEDPE-formatted file.
 
   Yields:
-    nucleus.genomics.v1.Range protobuf objects.
+    nucleus.RangeStruct objects.
   """
   with epath.Path(filename).open('r') as fp:
     for line in fp:
@@ -478,8 +610,11 @@ def bedpe_parser(filename: str) -> Iterable[range_pb2.Range]:
         # only keep events on the same chromosome
         yield make_range(parts[0], int(parts[1]), int(parts[5]))
 
-
-def bed_parser(filename, intersect_ranges=None, enable_logging=True):
+def bed_parser(
+    filename: str,
+    intersect_ranges: Optional[Sequence[RangeSet]] = None,
+    enable_logging: bool = True,
+) -> Iterable[range_struct.RangeStruct]:
   """Parses Range objects from a BED-formatted file object.
 
   See http://bedtools.readthedocs.org/en/latest/content/general-usage.html
@@ -493,7 +628,7 @@ def bed_parser(filename, intersect_ranges=None, enable_logging=True):
     enable_logging: Enables logging line while reading the file.
 
   Yields:
-    nucleus.genomics.v1.Range protobuf objects.
+    nucleus.RangeStruct objects.
   """
   with bed.BedReader(filename, enable_logging) as fin:
     if intersect_ranges and fin.has_index():
@@ -503,7 +638,6 @@ def bed_parser(filename, intersect_ranges=None, enable_logging=True):
     else:
       for r in fin.iterate():
         yield make_range(r.reference_name, r.start, r.end)
-
 
 def from_regions(regions, contig_map=None):
   """Parses each region of `regions` into a Range proto.
@@ -518,8 +652,11 @@ def from_regions(regions, contig_map=None):
       region as a file and read the Range protos from it with the corresponding
       reader from _get_parser_for_file, yielding each Range from the file in
       order.
-    * Otherwise we parse region as a region literal (`chr20:1-10`) and return
-      the Range proto.
+    * If region does not have a recognized file extension:
+      * If the region string contains '/' or `gfile.Exists(region)` is true, a
+        `ValueError` is raised, as it's likely a malformed file path.
+      * Otherwise, we parse region as a region literal (`chr20:1-10`) and return
+        the Range proto.
 
   Args:
     regions: iterable[str]. Converts each element of this iterable into
@@ -531,6 +668,11 @@ def from_regions(regions, contig_map=None):
 
   Yields:
     A Range proto.
+
+  Raises:
+    ValueError: If a region is detected as a file path but does not have a
+      recognized extension (e.g., .bed, .bed.gz, .bedpe), or if a region literal
+      cannot be parsed.
   """
   for region in regions:
     reader = _get_parser_for_file(region)
@@ -538,8 +680,13 @@ def from_regions(regions, contig_map=None):
       for elt in reader(region):
         yield elt
     else:
+      if '/' in region or gfile.Exists(region):
+        raise ValueError(
+            f"Region '{region}' was not recognized as a BED file. "
+            "Nucleus requires file paths to end with standard extensions "
+            "such as .bed or .bed.gz."
+        )
       yield parse_literal(region, contig_map)
-
 
 # Cannot be at the top of the file because these parser functions need to be
 # defined before adding them to the dictionary.
@@ -548,13 +695,11 @@ _REGION_FILE_READERS = {
     bedpe_parser: frozenset(['.bedpe']),
 }
 
-
 def _get_parser_for_file(filename):
-  for reader, exts in six.iteritems(_REGION_FILE_READERS):
+  for reader, exts in _REGION_FILE_READERS.items():
     if any(filename.lower().endswith(ext) for ext in exts):
       return reader
   return None
-
 
 def to_literal(range_pb):
   """Converts Range protobuf into string literal form.
@@ -577,7 +722,7 @@ def to_literal(range_pb):
   )
 
 
-def parse_literal(region_literal, contig_map=None):
+def parse_literal(region_literal, contig_map=None, as_struct=True):
   """Parses a Range from a string representation like chr:start-end.
 
   The region literal must conform to the following pattern:
@@ -601,13 +746,16 @@ def parse_literal(region_literal, contig_map=None):
       protobufs. If provided, allows literals of the format "contig_name", which
       will be parsed into a Range with reference_name=contig_name, start=0,
       end=n_bases where n_bases comes from the ContigInfo.
+    as_struct: bool. If True (default), returns a nucleus.RangeStruct. If False,
+      returns a Range proto.
 
   Returns:
-    nucleus.genomics.v1.Range.
+    nucleus.RangeStruct or nucleus.genomics.v1.Range.
 
   Raises:
     ValueError: if region_literal cannot be parsed.
   """
+  range_maker = make_range_struct if as_struct else make_range_proto
 
   def parse_position(pos_str):
     return int(pos_str.replace(',', ''))
@@ -615,18 +763,18 @@ def parse_literal(region_literal, contig_map=None):
   matched = _REGION_LITERAL_REGEXP.match(region_literal)
   if matched:
     chrom, start, end = matched.groups()
-    return make_range(chrom, parse_position(start) - 1, parse_position(end))
+    return range_maker(chrom, parse_position(start) - 1, parse_position(end))
 
   matched = _POSITION_LITERAL_REGEXP.match(region_literal)
   if matched:
     chrom, pos = matched.groups()
     pos = parse_position(pos)
-    return make_range(chrom, pos - 1, pos)
+    return range_maker(chrom, pos - 1, pos)
 
   if contig_map and region_literal in contig_map:
     # If the region_literals is an exact contig name like chr1 or MT return a
     # range over the entire contig.
-    return make_range(region_literal, 0, contig_map[region_literal].n_bases)
+    return range_maker(region_literal, 0, contig_map[region_literal].n_bases)
   raise ValueError(
       'Could not parse "{}" as a region literal.  Region literals '
       'should have the form "chr:start-stop" or "chr:start" or '
@@ -635,15 +783,17 @@ def parse_literal(region_literal, contig_map=None):
   )
 
 
-def parse_literals(region_literals, contig_map=None):
+def parse_literals(region_literals, contig_map=None, as_struct=True):
   """Parses each literal of region_literals in order."""
-  return [parse_literal(literal, contig_map) for literal in region_literals]
+  return [
+      parse_literal(literal, contig_map, as_struct=as_struct)
+      for literal in region_literals
+  ]
 
 
 def contigs_n_bases(contigs):
   """Returns the sum of all n_bases of contigs."""
   return sum(c.n_bases for c in contigs)
-
 
 def contigs_dict(
     contigs: Iterable[reference_pb2.ContigInfo],
@@ -657,7 +807,6 @@ def contigs_dict(
     A dictionary mapping contig.name: contig for each contig in contigs.
   """
   return {contig.name: contig for contig in contigs}
-
 
 def sorted_ranges(ranges, contigs=None):
   """Sorts ranges by reference_name, start, and end.
@@ -683,11 +832,9 @@ def sorted_ranges(ranges, contigs=None):
 
   return sorted(ranges, key=to_key)
 
-
 def as_tuple(range_):
   """Returns a Python tuple (reference_name, start, end)."""
   return range_.reference_name, range_.start, range_.end
-
 
 def overlap_len(range1, range2):
   """Computes the number of overlapping bases of range1 and range2.
@@ -703,7 +850,6 @@ def overlap_len(range1, range2):
   if range1.reference_name != range2.reference_name:
     return 0
   return max(0, (min(range1.end, range2.end) - max(range1.start, range2.start)))
-
 
 def find_max_overlapping(query_range, search_ranges):
   """Gets the index of the element in search_ranges with max overlap with query.
@@ -727,7 +873,6 @@ def find_max_overlapping(query_range, search_ranges):
   argmax = max(range(len(search_ranges)), key=lambda i: overlaps[i])
   # We return None if the read doesn't overlap at all.
   return None if overlaps[argmax] == 0 else argmax
-
 
 def expand(region, n_bp, contig_map=None):
   """Expands region by n_bp in both directions.
@@ -762,19 +907,18 @@ def expand(region, n_bp, contig_map=None):
     new_end = min(new_end, contig_map[region.reference_name].n_bases)
   return make_range(region.reference_name, new_start, new_end)
 
-
 def span(regions):
   """Returns a region that spans all of the bases in regions.
 
-  This function returns a Range(chrom, start, stop), where start is the min
+  This function returns a RangeStruct(chrom, start, stop), where start is the min
   of the starts in regions, and stop is the max end in regions. It may not be
   freshly allocated.
 
   Args:
-    regions: list[Range]: a list of Range protos.
+    regions: list of RangeStruct or Range proto objects.
 
   Returns:
-    A single Range proto.
+    A single RangeStruct.
 
   Raises:
     ValueError: if not all regions have the same reference_name.
@@ -783,7 +927,7 @@ def span(regions):
   if not regions:
     raise ValueError('regions is empty but must have at least one region')
   elif len(regions) == 1:
-    return regions[0]
+    return range_to_struct(regions[0])
   elif any(r.reference_name != regions[0].reference_name for r in regions):
     raise ValueError('regions must be all on the same contig')
   else:
@@ -791,7 +935,33 @@ def span(regions):
     end = max(r.end for r in regions)
     return make_range(regions[0].reference_name, start, end)
 
-
 def length(region):
   """Returns the length in basepairs of region."""
   return region.end - region.start
+
+
+def range_to_proto(
+    range_: Union[range_struct.RangeStruct, range_pb2.Range],
+) -> range_pb2.Range:
+  """Converts a RangeStruct (or Range proto) to a Range proto."""
+  if isinstance(range_, range_struct.RangeStruct):
+    return range_pb2.Range(
+        reference_name=range_.reference_name,
+        start=range_.start,
+        end=range_.end,
+    )
+  return range_
+
+
+def range_to_struct(
+    range_: Union[range_struct.RangeStruct, range_pb2.Range],
+) -> range_struct.RangeStruct:
+  """Converts a Range proto (or RangeStruct) to a RangeStruct."""
+  if isinstance(range_, range_pb2.Range):
+    return range_struct.RangeStruct(
+        range_.reference_name, range_.start, range_.end
+    )
+  return range_
+
+
+

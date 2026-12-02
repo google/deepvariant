@@ -30,6 +30,8 @@
  *
  */
 
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "pybind11/cast.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
@@ -40,6 +42,7 @@
 
 #include "third_party/nucleus/core/python/type_caster_nucleus_status.h"
 #include "third_party/nucleus/core/python/type_caster_nucleus_statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/sam_reader.h"
 #include "third_party/nucleus/util/python/type_caster_nucleus_proto_ptr.h"
 #include "pybind11_protobuf/native_proto_caster.h"
@@ -48,6 +51,8 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(sam_reader, m) {
   pybind11_protobuf::ImportNativeProtoCasters();
+  // Import the read_struct module so pybind11 knows about ReadStruct.
+  py::module_::import("third_party.nucleus.io.python.read_struct");
   using namespace ::nucleus;  // NOLINT
 
   py::classh<SamReader>(m, "SamReader")
@@ -57,22 +62,56 @@ PYBIND11_MODULE(sam_reader, m) {
                             const nucleus::genomics::v1::SamReaderOptions&>(
               &SamReader::FromFile),
           py::arg("reads_path"), py::arg("ref_path"), py::arg("options"))
+      .def_static("parse_header",
+                  py::overload_cast<const string&>(&SamReader::ParseHeader),
+                  py::arg("reads_path"))
       .def("iterate",
-           [](const SamReader& self) {
-             auto cpp_result = self.Iterate();
-             auto ret0 = py::cast(std::move(cpp_result));
-             auto postproc = py::module_::import(
-                 "third_party.nucleus.io.clif_postproc");
-             return postproc.attr("WrappedSamIterable")(ret0);
+           [](SamReader& self) {
+             auto it = self.Iterate();
+             if (!it.ok()) {
+               throw py::value_error(it.status().ToString());
+             }
+             if (it.ValueOrDie() == nullptr) {
+               throw py::value_error(
+                   "Cannot create concurrent iterator on SamReader. Another "
+                   "iterator is still active. Try wrapping your call to the "
+                   "iterator in a `with` block or materializing the entire "
+                   "iterable explicitly.");
+             }
+             return it.ConsumeValueOrDie();
            })
       .def(
           "query",
+          [](SamReader& self, const nucleus::RangeStruct& region) {
+            auto it = self.Query(region);
+            if (!it.ok()) {
+              throw py::value_error(it.status().ToString());
+            }
+            if (it.ValueOrDie() == nullptr) {
+              throw py::value_error(
+                  "Cannot create concurrent iterator on SamReader. Another "
+                  "iterator is still active. Try wrapping your call to the "
+                  "iterator in a `with` block or materializing the entire "
+                  "iterable explicitly.");
+            }
+            return it.ConsumeValueOrDie();
+          },
+          py::arg("region"))
+      .def(
+          "query",
           [](SamReader& self, const nucleus::genomics::v1::Range& region) {
-            auto cpp_result = self.Query(region);
-            auto ret0 = py::cast(std::move(cpp_result));
-            auto postproc = py::module_::import(
-                "third_party.nucleus.io.clif_postproc");
-            return postproc.attr("WrappedSamIterable")(ret0);
+            auto it = self.Query(region);
+            if (!it.ok()) {
+              throw py::value_error(it.status().ToString());
+            }
+            if (it.ValueOrDie() == nullptr) {
+              throw py::value_error(
+                  "Cannot create concurrent iterator on SamReader. Another "
+                  "iterator is still active. Try wrapping your call to the "
+                  "iterator in a `with` block or materializing the entire "
+                  "iterable explicitly.");
+            }
+            return it.ConsumeValueOrDie();
           },
           py::arg("region"))
       .def_property_readonly("header", &SamReader::Header)
@@ -80,9 +119,26 @@ PYBIND11_MODULE(sam_reader, m) {
       .def("__exit__", [](SamReader& self, py::args) { return self.Close(); });
 
   py::classh<SamIterable>(m, "SamIterable")
-      .def("PythonNext", &SamIterable::PythonNext, py::arg("read"))
+      .def("__iter__", [](py::object self) { return self; })
+      .def("__next__",
+           [](SamIterable& self) {
+             ReadStruct record;
+             StatusOr<bool> status = self.Next(&record);
+             if (!status.ok()) {
+               throw py::value_error(status.status().ToString());
+             }
+             if (!status.ValueOrDie()) {
+               throw py::stop_iteration();
+             }
+             return record;
+           })
       .def("Release", &SamIterable::Release)
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__",
            [](SamIterable& self, py::args) { return self.PythonExit(); });
+
+  m.def(
+      "parse_sam_header",
+      [](const string& reads_path) { return ParseSamHeader(reads_path); },
+      py::arg("reads_path"));
 }

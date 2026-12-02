@@ -51,15 +51,38 @@ from tensorflow.python.platform import gfile
 from third_party.nucleus.io import sharded_file_utils
 from third_party.nucleus.io import tfrecord
 from third_party.nucleus.io import vcf
+from third_party.nucleus.io.python import read_struct
 from third_party.nucleus.protos import variants_pb2
 from third_party.nucleus.testing import test_utils
 from third_party.nucleus.util import ranges
+from third_party.nucleus.util import struct_utils
 from third_party.nucleus.util import variant_utils
 from third_party.nucleus.util import variantcall_utils
 from third_party.nucleus.util import vcf_constants
 from third_party.nucleus.util import vis
 
+
+_old_make_read = test_utils.make_read
+
+
+class MakeReadWrapper:
+
+  def __call__(self, *args, **kwargs):
+    return read_struct.ReadStructFromProto(_old_make_read(*args, **kwargs))
+
+  @property
+  def counter(self):
+    return _old_make_read.counter
+
+  @counter.setter
+  def counter(self, value):
+    _old_make_read.counter = value
+
+
+test_utils.make_read = MakeReadWrapper()
+
 FLAGS = flags.FLAGS
+
 
 # Dictionary mapping keys to decoders for decode_example function.
 _EXAMPLE_DECODERS = {
@@ -159,6 +182,30 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     )
     example_info = json.load(gfile.GFile(example_info_json, 'r'))
     self.assertEqual(example_info['channels'], [1, 2, 3, 4, 5, 6, 7, 9, 10])
+
+  @flagsaver.flagsaver
+  def test_make_examples_normalize_reads(self):
+    """Confirms make_examples runs with normalize_reads enabled."""
+    FLAGS.reads = testdata.CHR20_BAM
+    region = ranges.parse_literal('chr20:10,000,000-10,010,000')
+    FLAGS.ref = testdata.CHR20_FASTA
+    FLAGS.candidates = test_utils.test_tmpfile(
+        'normalize_reads.vsc.tfrecord.gz'
+    )
+    FLAGS.examples = test_utils.test_tmpfile('normalize_reads.ex.tfrecord.gz')
+    FLAGS.regions = [ranges.to_literal(region)]
+    FLAGS.partition_size = 1000
+    FLAGS.mode = 'calling'
+    FLAGS.channel_list = ','.join(dv_constants.PILEUP_DEFAULT_CHANNELS)
+    FLAGS.gvcf = test_utils.test_tmpfile('normalize_reads.gvcf.tfrecord.gz')
+    FLAGS.normalize_reads = True
+    options = make_examples.default_options(add_flags=True)
+    options.bam_fname = 'NA12878_S1.chr20.10_10p1mb.bam'
+    make_examples_core.make_examples_runner(options)
+    examples = self.verify_examples(
+        FLAGS.examples, region, options, verify_labels=False
+    )
+    self.assertNotEmpty(examples)
 
   @flagsaver.flagsaver
   def test_make_examples_compare_realignment_modes(self):
@@ -357,7 +404,6 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
       num_shards,
       test_condition=TestConditions.USE_BAM,
       labeler_algorithm=None,
-      use_fast_pass_aligner=True,
   ):
     self.assertIn(mode, {'calling', 'training', 'candidate_sweep'})
     region = ranges.parse_literal('chr20:10,000,000-10,010,000')
@@ -390,7 +436,6 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     FLAGS.partition_size = 1000
     FLAGS.mode = mode
     FLAGS.gvcf_gq_binsize = 5
-    FLAGS.use_fast_pass_aligner = use_fast_pass_aligner
     if labeler_algorithm is not None:
       FLAGS.labeler_algorithm = labeler_algorithm
 
@@ -425,6 +470,19 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
       # (b) run_info.resource_metrics is present and contains our hostname.
       self.assertTrue(run_info.HasField('resource_metrics'))
       self.assertEqual(run_info.resource_metrics.host_name, platform.node())
+      # (c) per-contig stats add up to the totals.
+      for total, by_contig in (
+          (run_info.cnn_stats, run_info.cnn_stats_by_contig),
+          (run_info.small_model_stats, run_info.small_model_stats_by_contig),
+      ):
+        for field in total.DESCRIPTOR.fields:
+          if not field.name.startswith('num_reads_'):
+            self.assertEqual(
+                sum(getattr(s, field.name) for s in by_contig.values()),
+                getattr(total, field.name),
+                field.name,
+            )
+        self.assertContainsSubset(by_contig.keys(), {'chr20'})
 
       # For candidate_sweep mode we verify that candidate positions match
       # golden set exactly.
@@ -462,6 +520,19 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     )
     example_variants = [dv_utils.example_variant(ex) for ex in examples]
     self.verify_variants(example_variants, region, options, is_gvcf=False)
+    if num_shards == 0:
+      self.assertLen(examples, run_info.cnn_stats.num_examples)
+      self.assertEqual(
+          run_info.cnn_stats.num_fallback_labeled,
+          sum(
+              bool(
+                  struct_utils.get_bool_field(
+                      v.info, 'FALLBACK_LABELED', is_single_field=True
+                  )
+              )
+              for v in example_variants
+          ),
+      )
 
     # Verify the integrity of the examples and then check that they match our
     # golden labeled examples. Note we expect the order for both training and
@@ -540,10 +611,7 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     # TODO: OpError exception not propagated.
     with self.assertRaisesRegex(
         ValueError,
-        (
-            'NOT_FOUND: Unknown reference_name.*'
-            'reference_name:.*"chr20" start: 9999999 end: 10000999'
-        ),
+        r"NOT_FOUND: Unknown reference_name.*'chr20'",
     ):
       make_examples_core.make_examples_runner(options)
 
@@ -791,43 +859,143 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     self.assertEqual(decode_example(examples[0])['image/shape'], expected_shape)
 
   @flagsaver.flagsaver
-  def test_make_examples_training_end2end_phased_candidates(self):
+  def test_make_examples_training_end2end_strip_base_quality_scores(self):
+    """Smoke test: make_examples completes with --strip_base_quality_scores."""
+    region = ranges.parse_literal('chr20:10,000,000-10,010,000')
+    FLAGS.regions = [ranges.to_literal(region)]
+    FLAGS.ref = testdata.CHR20_FASTA
+    FLAGS.reads = testdata.CHR20_BAM
+    FLAGS.examples = test_utils.test_tmpfile(
+        _sharded('strip_qual.ex.tfrecord.gz')
+    )
+    FLAGS.channel_list = 'BASE_CHANNELS'
+    FLAGS.strip_base_quality_scores = True
+    FLAGS.mode = 'training'
+    FLAGS.truth_variants = testdata.TRUTH_VARIANTS_VCF
+    FLAGS.confident_regions = testdata.CONFIDENT_REGIONS_BED
+    FLAGS.partition_size = 1000
+    options = make_examples.default_options(add_flags=True)
+    options.bam_fname = 'NA12878_S1.chr20.10_10p1mb.bam'
+    make_examples_core.make_examples_runner(options)
+    # Verify examples were produced with correct channel count.
+    # BASE_CHANNELS has 6 channels; base_quality is auto-removed, leaving 5.
+    example_info_json = dv_utils.get_example_info_json_filename(
+        FLAGS.examples, None
+    )
+    example_info = json.load(gfile.GFile(example_info_json, 'r'))
+    self.assertLen(example_info['channels'], 5)
+
+  # Golden sets are created with learning/genomics/internal/create_golden.sh
+  @flagsaver.flagsaver
+  def test_make_examples_calling_end2end_phased_pacbio(self):
+    num_shards = 3
     region = ranges.parse_literal('chr20:9,000,000-9,100,000')
     FLAGS.regions = [ranges.to_literal(region)]
     FLAGS.ref = testdata.GRCH38_FASTA
     FLAGS.reads = testdata.CHR20_PACBIO_BAM
-    FLAGS.examples = test_utils.test_tmpfile('examples.tfrecord')
+    FLAGS.examples = test_utils.test_tmpfile(
+        f'pacbio_examples@{num_shards}.tfrecord.gz'
+    )
+    FLAGS.gvcf = test_utils.test_tmpfile(
+        f'pacbio_gvcf@{num_shards}.tfrecord.gz'
+    )
+    FLAGS.output_local_read_phasing = test_utils.test_tmpfile(
+        f'pacbio_read_phasing@{num_shards}.tsv'
+    )
     FLAGS.channel_list = ','.join(
-        dv_constants.PILEUP_DEFAULT_CHANNELS + ['haplotype', 'base_methylation']
+        dv_constants.PILEUP_DEFAULT_CHANNELS
+        + ['haplotype', 'supplementary_alignment']
     )
     FLAGS.mode = 'calling'
     FLAGS.split_skip_reads = False
+    FLAGS.keep_supplementary_alignments = True
     FLAGS.realign_reads = False
     FLAGS.alt_aligned_pileup = 'diff_channels'
     FLAGS.min_mapping_quality = 1
     FLAGS.parse_sam_aux_fields = True
     FLAGS.partition_size = 25000
+    FLAGS.max_reads_per_partition = 600
     FLAGS.phase_reads = True
     FLAGS.pileup_image_width = 147
     FLAGS.sort_by_haplotypes = True
     FLAGS.track_ref_reads = True
     FLAGS.trim_reads_for_pileup = True
     FLAGS.vsc_min_fraction_indels = 0.12
+    FLAGS.vsc_min_indel_fraction_for_small_indels = 0.12
+    FLAGS.vsc_min_indel_fraction_for_large_indels = 0.05
+    FLAGS.vsc_small_indel_threshold = 1
     FLAGS.output_phase_info = True
     FLAGS.call_small_model_examples = False
-    options = make_examples.default_options(add_flags=True)
-    # Run make_examples with the flags above.
-    make_examples_core.make_examples_runner(options)
-    golden_file = testdata.GOLDEN_PACBIO_EXAMPLES
-    # Verify examples.
+
+    options = None
+    for task_id in range(num_shards):
+      FLAGS.task = task_id
+      options = make_examples.default_options(add_flags=True)
+      make_examples_core.make_examples_runner(options)
+    self.assertIsNotNone(options)
+
+    # Verify examples and variants against the golden set.
     examples = self.verify_examples(
         FLAGS.examples, region, options, verify_labels=False
     )
-    # Verify examples and variants in them against the golden set.
     self.assertDeepVariantExamplesEqual(
         examples,
-        list(tfrecord.read_tfrecords(golden_file, compression_type='GZIP')),
+        list(
+            tfrecord.read_tfrecords(
+                testdata.GOLDEN_PACBIO_EXAMPLES, compression_type='GZIP'
+            )
+        ),
     )
+
+    # Verify phased candidate metadata spans all sharded local phase blocks.
+    phased_ps_contigs = set()
+    for example in examples:
+      variant = dv_utils.example_variant(example)
+      if dv_constants.VARIANT_PHASE_SET in variant.info:
+        phased_ps_contigs.add(
+            struct_utils.get_string_field(
+                variant.info,
+                dv_constants.VARIANT_PHASE_SET,
+                is_single_field=True,
+            )
+        )
+        self.assertIn(dv_constants.PHASED_GENOTYPE, variant.info)
+        self.assertIn(dv_constants.FIRST_VARIANT_IN_PHASE_SET, variant.info)
+    self.assertEqual(phased_ps_contigs, {'0-1', '1-1', '2-1', '0-2'})
+
+    # Verify gVCF TFRecord shards.
+    gvcfs = variant_utils.sorted_variants(
+        tfrecord.read_tfrecords(
+            FLAGS.gvcf, proto=variants_pb2.Variant, compression_type='GZIP'
+        )
+    )
+    self.verify_variants(gvcfs, region, options, is_gvcf=True)
+    self.verify_contiguity(gvcfs, region)
+    expected_gvcfs = list(
+        tfrecord.read_tfrecords(
+            testdata.GOLDEN_POSTPROCESS_PACBIO_GVCF_INPUT,
+            proto=variants_pb2.Variant,
+            compression_type='GZIP',
+        )
+    )
+    self.assertCountEqual(gvcfs, expected_gvcfs)
+
+    # Verify per-shard example_info.json and local read phasing TSV files.
+    for task_id in range(num_shards):
+      self.sanity_check_example_info_json(examples[0], FLAGS.examples, task_id)
+      actual_phasing_path = sharded_file_utils.sharded_filename(
+          FLAGS.output_local_read_phasing, task_id
+      )
+      golden_phasing_path = sharded_file_utils.sharded_filename(
+          testdata.GOLDEN_PACBIO_READ_PHASING, task_id
+      )
+      with gfile.Open(actual_phasing_path, 'r') as actual_file:
+        actual_lines = actual_file.readlines()
+      with gfile.Open(golden_phasing_path, 'r') as golden_file:
+        golden_lines = golden_file.readlines()
+      self.assertEqual(actual_lines[0], 'fragment_name\tphase\tregion_order\n')
+      self.assertGreater(len(actual_lines), 1)
+      self.assertEqual(actual_lines, golden_lines)
 
   @flagsaver.flagsaver
   def test_make_examples_runtime_by_region(self):
@@ -878,25 +1046,25 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
       self.assertGreater(int(one_row[7]), 0, msg='num examples > 0')
 
   @parameterized.parameters(
-      dict(select_types=None, expected_count=78),
-      dict(select_types='all', expected_count=78),
-      dict(select_types='snps', expected_count=64),
-      dict(select_types='indels', expected_count=11),
-      dict(select_types='snps indels', expected_count=75),
-      dict(select_types='multi-allelics', expected_count=3),
-      dict(select_types=None, keep_legacy_behavior=True, expected_count=78),
-      dict(select_types='all', keep_legacy_behavior=True, expected_count=78),
-      dict(select_types='snps', keep_legacy_behavior=True, expected_count=64),
-      dict(select_types='indels', keep_legacy_behavior=True, expected_count=11),
+      dict(select_types=None, expected_count=76),
+      dict(select_types='all', expected_count=76),
+      dict(select_types='snps', expected_count=62),
+      dict(select_types='indels', expected_count=10),
+      dict(select_types='snps indels', expected_count=72),
+      dict(select_types='multi-allelics', expected_count=4),
+      dict(select_types=None, keep_legacy_behavior=True, expected_count=77),
+      dict(select_types='all', keep_legacy_behavior=True, expected_count=77),
+      dict(select_types='snps', keep_legacy_behavior=True, expected_count=63),
+      dict(select_types='indels', keep_legacy_behavior=True, expected_count=10),
       dict(
           select_types='snps indels',
           keep_legacy_behavior=True,
-          expected_count=75,
+          expected_count=73,
       ),
       dict(
           select_types='multi-allelics',
           keep_legacy_behavior=True,
-          expected_count=3,
+          expected_count=4,
       ),
   )
   @flagsaver.flagsaver
@@ -1023,7 +1191,6 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     )
     self.assertDeepVariantExamplesEqual(examples_from_golden, examples)
 
-
   def verify_nist_concordance(self, candidates, nist_variants):
     # Tests that we call almost all of the real variants (according to NIST's
     # Genome in a Bottle callset for NA12878) in our candidate callset.
@@ -1056,7 +1223,7 @@ class MakeExamplesEnd2EndTest(parameterized.TestCase):
     for i in range(len(actual)):
       actual_example = decode_example(actual[i])
       expected_example = decode_example(expected[i])
-      self.assertEqual(actual_example.keys(), expected_example.keys())
+      self.assertEqual(set(actual_example.keys()), set(expected_example.keys()))
       current_locus = actual_example['locus'].decode('utf-8')
       for key in actual_example:
         self.assertEqual(
@@ -1341,6 +1508,7 @@ class DefaultOptionsTest(parameterized.TestCase):
 
   @flagsaver.flagsaver
   def test_invalid_sequencing_type(self):
+
     FLAGS.mode = 'training'
     FLAGS.sequencing_type = 'wGs'
     with self.assertRaises(ValueError):
@@ -1405,6 +1573,107 @@ class DefaultOptionsTest(parameterized.TestCase):
     self.assertAlmostEqual(
         options.pic_options.allele_unsupporting_read_alpha, 0.6
     )
+
+  def _set_strip_base_quality_flags(self, channel_list=None):
+    """Sets common flags for --strip_base_quality_scores tests."""
+    FLAGS.strip_base_quality_scores = True
+    FLAGS.ref = testdata.CHR20_FASTA
+    FLAGS.reads = testdata.CHR20_BAM
+    FLAGS.truth_variants = testdata.TRUTH_VARIANTS_VCF
+    FLAGS.confident_regions = testdata.CONFIDENT_REGIONS_BED
+    FLAGS.mode = 'training'
+    FLAGS.examples = 'out.tfrecord'
+    if channel_list is None:
+      channel_list = 'read_base,mapping_quality,strand,read_supports_variant,base_differs_from_ref'
+    FLAGS.channel_list = channel_list
+
+  @flagsaver.flagsaver
+  def test_strip_base_quality_scores_sets_thresholds_to_zero(self):
+    """All quality thresholds are auto-overridden to 0 when stripping."""
+    self._set_strip_base_quality_flags()
+    options = make_examples.default_options(add_flags=True)
+    self.assertEqual(options.read_requirements.min_base_quality, 0)
+    self.assertEqual(
+        options.allele_counter_options.read_requirements.min_base_quality, 0
+    )
+    self.assertEqual(options.pic_options.read_requirements.min_base_quality, 0)
+    self.assertEqual(options.realigner_options.dbg_config.min_base_quality, 0)
+    self.assertEqual(options.realigner_options.ws_config.min_base_quality, 0)
+    self.assertEqual(options.low_vaf_max_base_quality, 0)
+
+  @parameterized.parameters(
+      # Explicit channel list with quality channels included.
+      'read_base,base_quality,mapping_quality,strand,read_supports_variant,base_differs_from_ref,avg_base_quality',
+      # BASE_CHANNELS shorthand (includes base_quality).
+      'BASE_CHANNELS',
+  )
+  @flagsaver.flagsaver
+  def test_strip_base_quality_scores_removes_quality_channels(
+      self, channel_list
+  ):
+    """Quality-dependent channels are auto-removed."""
+    self._set_strip_base_quality_flags(channel_list=channel_list)
+    options = make_examples.default_options(add_flags=True)
+    channels = list(options.pic_options.channels)
+    self.assertNotIn('base_quality', channels)
+    self.assertNotIn('avg_base_quality', channels)
+    self.assertIn('read_base', channels)
+    self.assertIn('mapping_quality', channels)
+
+  @flagsaver.flagsaver
+  def test_strip_base_quality_scores_errors_with_explicit_min_base_quality(
+      self,
+  ):
+    """Raises error when --min_base_quality is explicitly set alongside."""
+    self._set_strip_base_quality_flags()
+    # Use parse() so .present is set to True, simulating command-line usage.
+    FLAGS['min_base_quality'].parse('20')
+    with self.assertRaises(Exception):
+      make_examples.default_options(add_flags=True)
+
+  @flagsaver.flagsaver
+  def test_strip_base_quality_scores_errors_with_use_original_quality_scores(
+      self,
+  ):
+    """Raises error when combined with --use_original_quality_scores."""
+    self._set_strip_base_quality_flags()
+    FLAGS.use_original_quality_scores = True
+    with self.assertRaises(Exception):
+      make_examples.default_options(add_flags=True)
+
+  @flagsaver.flagsaver
+  def test_skip_image_data_for_oracle_analysis_sets_option(self):
+    FLAGS.skip_image_data_for_oracle_analysis = True
+    FLAGS.ref = testdata.CHR20_FASTA
+    FLAGS.reads = testdata.CHR20_BAM
+    FLAGS.truth_variants = testdata.TRUTH_VARIANTS_VCF
+    FLAGS.confident_regions = testdata.CONFIDENT_REGIONS_BED
+    FLAGS.mode = 'training'
+    FLAGS.examples = 'out.tfrecord'
+    FLAGS.channel_list = ','.join(dv_constants.PILEUP_DEFAULT_CHANNELS)
+    options = make_examples.default_options(add_flags=True)
+    self.assertTrue(options.skip_image_data_for_oracle_analysis)
+
+  @parameterized.parameters(
+      dict(skip_pileup=True, write_small_model=False),
+      dict(skip_pileup=False, write_small_model=True),
+  )
+  @flagsaver.flagsaver
+  def test_skip_image_data_for_oracle_analysis_incompatible_with_small_model(
+      self, skip_pileup, write_small_model
+  ):
+    FLAGS.skip_image_data_for_oracle_analysis = True
+    FLAGS.skip_pileup_image_generation = skip_pileup
+    FLAGS.write_small_model_examples = write_small_model
+    FLAGS.ref = testdata.CHR20_FASTA
+    FLAGS.reads = testdata.CHR20_BAM
+    FLAGS.truth_variants = testdata.TRUTH_VARIANTS_VCF
+    FLAGS.confident_regions = testdata.CONFIDENT_REGIONS_BED
+    FLAGS.mode = 'training'
+    FLAGS.examples = 'out.tfrecord'
+    FLAGS.channel_list = ','.join(dv_constants.PILEUP_DEFAULT_CHANNELS)
+    with self.assertRaises(Exception):
+      make_examples.default_options(add_flags=True)
 
 
 class ResolveSamAuxFieldsTest(parameterized.TestCase):
@@ -1497,6 +1766,65 @@ class MainTest(parameterized.TestCase):
         'confident_regions is required when in training mode.'
     )
     mock_exit.assert_called_once_with(errno.ENOENT)
+
+  @flagsaver.flagsaver
+  def test_make_examples_to_fd3(self):
+    region = ranges.parse_literal('chr20:10,000,000-10,004,000')
+    FLAGS.ref = testdata.CHR20_FASTA
+    FLAGS.reads = testdata.CHR20_BAM
+    FLAGS.examples = test_utils.test_tmpfile('examples.tfrecord.fd3')
+    FLAGS.channel_list = ','.join(dv_constants.PILEUP_DEFAULT_CHANNELS)
+    FLAGS.regions = [ranges.to_literal(region)]
+    FLAGS.partition_size = 1000
+    FLAGS.mode = 'calling'
+    FLAGS.sample_name = 'sample'
+
+    with (
+        mock.patch.object(logging, 'error') as _,
+        mock.patch.object(sys, 'exit') as mock_exit,
+    ):
+      make_examples.main(['make_examples.py'])
+    self.assertFalse(gfile.Exists(FLAGS.examples))
+    mock_exit.assert_not_called()
+
+  @flagsaver.flagsaver
+  def test_make_examples_training_skip_image_data_for_oracle_analysis(self):
+    """Verifies examples have empty images but valid variant/label."""
+    region = ranges.parse_literal('chr20:10,000,000-10,004,000')
+    FLAGS.ref = testdata.CHR20_FASTA
+    FLAGS.reads = testdata.CHR20_BAM
+    FLAGS.truth_variants = testdata.TRUTH_VARIANTS_VCF
+    FLAGS.confident_regions = testdata.CONFIDENT_REGIONS_BED
+    FLAGS.regions = [ranges.to_literal(region)]
+    FLAGS.examples = test_utils.test_tmpfile('skip_image_oracle.tfrecord.gz')
+    FLAGS.channel_list = ','.join(dv_constants.PILEUP_DEFAULT_CHANNELS)
+    FLAGS.mode = 'training'
+    FLAGS.skip_image_data_for_oracle_analysis = True
+
+    options = make_examples.default_options(add_flags=True)
+    make_examples_core.make_examples_runner(options)
+
+    examples = list(
+        tfrecord.read_tfrecords(
+            FLAGS.examples,
+            compression_type='GZIP',
+        )
+    )
+    self.assertNotEmpty(examples)
+    for example in examples:
+      # variant/encoded must be present and non-empty.
+      self.assertIn('variant/encoded', example.features.feature)
+      self.assertNotEmpty(
+          example.features.feature['variant/encoded'].bytes_list.value
+      )
+      # label must be present.
+      self.assertIn('label', example.features.feature)
+      # image/encoded must be present but empty.
+      self.assertIn('image/encoded', example.features.feature)
+      image_bytes = example.features.feature['image/encoded'].bytes_list.value[
+          0
+      ]
+      self.assertEmpty(image_bytes)
 
 
 if __name__ == '__main__':

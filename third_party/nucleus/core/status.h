@@ -40,8 +40,8 @@ namespace nucleus {
 
 // This class is a fork of the Tensorflow tsl::Status on March 2023.
 // It's internal to nucleus. We forked it to keep a distinct type compared
-// to absl::Status, so we can have a dedicated CLIF converter without ODR
-// violations with other absl::Status CLIF converters.
+// to absl::Status, so we can have a dedicated Python converter without ODR
+// violations with other absl::Status Python converters.
 class Status {
  public:
   /// Create a success status.

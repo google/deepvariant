@@ -31,6 +31,8 @@
 
 #include "deepvariant/alt_aligned_pileup_lib.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -45,10 +47,10 @@
 
 #include "tensorflow/core/platform/test.h"
 #include "absl/types/span.h"
+#include "third_party/nucleus/io/range_struct.h"
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/io/reference.h"
 #include "third_party/nucleus/protos/cigar.pb.h"
-#include "third_party/nucleus/protos/range.pb.h"
-#include "third_party/nucleus/protos/reads.pb.h"
 #include "third_party/nucleus/protos/reference.pb.h"
 #include "third_party/nucleus/protos/variants.pb.h"
 #include "third_party/nucleus/testing/protocol-buffer-matchers.h"
@@ -61,51 +63,55 @@ namespace genomics {
 namespace deepvariant {
 namespace {
 
+using ::nucleus::CigarOp;
+using ::nucleus::RangeStruct;
+using ::nucleus::ReadStruct;
 using ::nucleus::genomics::v1::ContigInfo;
 using ::nucleus::genomics::v1::ReferenceSequence;
-using ::nucleus::genomics::v1::CigarUnit;
-using ::nucleus::genomics::v1::Read;
-using ::nucleus::genomics::v1::Range;
 using ::nucleus::genomics::v1::Variant;
 
-
-google::protobuf::RepeatedPtrField<CigarUnit> CreateCigar(
+std::vector<nucleus::CigarOp> CreateCigar(
     const std::vector<std::string>& cigar_elements) {
   auto cigar_vector = nucleus::MakeCigar(cigar_elements);
-  google::protobuf::RepeatedPtrField<CigarUnit> cigar;
-  // Add with iterator is not available in external version, so wil have to add
-  // elements one by one.
+  std::vector<nucleus::CigarOp> cigar;
   for (const auto& element : cigar_vector) {
-    auto new_el = cigar.Add();
-    new_el->set_operation(element.operation());
-    new_el->set_operation_length(element.operation_length());
+    nucleus::CigarOp new_el;
+    new_el.operation = static_cast<nucleus::CigarOpType>(element.operation());
+    new_el.operation_length = element.operation_length();
+    cigar.push_back(new_el);
   }
   return cigar;
 }
 
-Read MakeRead(int64_t ref_start, const std::string& bases,
-              const std::vector<std::string>& cigar,
-              absl::Span<const int> aligned_quality,
-              const std::string& read_name = "test_read") {
-  Read read =
-      nucleus::MakeRead("chr1", ref_start, bases, cigar, read_name);
-  read.mutable_aligned_quality()->reserve(bases.size());
-  for (int i = 0; i < bases.size(); ++i) {
-    read.mutable_aligned_quality()->at(i) = aligned_quality[i];
+ReadStruct MakeRead(int64_t ref_start, const std::string& bases,
+                    const std::vector<std::string>& cigar,
+                    absl::Span<const int> aligned_quality,
+                    const std::string& read_name = "test_read") {
+  ReadStruct read;
+  read.fragment_name = read_name;
+  read.has_alignment = true;
+  read.alignment.position.reference_name = "chr1";
+  read.alignment.position.position = ref_start;
+  read.alignment.cigar = CreateCigar(cigar);
+  read.aligned_sequence = bases;
+  read.aligned_quality.resize(aligned_quality.size());
+  for (int i = 0; i < aligned_quality.size(); ++i) {
+    read.aligned_quality[i] = aligned_quality[i];
   }
   return read;
 }
 
-Read MakeRead(
-    int64_t ref_start, const std::string& bases,
-    const std::vector<std::string>& cigar,
-    const std::string& read_name = "test_read") {
-  Read read =
-      nucleus::MakeRead("chr1", ref_start, bases, cigar, read_name);
-  // Set aligned quality to 60 for all bases.
-  const std::vector<char> aligned_quality(bases.size(), 60);
-  read.mutable_aligned_quality()->assign(aligned_quality.begin(),
-                                         aligned_quality.end());
+ReadStruct MakeRead(int64_t ref_start, const std::string& bases,
+                    const std::vector<std::string>& cigar,
+                    const std::string& read_name = "test_read") {
+  ReadStruct read;
+  read.fragment_name = read_name;
+  read.has_alignment = true;
+  read.alignment.position.reference_name = "chr1";
+  read.alignment.position.position = ref_start;
+  read.alignment.cigar = CreateCigar(cigar);
+  read.aligned_sequence = bases;
+  read.aligned_quality.assign(bases.size(), 60);
   return read;
 }
 
@@ -125,24 +131,26 @@ class TrimCigarTest : public testing::TestWithParam<TrimCigarTestData> {};
 TEST_P(TrimCigarTest, TrimCigarTestCases) {
   const TrimCigarTestData& param = GetParam();
   // Create input cigar.
-  google::protobuf::RepeatedPtrField<CigarUnit> cigar =
-      CreateCigar(param.input_cigar);
+  std::vector<nucleus::CigarOp> cigar = CreateCigar(param.input_cigar);
   // Create expected cigar.
-  ::google::protobuf::RepeatedPtrField<CigarUnit> expected_cigar =
+  std::vector<nucleus::CigarOp> expected_cigar =
       CreateCigar(param.expected_cigar);
   // read_start and read_length.
   int64_t read_start = param.trimmed_read_start;
   int64_t read_length = param.trimmed_read_length;
   // Output cigar.
-  ::google::protobuf::RepeatedPtrField<CigarUnit> new_cigar;
+  std::vector<nucleus::CigarOp> new_cigar;
   TrimCigar(cigar, param.ref_start, param.ref_length, &new_cigar, read_start,
             read_length);
   EXPECT_EQ(read_start, param.trimmed_read_start);
   EXPECT_EQ(read_length, param.trimmed_read_length);
-  // EqualsProto() is not available in external version so we have to use the
-  // Nucleus matcher.
-  EXPECT_THAT(new_cigar,
-              testing::Pointwise(nucleus::EqualsProto(), expected_cigar));
+  EXPECT_EQ(new_cigar.size(), expected_cigar.size());
+  for (size_t i = 0; i < std::min(new_cigar.size(), expected_cigar.size());
+       ++i) {
+    EXPECT_EQ(new_cigar[i].operation, expected_cigar[i].operation);
+    EXPECT_EQ(new_cigar[i].operation_length,
+              expected_cigar[i].operation_length);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -180,17 +188,28 @@ class TrimReadTest : public testing::TestWithParam<TrimReadTestData> {};
 
 TEST_P(TrimReadTest, TrimReadTestCases) {
   const TrimReadTestData& param = GetParam();
-  Read read = MakeRead(
-      param.read_ref_start, param.bases, param.cigar, param.aligned_quality);
-  Read expected_read =
+  ReadStruct read = MakeRead(param.read_ref_start, param.bases, param.cigar,
+                             param.aligned_quality);
+  ReadStruct expected_read =
       MakeRead(param.expected_read_ref_start, param.expected_bases,
                param.expected_cigar, param.expected_aligned_quality);
-  Range region;
-  region.set_reference_name("chr1");
-  region.set_start(param.trim_ref_start);
-  region.set_end(param.trim_ref_start + param.trim_ref_length);
-  Read trimmed_read = TrimRead(read, region);
-  EXPECT_THAT(trimmed_read, nucleus::EqualsProto(expected_read));
+  RangeStruct region{"chr1", param.trim_ref_start,
+                     param.trim_ref_start + param.trim_ref_length};
+  ReadStruct trimmed_read = TrimRead(read, region);
+  EXPECT_EQ(trimmed_read.alignment.position.position,
+            expected_read.alignment.position.position);
+  EXPECT_EQ(trimmed_read.aligned_sequence, expected_read.aligned_sequence);
+  EXPECT_EQ(trimmed_read.aligned_quality, expected_read.aligned_quality);
+  EXPECT_EQ(trimmed_read.alignment.cigar.size(),
+            expected_read.alignment.cigar.size());
+  for (size_t i = 0; i < std::min(trimmed_read.alignment.cigar.size(),
+                                  expected_read.alignment.cigar.size());
+       ++i) {
+    EXPECT_EQ(trimmed_read.alignment.cigar[i].operation,
+              expected_read.alignment.cigar[i].operation);
+    EXPECT_EQ(trimmed_read.alignment.cigar[i].operation_length,
+              expected_read.alignment.cigar[i].operation_length);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(TrimReadTests, TrimReadTest,
@@ -251,16 +270,69 @@ INSTANTIATE_TEST_SUITE_P(TrimReadTests, TrimReadTest,
                               {"22M"},
                               {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
                                12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}},
+                             // Spliced read: keep exon 2 covering the window
+                             // center (target_ref_pos = 21, exon 2 = [25, 32)).
+                             {10,
+                              10,
+                              22,
+                              "ACGTAGGGGGGG",
+                              {"5M", "10N", "7M"},
+                              {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+                              25,
+                              "GGGGGGG",
+                              {"7M"},
+                              {6, 7, 8, 9, 10, 11, 12}},
+                             // Spliced read: keep exon 1 covering the window
+                             // center (target_ref_pos = 14, exon 1 = [10, 15)).
+                             {10,
+                              10,
+                              9,
+                              "ACGTAGGGGGGG",
+                              {"5M", "10N", "7M"},
+                              {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+                              10,
+                              "ACGTA",
+                              {"5M"},
+                              {1, 2, 3, 4, 5}},
                          })));
+
+TEST(TrimReadSplicedTest, ClipsAtSkipAndSlicesTagsAndBaseMods) {
+  const std::vector<int> qualities = {10, 11, 12, 13, 14, 20, 21, 22, 23, 24,
+                                      25, 26, 27, 28, 29, 30, 31, 32, 33, 34};
+  ReadStruct read =
+      MakeRead(100, "AAAAACCCCCGGGGGGGGGG", {"5M", "80N", "15M"}, qualities);
+  read.base_modifications["5mC"] = "00000111112222233333";
+  nucleus::InfoValue tp_val;
+  tp_val.type = nucleus::InfoValue::kString;
+  tp_val.string_value = "xxxxxyyyyyzzzzzwwwww";
+  read.info["tp"] = {tp_val};
+
+  // Window [90, 210) has center 150; exon 2 is at [185, 200) (dist 35 vs 46 for
+  // exon 1 at [100, 105)), so exon 2 is selected.
+  ReadStruct trimmed = TrimRead(read, RangeStruct{"chr1", 90, 210});
+  EXPECT_EQ(trimmed.alignment.position.position, 185);
+  EXPECT_EQ(trimmed.aligned_sequence, "CCCCCGGGGGGGGGG");
+  ASSERT_EQ(trimmed.alignment.cigar.size(), 1);
+  EXPECT_EQ(trimmed.alignment.cigar[0].operation,
+            nucleus::CigarOpType::ALIGNMENT_MATCH);
+  EXPECT_EQ(trimmed.alignment.cigar[0].operation_length, 15);
+  EXPECT_EQ(trimmed.base_modifications["5mC"], "111112222233333");
+  EXPECT_EQ(trimmed.info["tp"][0].string_value, "yyyyyzzzzzwwwww");
+
+  // Window [120, 160) lies entirely inside the 80N intron -> empty read.
+  ReadStruct intronic = TrimRead(read, RangeStruct{"chr1", 120, 160});
+  EXPECT_TRUE(intronic.alignment.cigar.empty());
+  EXPECT_TRUE(intronic.aligned_sequence.empty());
+}
 
 // RealignReadsToHalotype testing.
 struct RealignReadsTestData {
   std::string haplotype;
-  std::vector<Read> reads;
+  std::vector<nucleus::ReadStruct> reads;
   std::string contig;
   int64_t ref_start;
   int64_t ref_end;
-  std::vector<Read> expected_reads;
+  std::vector<nucleus::ReadStruct> expected_reads;
 };
 
 class RealignReadsToHaplotypeTest
@@ -276,14 +348,32 @@ TEST_P(RealignReadsToHaplotypeTest, RealignReadsToHaplotypeTestCases) {
   CreateTestSeq("chr1", 0, 0, 43, "TTTTTTTTTTACGTACGTAAAAAAGTGTGATCCCCCCCCCCCC",
                 &contigs, &seqs);
 
-  std::vector<Read> realigned_reads =
-      RealignReadsToHaplotype(
-          param.haplotype, param.reads, param.contig, param.ref_start,
-          param.ref_end,
-          *(nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie()),
-          options);
-  EXPECT_THAT(realigned_reads,
-              testing::Pointwise(nucleus::EqualsProto(), param.expected_reads));
+  std::vector<nucleus::ReadStruct> realigned_reads = RealignReadsToHaplotype(
+      param.haplotype, param.reads, param.contig, param.ref_start,
+      param.ref_end,
+      *(nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie()),
+      options);
+  EXPECT_EQ(realigned_reads.size(), param.expected_reads.size());
+  for (size_t i = 0;
+       i < std::min(realigned_reads.size(), param.expected_reads.size()); ++i) {
+    EXPECT_EQ(realigned_reads[i].alignment.position.position,
+              param.expected_reads[i].alignment.position.position);
+    EXPECT_EQ(realigned_reads[i].aligned_sequence,
+              param.expected_reads[i].aligned_sequence);
+    EXPECT_EQ(realigned_reads[i].aligned_quality,
+              param.expected_reads[i].aligned_quality);
+    EXPECT_EQ(realigned_reads[i].alignment.cigar.size(),
+              param.expected_reads[i].alignment.cigar.size());
+    for (size_t j = 0;
+         j < std::min(realigned_reads[i].alignment.cigar.size(),
+                      param.expected_reads[i].alignment.cigar.size());
+         ++j) {
+      EXPECT_EQ(realigned_reads[i].alignment.cigar[j].operation,
+                param.expected_reads[i].alignment.cigar[j].operation);
+      EXPECT_EQ(realigned_reads[i].alignment.cigar[j].operation_length,
+                param.expected_reads[i].alignment.cigar[j].operation_length);
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -366,7 +456,7 @@ INSTANTIATE_TEST_SUITE_P(
 struct CalculateAlignmentRegionTestData {
   Variant variant;
   int half_width;
-  Range expected_region;
+  RangeStruct expected_region;
 };
 
 class CalculateAlignmentRegionTest
@@ -383,117 +473,140 @@ TEST_P(CalculateAlignmentRegionTest, CalculateAlignmentRegionTestCases) {
   std::unique_ptr<nucleus::InMemoryFastaReader> reference = std::move(
       nucleus::InMemoryFastaReader::Create(contigs, seqs).ValueOrDie());
 
-  EXPECT_THAT(
+  EXPECT_EQ(
       CalculateAlignmentRegion(param.variant, param.half_width, *reference),
-      nucleus::EqualsProto(param.expected_region));
+      param.expected_region);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     CalculateAlignmentRegionTests, CalculateAlignmentRegionTest,
     testing::ValuesIn(std::vector<CalculateAlignmentRegionTestData>(
-        {{MakeVariant("A", {"C"}, 11), 10, nucleus::MakeRange("chr1", 1, 22)},
-         {MakeVariant("A", {"C"}, 5), 10, nucleus::MakeRange("chr1", 0, 16)},
-         {MakeVariant("A", {"C"}, 40), 10, nucleus::MakeRange("chr1", 30, 43)},
-         {MakeVariant("A", {"C"}, 20), 100, nucleus::MakeRange("chr1", 0, 43)},
-         {MakeVariant("A", {"C"}, 40), 20,
-          nucleus::MakeRange("chr1", 20, 43)}})));
-
+        {{MakeVariant("A", {"C"}, 11), 10, RangeStruct{"chr1", 1, 22}},
+         {MakeVariant("A", {"C"}, 5), 10, RangeStruct{"chr1", 0, 16}},
+         {MakeVariant("A", {"C"}, 40), 10, RangeStruct{"chr1", 30, 43}},
+         {MakeVariant("A", {"C"}, 20), 100, RangeStruct{"chr1", 0, 43}},
+         {MakeVariant("A", {"C"}, 40), 20, RangeStruct{"chr1", 20, 43}}})));
 
 // TrimReads testing.
 struct TrimReadsTestData {
-  std::vector<nucleus::genomics::v1::Read> input_reads;
-  std::vector<nucleus::genomics::v1::Read> expected_reads;
+  std::vector<nucleus::ReadStruct> input_reads;
+  std::vector<nucleus::ReadStruct> expected_reads;
   std::vector<int64_t> expected_alignment_positions;
   int min_overlap;
-  nucleus::genomics::v1::Range region;
+  nucleus::RangeStruct region;
 };
 
-class TrimReadsTest
-    : public testing::TestWithParam<TrimReadsTestData> {};
+class TrimReadsTest : public testing::TestWithParam<TrimReadsTestData> {};
 
 TEST_P(TrimReadsTest, TrimReadsTestCases) {
   const TrimReadsTestData& param = GetParam();
 
-  std::vector<const nucleus::genomics::v1::Read*> input_reads;
+  std::vector<const nucleus::ReadStruct*> input_reads;
   for (const auto& read : param.input_reads) {
     input_reads.push_back(&read);
   }
   std::vector<int64_t> alignment_positions;
-  EXPECT_THAT(
-      TrimReads(input_reads, param.region, alignment_positions,
-                param.min_overlap),
-      testing::Pointwise(nucleus::EqualsProto(), param.expected_reads));
+  auto actual_reads = TrimReads(input_reads, param.region, alignment_positions,
+                                param.min_overlap);
+  EXPECT_EQ(actual_reads.size(), param.expected_reads.size());
+  for (size_t i = 0;
+       i < std::min(actual_reads.size(), param.expected_reads.size()); ++i) {
+    EXPECT_EQ(actual_reads[i].alignment.position.position,
+              param.expected_reads[i].alignment.position.position);
+    EXPECT_EQ(actual_reads[i].aligned_sequence,
+              param.expected_reads[i].aligned_sequence);
+    EXPECT_EQ(actual_reads[i].aligned_quality,
+              param.expected_reads[i].aligned_quality);
+    EXPECT_EQ(actual_reads[i].alignment.cigar.size(),
+              param.expected_reads[i].alignment.cigar.size());
+    for (size_t j = 0;
+         j < std::min(actual_reads[i].alignment.cigar.size(),
+                      param.expected_reads[i].alignment.cigar.size());
+         ++j) {
+      EXPECT_EQ(actual_reads[i].alignment.cigar[j].operation,
+                param.expected_reads[i].alignment.cigar[j].operation);
+      EXPECT_EQ(actual_reads[i].alignment.cigar[j].operation_length,
+                param.expected_reads[i].alignment.cigar[j].operation_length);
+    }
+  }
   EXPECT_THAT(alignment_positions,
-      testing::ElementsAreArray(param.expected_alignment_positions));
+              testing::ElementsAreArray(param.expected_alignment_positions));
 };
 
 INSTANTIATE_TEST_SUITE_P(
     TrimReadsTestSuite, TrimReadsTest,
     testing::ValuesIn(std::vector<TrimReadsTestData>(
-        {
-          // Reads fit into the region.
+        {// Reads fit into the region.
+         {/*input_reads=*/{MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
+                           MakeRead(1, "CCCCCAAAAAAGTGTGATCC", {"20M"})},
+          /*output_reads=*/
+          {MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
+           MakeRead(1, "CCCCCAAAAAAGTGTGATCC", {"20M"})},
+          {1, 1},
+          15,
+          RangeStruct{"chr1", 1, 22}}
+
+         // One read fits one read is trimmed.
+         ,
+         {/*input_reads=*/{MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
+                           MakeRead(1, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"26M"})},
+          /*output_reads=*/
+          {MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
+           MakeRead(1, "CCCCCAAAAAAGTGTGATCCC", {"21M"})},
+          {1, 1},
+          15,
+          RangeStruct{"chr1", 1, 22}}
+
+         // If reads is less than min_overlap it is dropped.
+         ,
+         {/*input_reads=*/{MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
+                           MakeRead(10, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"26M"})},
+          /*output_reads=*/
           {
-          /*input_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-            MakeRead(1, "CCCCCAAAAAAGTGTGATCC", {"20M"})
+              MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
           },
-          /*output_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-            MakeRead(1, "CCCCCAAAAAAGTGTGATCC", {"20M"})
-          },
-          {1, 1}, 15, nucleus::MakeRange("chr1", 1, 22)
-          }
+          {1},
+          15,
+          RangeStruct{"chr1", 1, 22}}
 
-          // One read fits one read is trimmed.
-          , {
-          /*input_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-            MakeRead(1, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"26M"})
-          },
-          /*output_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-            MakeRead(1, "CCCCCAAAAAAGTGTGATCCC", {"21M"})
-          },
-          {1, 1}, 15, nucleus::MakeRange("chr1", 1, 22)
-          }
+         // alignment_positions are correct after trimming.
+         ,
+         {/*input_reads=*/{MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
+                           MakeRead(2, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"26M"})},
+          /*output_reads=*/
+          {MakeRead(5, "TTTTTACGTACGTAAA", {"16M"}),
+           MakeRead(5, "CCAAAAAAGTGTGATCC", {"17M"})},
+          {1, 2},
+          15,
+          RangeStruct{"chr1", 5, 22}}
 
-          // If reads is less than min_overlap it is dropped.
-          , {
-          /*input_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-            MakeRead(10, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"26M"})
+         // Read is dropped if trim region overlaps a large deletion.
+         ,
+         {/*input_reads=*/{
+              MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
+              MakeRead(1, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"3M", "20D", "23M"})},
+          /*output_reads=*/
+          {
+              MakeRead(5, "TTTTTACGTACGTAAA", {"16M"}),
           },
-          /*output_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-          },
-          {1}, 15, nucleus::MakeRange("chr1", 1, 22)
-          }
+          {1},
+          15,
+          RangeStruct{"chr1", 5, 22}}
 
-          // alignment_positions are correct after trimming.
-          , {
-          /*input_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-            MakeRead(2, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"26M"})
+         // Spliced read overlapping mostly via SKIP (N) is dropped; spliced
+         // read whose exon >= min_overlap covers the window is clipped to that
+         // exon.
+         ,
+         {/*input_reads=*/{
+              MakeRead(1, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"3M", "20N", "23M"}),
+              MakeRead(1, "AAAAATTTTTACGTACGTAAA", {"5M", "2N", "16M"})},
+          /*output_reads=*/
+          {
+              MakeRead(8, "TTTTTACGTACGTA", {"14M"}),
           },
-          /*output_reads=*/{
-            MakeRead(5, "TTTTTACGTACGTAAA", {"16M"}),
-            MakeRead(5, "CCAAAAAAGTGTGATCC", {"17M"})
-          },
-          {1, 2}, 15, nucleus::MakeRange("chr1", 5, 22)
-          }
-
-          // Read is dropped if trim region overlaps a large deletion.
-          , {
-          /*input_reads=*/{
-            MakeRead(1, "TTTTTTTTTACGTACGTAAA", {"20M"}),
-            MakeRead(1, "CCCCCAAAAAAGTGTGATCCCCCGTA", {"3M", "20D", "23M"})
-          },
-          /*output_reads=*/{
-            MakeRead(5, "TTTTTACGTACGTAAA", {"16M"}),
-          },
-          {1}, 15, nucleus::MakeRange("chr1", 5, 22)
-          }
-        })));
+          {1},
+          14,
+          RangeStruct{"chr1", 5, 22}}})));
 
 }  // namespace
 }  // namespace deepvariant

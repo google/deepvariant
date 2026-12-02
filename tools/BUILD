@@ -1,4 +1,6 @@
-load("//devtools/python/blaze:pytype.bzl", "pytype_strict_binary")
+# Placeholder: load py_binary
+# Placeholder: load py_library
+# Placeholder: load py_test
 
 package(
     default_visibility = [

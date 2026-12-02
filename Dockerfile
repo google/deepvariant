@@ -13,7 +13,7 @@
 
 ARG FROM_IMAGE=ubuntu:22.04
 # PYTHON_VERSION is also set in settings.sh.
-ARG PYTHON_VERSION=3.10
+ARG PYTHON_VERSION=3.12
 ARG DV_GPU_BUILD=0
 ARG VERSION=1.10.0
 ARG TF_ENABLE_ONEDNN_OPTS=1
@@ -23,17 +23,17 @@ ARG TF_ENABLE_ONEDNN_OPTS=1
 #======================================#
 FROM condaforge/miniforge3:24.9.2-0 AS hts_utils
 RUN conda config --add channels bioconda
-RUN conda create -n bio \
+RUN mamba create -y -n bio \
                     bioconda::bcftools=1.15 \
                     bioconda::samtools=1.15 \
-    && conda clean -a
+    && mamba clean -y -a
 
 #==========================#
 # Stage 2: Download Models #
 #==========================#
 FROM alpine:latest AS download_models
 
-ARG VERSION=1.10.0
+ARG VERSION
 ENV VERSION=${VERSION}
 
 RUN apk add --no-cache wget parallel
@@ -65,6 +65,7 @@ LABEL maintainer="https://github.com/google/deepvariant/issues"
 # ./build-prereq.sh and by tensorflow during the build.
 ARG DV_GPU_BUILD
 ENV DV_GPU_BUILD=${DV_GPU_BUILD}
+ENV DV_CONTAINER_BUILD=1
 
 ARG PYTHON_VERSION
 ENV PYTHON_VERSION ${PYTHON_VERSION}
@@ -82,6 +83,7 @@ COPY ./build-prereq.sh \
      /opt/deepvariant/
 COPY ./tools/build_absl.sh /opt/deepvariant/tools/
 COPY ./third_party/tensorflow.bzl.patch /opt/deepvariant/third_party/
+
 RUN ./build-prereq.sh
 
 #=====================================#
@@ -90,7 +92,7 @@ RUN ./build-prereq.sh
 FROM prereq AS builder
 
 COPY . /opt/deepvariant
-RUN PATH="${HOME}/bin:${PATH}" ./build_release_binaries.sh # PATH for bazel
+RUN PATH="${HOME}/bin:${HOME}/.cargo/bin:${PATH}" ./build_release_binaries.sh # PATH for bazel and cargo
 
 #===============================#
 # Stage 5: Integrate everything #
@@ -98,12 +100,14 @@ RUN PATH="${HOME}/bin:${PATH}" ./build_release_binaries.sh # PATH for bazel
 
 FROM ${FROM_IMAGE}
 
+ARG PYTHON_VERSION
 ENV DV_BIN_PATH=/opt/deepvariant/bin
 
-# Install libraries
+# Install libraries. Standalone Python ${PYTHON_VERSION} and packages are copied
+# from the builder (/opt/uv-python and /opt/python).
 RUN apt-get -y update && \
-  apt-get install -y parallel python3-pip unzip && \
-  PATH="${HOME}/.local/bin:$PATH" python3 -m pip install absl-py==0.13.0 && \
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates parallel unzip libjemalloc2 && \
+  ln -sfn /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem && \
   apt-get clean autoclean && \
   apt-get autoremove -y --purge && \
   rm -rf /var/lib/apt/lists/*
@@ -118,7 +122,12 @@ RUN echo "Acquire::http::proxy \"$http_proxy\";\n" \
          "Acquire::https::proxy \"$https_proxy\";" > "/etc/apt/apt.conf"
 
 WORKDIR /opt/
-COPY --from=builder /usr/local/lib/python3.10/dist-packages /usr/local/lib/python3.10/dist-packages
+COPY --from=builder /opt/uv-python /opt/uv-python
+RUN ln -sfn "$(realpath /opt/uv-python/cpython-${PYTHON_VERSION}-*)" /opt/python && \
+  ln -sfn "/opt/python/bin/python${PYTHON_VERSION}" "/usr/bin/python${PYTHON_VERSION}" && \
+  ln -sfn "/opt/python/bin/python${PYTHON_VERSION}" /usr/bin/python3 && \
+  ln -sfn "/opt/python/bin/python${PYTHON_VERSION}" /usr/bin/python && \
+  TF_USE_LEGACY_KERAS=1 /usr/bin/python3 -c "import ssl, tensorflow, numpy, tf_keras, keras; from official.modeling import optimization; assert ssl.create_default_context().get_ca_certs()"
 COPY --from=builder /opt/deepvariant/bazel-bin/licenses.zip .
 
 # Copy over zip binaries.
@@ -129,22 +138,27 @@ COPY --from=builder \
       /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/vcf_stats_report.zip \
       /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/show_examples.zip \
       /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/runtime_by_region_vis.zip \
-      /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/multisample_make_examples.zip \
       /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/labeler/labeled_examples_to_vcf.zip \
       /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/convert_to_saved_model.zip \
       /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/make_examples_somatic.zip \
       /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/train.zip \
-      /opt/deepvariant/bazel-out/k8-opt/bin/deepvariant/fast_pipeline \
       /opt/deepvariant/scripts/run_deepvariant.py \
       /opt/deepvariant/scripts/run_oracle_inference.py \
+      /opt/deepvariant/scripts/runner_utils.py \
       /opt/deepvariant/bin/
 
 # Create shell wrappers for python zip files for easier use.
+#
+# The make_examples family is wrapped with LD_PRELOAD=libjemalloc.so.2: jemalloc
+# meaningfully reduces make_examples wall-clock (its pileup/realignment work is
+# allocation-heavy) while having no measurable effect on call_variants (TF
+# inference), so the preload is scoped to just those wrappers. The bare soname
+# keeps it architecture-portable (resolved from the default linker search path).
 RUN \
   BASH_HEADER='#!/bin/bash' && \
   printf "%s\n%s\n" \
     "${BASH_HEADER}" \
-    '/usr/bin/python3 /opt/deepvariant/bin/make_examples.zip "$@"' > \
+    'LD_PRELOAD=libjemalloc.so.2 /usr/bin/python3 /opt/deepvariant/bin/make_examples.zip "$@"' > \
     /opt/deepvariant/bin/make_examples && \
   printf "%s\n%s\n" \
     "${BASH_HEADER}" \
@@ -168,10 +182,6 @@ RUN \
     /opt/deepvariant/bin/runtime_by_region_vis && \
   printf "%s\n%s\n" \
     "${BASH_HEADER}" \
-    '/usr/bin/python3 /opt/deepvariant/bin/multisample_make_examples.zip "$@"' > \
-    /opt/deepvariant/bin/multisample_make_examples && \
-  printf "%s\n%s\n" \
-    "${BASH_HEADER}" \
     '/usr/bin/python3 -u /opt/deepvariant/bin/labeled_examples_to_vcf.zip "$@"' > \
     /opt/deepvariant/bin/labeled_examples_to_vcf && \
   printf "%s\n%s\n" \
@@ -180,7 +190,7 @@ RUN \
     /opt/deepvariant/bin/convert_to_saved_model && \
   printf "%s\n%s\n" \
     "${BASH_HEADER}" \
-    '/usr/bin/python3 -u /opt/deepvariant/bin/make_examples_somatic.zip "$@"' > \
+    'LD_PRELOAD=libjemalloc.so.2 /usr/bin/python3 -u /opt/deepvariant/bin/make_examples_somatic.zip "$@"' > \
     /opt/deepvariant/bin/make_examples_somatic && \
   printf "%s\n%s\n" \
     "${BASH_HEADER}" \
@@ -201,7 +211,8 @@ COPY --from=download_models /opt/models /opt/models
 COPY --from=download_models /opt/smallmodels /opt/smallmodels
 
 ENV PATH="${PATH}":${DV_BIN_PATH}:/opt/conda/envs/bio/bin
-# This to use Keras 2.x with TF 2.16.1 or higher.
+# Keep tf.keras on tf_keras (Keras 2.x) for train.py, keras_modeling.py, and
+# convert_to_saved_model.py; small_model imports standalone keras 3 directly.
 ENV TF_USE_LEGACY_KERAS=1
 WORKDIR /opt/deepvariant
 

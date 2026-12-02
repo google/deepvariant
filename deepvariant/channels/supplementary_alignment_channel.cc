@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 
 namespace learning {
@@ -49,9 +50,9 @@ SupplementaryAlignmentChannel::SupplementaryAlignmentChannel(
 void SupplementaryAlignmentChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
-  float alpha = read.supplementary_alignment()
+  float alpha = read.supplementary_alignment
                     ? options_.allele_supporting_read_alpha()
                     : options_.allele_unsupporting_read_alpha();
   data[col] = static_cast<unsigned char>(kMaxPixelValueAsFloat * alpha);

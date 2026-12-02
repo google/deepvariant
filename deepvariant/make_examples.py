@@ -74,14 +74,17 @@ PILEUP_IMAGE_HEIGHT_ = flags.DEFINE_integer(
     0,
     'Height for the pileup image. If 0, uses the default height',
 )
-DOWNSAMPLE_FRACTION_ = flags.DEFINE_float(
+DOWNSAMPLE_FRACTION_ = make_examples_options.define_downsample_fraction_flag(
     'downsample_fraction',
     NO_DOWNSAMPLING,
     (
-        f'If not {NO_DOWNSAMPLING} must be a value between 0.0 and 1.0. Reads'
-        ' will be kept (randomly) with a probability of downsample_fraction'
-        ' from the input BAM. This argument makes it easy to create examples'
-        ' as though the input BAM had less coverage.'
+        f'If not {NO_DOWNSAMPLING} must be a value between 0.0 and 1.0 or a'
+        ' uniform distribution U(min, max) with 0.0 < min <= max <= 1.0.'
+        ' Reads will be kept (randomly) with a probability of'
+        ' downsample_fraction from the input BAM (drawn per region when U(min,'
+        ' max) is specified). Reads spanning a region boundary are sampled'
+        ' independently in each region. This argument makes it easy to create'
+        ' examples as though the input BAM had less coverage.'
     ),
 )
 PROPOSED_VARIANTS_ = flags.DEFINE_string(
@@ -126,7 +129,9 @@ def one_sample_from_flags(add_flags=True, flags_obj=None):
     if READS_.value:
       sample_options.reads_filenames.extend(READS_.value.split(','))
     if DOWNSAMPLE_FRACTION_.value != NO_DOWNSAMPLING:
-      sample_options.downsample_fraction = DOWNSAMPLE_FRACTION_.value
+      make_examples_options.apply_downsample_fraction_to_sample_options(
+          sample_options, DOWNSAMPLE_FRACTION_.value
+      )
     if PILEUP_IMAGE_HEIGHT_.value:
       sample_options.pileup_height = PILEUP_IMAGE_HEIGHT_.value
     if PROPOSED_VARIANTS_.value:
@@ -231,9 +236,9 @@ def main(argv=()):
 
 if __name__ == '__main__':
   flags.mark_flags_as_required([
-      'examples',
       'mode',
       'reads',
       'ref',
   ])
+  make_examples_options.register_examples_or_candidates_tsv_validator(FLAGS)
   app.run(main)

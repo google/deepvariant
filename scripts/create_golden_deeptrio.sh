@@ -82,13 +82,11 @@ GOLDEN_POSTPROCESS_GVCF_OUTPUT="${TESTDATA_DIR}"/golden.postprocess_gvcf_output.
 MODEL=gs://deepvariant/models/DeepTrio/1.6.0/savedmodels/deeptrio.wgs_child.savedmodel
 # Speed up by copying to /tmp/
 rm -rf /tmp/deeptrio.wgs_child.savedmodel
-gsutil -m cp -R ${MODEL} /tmp/
+gcloud storage cp -R ${MODEL} /tmp/
 MODEL=/tmp/deeptrio.wgs_child.savedmodel
 
 source settings.sh
 
-# Need to run this first, otherwise the bazel build command below will complain
-# about deepvariant/examples_from_stream.so.
 ./build_release_binaries.sh
 
 # shellcheck disable=SC2086

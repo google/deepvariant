@@ -29,6 +29,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "third_party/nucleus/io/read_struct.h"
 #include "third_party/nucleus/protos/reads.pb.h"
 #if true  // Trick to stop tooling from moving the #include around.
 // MUST appear before any standard headers are included.
@@ -62,6 +63,10 @@ PYBIND11_MODULE(fast_pass_aligner, m) {
       .def("set_is_debug", &FastPassAligner::set_is_debug, py::arg("isDebug"))
       .def("set_normalize_reads", &FastPassAligner::set_normalize_reads,
            py::arg("normalizeReads"))
+      .def("set_diagnostics_dir", &FastPassAligner::set_diagnostics_dir,
+           py::arg("diagnostics_dir"))
+      .def("set_contig_length", &FastPassAligner::set_contig_length,
+           py::arg("contig_length"))
       .def("set_debug_read_id", &FastPassAligner::set_debug_read_id,
            py::arg("readId"))
       .def("set_ref_prefix_len", &FastPassAligner::set_ref_prefix_len,
@@ -70,7 +75,7 @@ PYBIND11_MODULE(fast_pass_aligner, m) {
            py::arg("set_ref_suffix_len"))
       .def("realign_reads",
            [](FastPassAligner* self,
-              const std::vector<nucleus::genomics::v1::Read>& reads_param) {
+              const std::vector<nucleus::ReadStruct>& reads_param) {
              auto cpp_result = self->AlignReads(reads_param);
              return std::move(*cpp_result);
              // TODO): possible that `return *cpp_result` could work.

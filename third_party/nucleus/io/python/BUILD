@@ -1,4 +1,3 @@
-# load("@rules_cc//cc:cc_library.bzl", "cc_library")
 # Placeholder: load py_test
 load("@org_tensorflow//tensorflow:tensorflow.default.bzl", "pybind_extension", "pybind_library")
 
@@ -9,21 +8,15 @@ package(
 
 licenses(["notice"])
 
-cc_library(
-    name = "tstring_clif_conversions",
-    hdrs = ["tstring_clif_conversions.h"],
-    deps = [
-        "@clif//:cpp_runtime",
-        "@org_tensorflow//tensorflow/tsl/platform:tstring",
-    ],
-)
-
 pybind_extension(
     name = "vcf_reader",
     srcs = ["vcf_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:status",
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/io:vcf_reader",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -34,8 +27,11 @@ pybind_library(
     name = "vcf_reader_cclib",
     srcs = ["vcf_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:status",
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/io:vcf_reader",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -48,8 +44,8 @@ py_test(
     srcs = ["vcf_reader_wrap_test.py"],
     data = ["//third_party/nucleus/testdata"],
     deps = [
+        ":range_struct",
         ":vcf_reader",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/protos:reference_py_pb2",
         "//third_party/nucleus/protos:variants_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
@@ -124,26 +120,92 @@ py_test(
 )
 
 pybind_extension(
-    name = "gbz_reader",
-    srcs = ["gbz_reader_pybind.cc"],
+    name = "read_struct",
+    srcs = ["read_struct_pybind.cc"],
     deps = [
-        "//third_party/nucleus/core/python:type_caster_nucleus_status",
-        "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
-        "//third_party/nucleus/io:gbz_reader",
-        "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
-        "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
+        "//third_party/nucleus/io:read_struct",
     ],
 )
 
 pybind_library(
-    name = "gbz_reader_cclib",
-    srcs = ["gbz_reader_pybind.cc"],
+    name = "read_struct_cclib",
+    srcs = ["read_struct_pybind.cc"],
     deps = [
-        "//third_party/nucleus/core/python:type_caster_nucleus_status",
-        "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
-        "//third_party/nucleus/io:gbz_reader",
-        "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
-        "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
+        "//third_party/nucleus/io:read_struct",
+    ],
+)
+
+pybind_extension(
+    name = "range_struct",
+    srcs = ["range_struct_pybind.cc"],
+    deps = [
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/protos:range_cc_pb2",
+    ],
+)
+
+pybind_library(
+    name = "range_struct_cclib",
+    srcs = ["range_struct_pybind.cc"],
+    deps = [
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/protos:range_cc_pb2",
+    ],
+)
+
+py_test(
+    name = "range_struct_wrap_test",
+    size = "small",
+    srcs = ["range_struct_wrap_test.py"],
+    deps = [
+        ":range_struct",
+        "//third_party/nucleus/protos:range_py_pb2",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+pybind_extension(
+    name = "variant_struct",
+    srcs = ["variant_struct_pybind.cc"],
+    deps = [
+        ":range_struct_cclib",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:variant_struct",
+        "//third_party/nucleus/protos:struct_cc_pb2",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+        "//third_party/pybind11_abseil:absl_casters",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+pybind_library(
+    name = "variant_struct_cclib",
+    srcs = ["variant_struct_pybind.cc"],
+    deps = [
+        ":range_struct_cclib",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:variant_struct",
+        "//third_party/nucleus/protos:struct_cc_pb2",
+        "//third_party/nucleus/protos:variants_cc_pb2",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+        "@pybind11_abseil//pybind11_abseil:absl_casters",
+    ],
+)
+
+py_test(
+    name = "variant_struct_wrap_test",
+    size = "small",
+    srcs = ["variant_struct_wrap_test.py"],
+    deps = [
+        ":range_struct",
+        ":variant_struct",
+        "//third_party/nucleus/protos:struct_py_pb2",
+        "//third_party/nucleus/protos:variants_py_pb2",
+        "@absl_py//absl/testing:absltest",
     ],
 )
 
@@ -151,8 +213,11 @@ pybind_extension(
     name = "sam_reader",
     srcs = ["sam_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:sam_reader",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -163,8 +228,11 @@ pybind_library(
     name = "sam_reader_cclib",
     srcs = ["sam_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:range_struct",
+        "//third_party/nucleus/io:read_struct",
         "//third_party/nucleus/io:sam_reader",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -178,7 +246,6 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":sam_reader",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/protos:reads_py_pb2",
         "//third_party/nucleus/protos:reference_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
@@ -216,8 +283,10 @@ pybind_extension(
     name = "reference",
     srcs = ["reference_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/io:reader_base",
         "//third_party/nucleus/io:reference",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
@@ -229,8 +298,10 @@ pybind_library(
     name = "reference_cclib",
     srcs = ["reference_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/io:reader_base",
         "//third_party/nucleus/io:reference",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
@@ -244,6 +315,7 @@ py_test(
     srcs = ["reference_wrap_test.py"],
     data = ["//third_party/nucleus/testdata"],
     deps = [
+        ":range_struct",
         ":reference",
         "//third_party/nucleus/protos:fasta_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
@@ -257,9 +329,11 @@ pybind_extension(
     name = "bed_reader",
     srcs = ["bed_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:bed_reader",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/protos:range_cc_pb2",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -270,9 +344,11 @@ pybind_library(
     name = "bed_reader_cclib",
     srcs = ["bed_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:bed_reader",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/protos:range_cc_pb2",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
@@ -286,7 +362,7 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":bed_reader",
-        "//third_party/nucleus/io:clif_postproc",
+        ":range_struct",
         "//third_party/nucleus/protos:bed_py_pb2",
         "//third_party/nucleus/protos:range_slow_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
@@ -338,6 +414,7 @@ pybind_extension(
     name = "bedgraph_reader",
     srcs = ["bedgraph_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:bedgraph_reader",
@@ -350,6 +427,7 @@ pybind_library(
     name = "bedgraph_reader_cclib",
     srcs = ["bedgraph_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:bedgraph_reader",
@@ -386,6 +464,7 @@ pybind_extension(
     name = "fastq_reader",
     srcs = ["fastq_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:fastq_reader",
@@ -398,6 +477,7 @@ pybind_library(
     name = "fastq_reader_cclib",
     srcs = ["fastq_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:fastq_reader",
@@ -413,7 +493,6 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":fastq_reader",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/protos:fastq_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
         "@absl_py//absl/testing:absltest",
@@ -452,7 +531,6 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":fastq_writer",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io:fastq",
         "//third_party/nucleus/io:tfrecord",
         "//third_party/nucleus/protos:fastq_py_pb2",
@@ -500,6 +578,7 @@ pybind_extension(
     name = "gff_reader",
     srcs = ["gff_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:gff_reader",
@@ -512,6 +591,7 @@ pybind_library(
     name = "gff_reader_cclib",
     srcs = ["gff_reader_pybind.cc"],
     deps = [
+        "//third_party/nucleus/core:statusor",
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:gff_reader",
@@ -527,7 +607,6 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":gff_reader",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/protos:gff_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
         "@absl_py//absl/testing:absltest",
@@ -566,7 +645,6 @@ py_test(
     data = ["//third_party/nucleus/testdata"],
     deps = [
         ":gff_writer",
-        "//third_party/nucleus/io:clif_postproc",
         "//third_party/nucleus/io:tfrecord",
         "//third_party/nucleus/protos:gff_py_pb2",
         "//third_party/nucleus/testing:py_test_utils",
@@ -679,6 +757,7 @@ pybind_extension(
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:merge_variants",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
     ],
@@ -691,6 +770,7 @@ pybind_library(
         "//third_party/nucleus/core/python:type_caster_nucleus_status",
         "//third_party/nucleus/core/python:type_caster_nucleus_statusor",
         "//third_party/nucleus/io:merge_variants",
+        "//third_party/nucleus/io:range_struct",
         "//third_party/nucleus/util/python:type_caster_nucleus_proto_ptr",
         "@pybind11_protobuf//pybind11_protobuf:native_proto_caster",
     ],

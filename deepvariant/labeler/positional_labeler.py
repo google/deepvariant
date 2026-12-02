@@ -118,6 +118,33 @@ class PositionalVariantLabeler(variant_labeler.VariantLabeler):
       matched_variant = self._make_synthetic_hom_ref(variant)
     return confident_or_no_constraint, matched_variant
 
+  def _match_all(self, variant):
+    """Get all truth variants matching variant.
+
+    A matching variant is defined here as one that starts at the same position
+    on the genome as variant.
+
+    Args:
+      variant: Our candidate third_party.nucleus.protos.Variant variant.
+
+    Returns:
+      A tuple of (match_status, truth_variants) where match_status is True if
+      we are confident in our truth_variant call or False if not. truth_variants
+      is a list of third_party.nucleus.protos.Variant objects of the truth
+      variants that matched variant.
+    """
+    variant = variant_utils.simplify_variant_alleles(variant)
+    matched_variants = self._find_matching_variants_in_reader(variant)
+    confident_or_no_constraint = (
+        self._confident_regions is None
+        or self._confident_regions.variant_overlaps(
+            variant, empty_set_return_value=False
+        )
+    )
+    if not matched_variants and confident_or_no_constraint:
+      matched_variants = [self._make_synthetic_hom_ref(variant)]
+    return confident_or_no_constraint, matched_variants
+
   def _make_synthetic_hom_ref(self, variant):
     """Creates a version of variant with a hom-ref genotype.
 
@@ -170,6 +197,16 @@ class PositionalVariantLabeler(variant_labeler.VariantLabeler):
       # likely not the best. Think about what to do for different use cases.
       best_match = matches[0]
     return best_match
+
+  def _find_matching_variants_in_reader(self, variant):
+    """(multiallelic) Finds all truth variants at the same pos as variant."""
+    region = variant_utils.variant_position(variant)
+    matches = [
+        variant_utils.simplify_variant_alleles(truth_variant)
+        for truth_variant in self._get_truth_variants(region)
+        if variant.start == truth_variant.start
+    ]
+    return matches
 
 
 def _genotype_from_matched_truth(candidate_variant, truth_variant):

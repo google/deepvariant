@@ -39,7 +39,7 @@ zone="us-west1-b"
 gcloud compute instances create ${host} \
   --scopes "compute-rw,storage-full,cloud-platform" \
   --maintenance-policy "TERMINATE" \
-  --accelerator=type=nvidia-tesla-p100,count=1 \
+  --accelerator=type=nvidia-tesla-t4,count=1 \
   --image-family="ubuntu-2204-lts" \
   --image-project="ubuntu-os-cloud" \
   --machine-type="n1-standard-16" \
@@ -103,9 +103,9 @@ mkdir -p "${LOG_DIR}"
 ### Copy data
 
 ```bash
-gsutil -m cp ${DATA_BUCKET}/BGISEQ_PE100_NA12878.sorted.chr*.bam* "${DATA_DIR}"
-gsutil -m cp -r "${DATA_BUCKET}/ucsc_hg19.fa*" "${DATA_DIR}"
-gsutil -m cp -r "${DATA_BUCKET}/HG001_GRCh37_GIAB_highconf_CG-IllFB-IllGATKHC-Ion-10X-SOLID_CHROM1-X_v.3.3.2_highconf_*" "${DATA_DIR}"
+gcloud storage cp ${DATA_BUCKET}/BGISEQ_PE100_NA12878.sorted.chr*.bam* "${DATA_DIR}"
+gcloud storage cp --recursive "${DATA_BUCKET}/ucsc_hg19.fa*" "${DATA_DIR}"
+gcloud storage cp --recursive "${DATA_BUCKET}/HG001_GRCh37_GIAB_highconf_CG-IllFB-IllGATKHC-Ion-10X-SOLID_CHROM1-X_v.3.3.2_highconf_*" "${DATA_DIR}"
 ```
 
 ### Download extra packages
@@ -170,10 +170,15 @@ image.
       --task {} \
       --regions "'chr1'" \
       --channel_list "BASE_CHANNELS,insert_size" \
+      --shuffle_training_regions \
 ) 2>&1 | tee "${LOG_DIR}/training_set.with_label.make_examples.log"
 ```
 
-This took 20m38.751s.
+This took 29m1.309s.
+
+`--shuffle_training_regions` makes each `make_examples` task process its regions
+in a random order instead of genomic order. So each output file mixes examples
+from all of its regions, which works together with the block shuffle below.
 
 Starting in v1.4.0, we added an extra channel in our WGS setting. The
 `--channel_list` sets the channels that our model will use. You can use
@@ -197,13 +202,12 @@ We will want to shuffle this on Dataflow later, so we copy the data to GCS
 bucket first:
 
 ```
-gsutil -m cp ${OUTPUT_DIR}/training_set.with_label.tfrecord-?????-of-000${N_SHARDS}.gz* \
+gcloud storage cp ${OUTPUT_DIR}/training_set.with_label.tfrecord-?????-of-000${N_SHARDS}.gz* \
   ${OUTPUT_BUCKET}
 ```
 
-NOTE: If you prefer shuffling locally, please take a look at this user-provided
-shuffler option:
-https://github.com/google/deepvariant/issues/360#issuecomment-1019990366
+NOTE: If you prefer shuffling locally with `DirectRunner` (see the shuffle
+section below), you can skip copying the unshuffled files to GCS.
 
 ### Validation set
 
@@ -223,33 +227,42 @@ https://github.com/google/deepvariant/issues/360#issuecomment-1019990366
       --task {} \
       --regions "'chr21'" \
       --channel_list "BASE_CHANNELS,insert_size" \
+      --shuffle_training_regions \
 ) 2>&1 | tee "${LOG_DIR}/validation_set.with_label.make_examples.log"
 ```
 
-This took: 5m16.890s.
+This took: 5m59.945s.
 
 Copy to GCS bucket:
 
 ```bash
-gsutil -m cp ${OUTPUT_DIR}/validation_set.with_label.tfrecord-?????-of-000${N_SHARDS}.gz* \
+gcloud storage cp ${OUTPUT_DIR}/validation_set.with_label.tfrecord-?????-of-000${N_SHARDS}.gz* \
   ${OUTPUT_BUCKET}
 ```
 
 ## Shuffle each set of examples and generate a data configuration file for each.
 
 Shuffling the `tensorflow.Example`s is an important step for training a model.
-In our training logic, we shuffle examples globally using a preprocessing step.
+By default, `shuffle_tfrecords_beam.py` does a block shuffle: it splits the
+input files into random groups, and each group writes a few output files that
+interleave blocks of 64 records from its input files. This keeps memory use low
+and gives the same output on every run. Training then shuffles again on read. To
+shuffle every record individually instead, add `--shuffle_mode=global`.
+
+Each group runs as one task. By default, the script picks the group size from
+the input so that there are enough groups to run in parallel. You can set it
+with `--group_size_mb`.
 
 First, if you have run this step before, and want to rerun it, you might want to
 consider cleaning up previous data first to avoid confusion:
 
 ```bash
 # (Optional) Clean up existing files.
-gsutil -m rm -f "${OUTPUT_BUCKET}/training_set.with_label.shuffled-?????-of-?????.tfrecord.gz"
-gsutil rm -f "${OUTPUT_BUCKET}/training_set.dataset_config.pbtxt"
-gsutil -m rm -f "${OUTPUT_BUCKET}/validation_set.with_label.shuffled-?????-of-?????.tfrecord.gz"
-gsutil rm -f "${OUTPUT_BUCKET}/validation_set.dataset_config.pbtxt"
-gsutil rm -f "${OUTPUT_BUCKET}/example_info.json"
+gcloud storage rm --continue-on-error "${OUTPUT_BUCKET}/training_set.with_label.shuffled-?????-of-?????.tfrecord.gz"
+gcloud storage rm --continue-on-error "${OUTPUT_BUCKET}/training_set.dataset_config.pbtxt"
+gcloud storage rm --continue-on-error "${OUTPUT_BUCKET}/validation_set.with_label.shuffled-?????-of-?????.tfrecord.gz"
+gcloud storage rm --continue-on-error "${OUTPUT_BUCKET}/validation_set.dataset_config.pbtxt"
+gcloud storage rm --continue-on-error "${OUTPUT_BUCKET}/example_info.json"
 ```
 
 Here we provide examples for running on
@@ -258,12 +271,14 @@ and also [DirectRunner](https://beam.apache.org/documentation/runners/direct/).
 Beam can also use other runners, such as
 [Spark Runner](https://beam.apache.org/documentation/runners/spark/).
 
-First, create a virtual environment to install beam on your machine.
+First, create a Python 3.12 virtual environment to install beam on your machine.
 
 ```bash
-sudo apt install -y python3.10-venv
-# Create a virtualenv
-python3 -m venv beam
+sudo apt -y update && sudo apt -y install python3-pip
+pip3 install --user uv==0.13.8
+export PATH="$HOME/.local/bin:$PATH"
+# Create a Python 3.12 virtualenv
+uv venv --python 3.12.16 beam
 
 # Activate the virtualenv
 . beam/bin/activate
@@ -286,10 +301,8 @@ http://console.cloud.google.com/flows/enableapi?apiid=dataflow.
 To access `gs://` path, make sure you run this in your virtual environment:
 
 ```bash
-sudo apt -y update && sudo apt -y install python3-pip
-pip3 install --upgrade pip
-pip3 install "setuptools<82" "protobuf==4.21.9" "tensorflow==2.16.1"
-pip3 install apache_beam[gcp]==2.71.0
+uv pip install "setuptools<82" "protobuf==5.28.3" "tensorflow==2.18.0"
+uv pip install "apache_beam[gcp]==2.71.0"
 ```
 
 Create a requirements.txt file:
@@ -297,8 +310,8 @@ Create a requirements.txt file:
 ```bash
 cat > requirements.txt <<- EOM
 setuptools<82
-protobuf==4.21.9
-tensorflow==2.16.1
+protobuf==5.28.3
+tensorflow==2.18.0
 EOM
 ```
 
@@ -323,6 +336,11 @@ time python3 ${SHUFFLE_SCRIPT_DIR}/shuffle_tfrecords_beam.py \
 Then, you should be able to see the run on:
 https://console.cloud.google.com/dataflow?project=YOUR_PROJECT
 
+In our test, this took about 19 minutes. Starting the workers took about 4
+minutes. Then Dataflow ran the 7 groups on only 2 or 3 workers, about 4 to 5
+minutes per group. For a dataset this small, shuffling locally (see below) is
+faster.
+
 In order to have the best performance, you might need extra resources such as
 machines or IPs within a region. That will not be in the scope of this case
 study here.
@@ -330,31 +348,30 @@ study here.
 The output path can be found in the dataset_config file by:
 
 ```bash
-gsutil cat "${OUTPUT_BUCKET}/training_set.dataset_config.pbtxt"
+gcloud storage cat "${OUTPUT_BUCKET}/training_set.dataset_config.pbtxt"
 ```
 
 In the output, the `tfrecord_path` should be valid paths in gs://.
 
 ```
 # Generated by shuffle_tfrecords_beam.py
-# class2: 124571
-# class1: 173664
-# class0: 43803
-
-name: "HG001"
-tfrecord_path: "OUTPUT_BUCKET/training_set.with_label.shuffled-?????-of-?????.tfrecord.gz"
-num_examples: 342038
 #
 # --input_pattern_list=OUTPUT_BUCKET/training_set.with_label.tfrecord-?????-of-00016.gz
 # --output_pattern_prefix=OUTPUT_BUCKET/training_set.with_label.shuffled
 #
+# class0: 43803
+# class1: 173664
+# class2: 124571
+
+name: "HG001"
+tfrecord_path: "OUTPUT_BUCKET/training_set.with_label.shuffled-?????-of-?????.tfrecord.gz"
+num_examples: 342038
 ```
 
-
 We can shuffle the validation set locally using
-[DirectRunner](https://beam.apache.org/documentation/runners/direct/). Adding
-`--direct_num_workers=0` sets the number of threads/subprocess to the number of
-cores of the machine where the pipeline is running.
+[DirectRunner](https://beam.apache.org/documentation/runners/direct/).
+`--job_server_timeout` keeps runs longer than 5 minutes from failing with
+`DEADLINE_EXCEEDED` on recent Beam versions.
 
 ```bash
 time python3 ${SHUFFLE_SCRIPT_DIR}/shuffle_tfrecords_beam.py \
@@ -365,8 +382,10 @@ time python3 ${SHUFFLE_SCRIPT_DIR}/shuffle_tfrecords_beam.py \
   --output_dataset_config_pbtxt="${OUTPUT_DIR}/validation_set.dataset_config.pbtxt" \
   --job_name=shuffle-tfrecords \
   --runner=DirectRunner \
-  --direct_num_workers=0
+  --job_server_timeout=86400
 ```
+
+This took about 1 minute on the 16-vCPU machine above.
 
 Here is the validation_set:
 
@@ -380,14 +399,25 @@ cat "${OUTPUT_DIR}/validation_set.dataset_config.pbtxt"
 # --input_pattern_list=OUTPUT_DIR/validation_set.with_label.tfrecord-?????-of-00016.gz
 # --output_pattern_prefix=OUTPUT_DIR/validation_set.with_label.shuffled
 #
+# class0: 5491
+# class1: 31856
+# class2: 21955
 
 name: "HG001"
 tfrecord_path: "OUTPUT_DIR/validation_set.with_label.shuffled-?????-of-?????.tfrecord.gz"
 num_examples: 59302
-# class1: 31856
-# class2: 21955
-# class0: 5491
 ```
+
+Block mode keeps memory use low, so you can also shuffle the training set
+locally instead of on Dataflow. Use the same command as above with
+`training_set` in place of `validation_set`. This took about 5 minutes on the
+16-vCPU machine above, with under 1 GB of memory per process. Then, in the
+training command below, use
+`--config.train_dataset_pbtxt="${OUTPUT_DIR}/training_set.dataset_config.pbtxt"`.
+
+If you use Spark, or need a global shuffle that spills to disk instead of
+keeping the data in memory, see the community-contributed PySpark shuffler in
+[google/deepvariant#1106](https://github.com/google/deepvariant/pull/1106).
 
 ### Fetch a config file
 
@@ -445,21 +475,21 @@ evaluating the tune dataset. In this way, the last checkpoint stored will always
 be the best performing checkpoint. The best performing checkpoint metric can be
 configured using `--config.best_checkpoint_metric`.
 
-We tested with 1 GPU - it took 93m16.476s.
+We tested with 1 T4 GPU - it took 177m20.478s.
 
 You can run with more GPUs to speed up.
 
 Once training is complete, the following command can be used list checkpoints:
 
 ```bash
-gsutil ls ${TRAINING_DIR}/checkpoints/ema/
+gcloud storage ls ${TRAINING_DIR}/checkpoints/ema/
 ```
 
 The best checkpoint can be retrieved using the following command:
 
 ```bash
-# Get the list of files from gsutil
-files=$(gsutil ls ${TRAINING_DIR}/checkpoints/ema)
+# Get the list of files from gcloud storage
+files=$(gcloud storage ls ${TRAINING_DIR}/checkpoints/ema)
 
 # Initialize variables to store the best filename and score
 BEST_CHECKPOINT=""
@@ -468,16 +498,16 @@ best_checkpoint_number=0
 
 # Iterate over the files
 for file in $files; do
-  # Extract the checkpoint number and score using regular expression
-  if [[ $file =~ checkpoint-([0-9]+)-([0-9.]+)- ]]; then
-    checkpoint=${BASH_REMATCH[1]}
-    score=${BASH_REMATCH[2]}
+  # Extract the checkpoint name, number and score using regular expression
+  if [[ $file =~ (checkpoint-([0-9]+)-([0-9.]+)-[0-9]+)\.index$ ]]; then
+    name=${BASH_REMATCH[1]}
+    checkpoint=${BASH_REMATCH[2]}
+    score=${BASH_REMATCH[3]}
 
     # Compare the score and checkpoint number with the current best
     if (( $(echo "$score > $best_score" | bc -l) || \
          ( $(echo "$score == $best_score" | bc -l) && ((checkpoint > best_checkpoint_number)) ) )); then
-      # Construct the desired filename format
-      BEST_CHECKPOINT="${TRAINING_DIR}/checkpoints/ema/checkpoint-${checkpoint}-${score}-1"
+      BEST_CHECKPOINT="${TRAINING_DIR}/checkpoints/ema/${name}"
       best_score=$score
       best_checkpoint_number=$checkpoint
     fi
@@ -492,7 +522,7 @@ model.example_info.json file. Because we didn't change any channels,
 for convenience, I'll copy over the WGS one:
 
 ```bash
-gsutil cp \
+gcloud storage cp \
   gs://deepvariant/models/DeepVariant/1.10.0/checkpoints/wgs/model.example_info.json \
   ${TRAINING_DIR}/checkpoints/ema/
 ```

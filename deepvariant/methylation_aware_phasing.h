@@ -37,8 +37,7 @@
 
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/types/span.h"
-#include "third_party/nucleus/protos/reads.pb.h"
-
+#include "third_party/nucleus/io/read_struct.h"
 namespace learning {
 namespace genomics {
 namespace deepvariant {
@@ -79,8 +78,7 @@ std::vector<DeepVariantCall> IdentifyInformativeSitesAndUpdatePValues(
 
 // Returns a unique key identifying a read based on its fragment name and
 // read number.
-std::string ReadKeyForMethylationAwarePhasing(
-    const nucleus::genomics::v1::Read& read);
+std::string ReadKeyForMethylationAwarePhasing(const nucleus::ReadStruct& read);
 
 // Extracts reads assigned to a specific haplotype phase (0, 1, or 2).
 std::vector<const DeepVariantCall_ReadSupport*> ExtractReadsByPhase(
@@ -97,7 +95,7 @@ std::vector<const DeepVariantCall_ReadSupport*> ExtractReadsByPhase(
 // signatures.
 std::tuple<std::vector<int>, std::vector<double>>
 PerformMethylationAwarePhasing(
-    absl::Span<const nucleus::genomics::v1::Read> reads_to_phase,
+    absl::Span<const nucleus::ReadStruct> reads_to_phase,
     const std::vector<int>& initial_read_phases,
     std::vector<DeepVariantCall>& methylated_ref_sites, int max_iter);
 

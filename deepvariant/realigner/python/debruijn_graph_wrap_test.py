@@ -30,13 +30,33 @@
 from absl.testing import absltest
 from absl.testing import parameterized
 
-from third_party.nucleus.io import fasta
-from third_party.nucleus.io import sam
-from third_party.nucleus.testing import test_utils
-from third_party.nucleus.util import ranges
 from deepvariant import testdata
 from deepvariant.protos import realigner_pb2
 from deepvariant.realigner.python import debruijn_graph
+from third_party.nucleus.io import fasta
+from third_party.nucleus.io import sam
+from third_party.nucleus.io.python import read_struct
+from third_party.nucleus.testing import test_utils
+from third_party.nucleus.util import ranges
+
+_old_make_read = test_utils.make_read
+
+
+class MakeReadWrapper:
+
+  def __call__(self, *args, **kwargs):
+    return read_struct.ReadStructFromProto(_old_make_read(*args, **kwargs))
+
+  @property
+  def counter(self):
+    return _old_make_read.counter
+
+  @counter.setter
+  def counter(self, value):
+    _old_make_read.counter = value
+
+
+test_utils.make_read = MakeReadWrapper()
 
 
 def setUpModule():
@@ -54,7 +74,8 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
         min_mapq=20,
         min_base_quality=20,
         min_edge_weight=2,
-        max_num_paths=10)
+        max_num_paths=10,
+    )
 
   def single_k_dbg_options(self, k):
     """Get a DeBruijnGraphOptions allowing us to try a single kmer size."""
@@ -74,8 +95,9 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
     """
     # Remove all whitespace before comparison to avoid failing over trivial
     # indentation / newline differences.
-    self.assertEqual(''.join(graphviz_string.split()),
-                     ''.join(dbg.graphviz().split()))
+    self.assertEqual(
+        ''.join(graphviz_string.split()), ''.join(dbg.graphviz().split())
+    )
 
   def test_basics(self):
     """Basic example."""
@@ -87,12 +109,14 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
         start=1,
         cigar=[(len(read_str), 'M')],
         quals=[30] * len(read_str),
-        name='read')
+        name='read',
+    )
 
     self.assertEqual(self.single_k_dbg_options(3).min_k, 3)
     # Use two reads so read path doesn't get pruned.
-    dbg = debruijn_graph.build(ref_str, [read, read],
-                               self.single_k_dbg_options(3))
+    dbg = debruijn_graph.build(
+        ref_str, [read, read], self.single_k_dbg_options(3)
+    )
 
     self.assertItemsEqual([ref_str, read_str], dbg.candidate_haplotypes())
 
@@ -100,23 +124,17 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
         """\
           digraph G {
           0[label=GAT];
-          1[label=ATT];
-          2[label=TTA];
-          3[label=TAC];
-          4[label=ACA];
-          5[label=ATG];
-          6[label=TGA];
-          7[label=GAC];
+          1[label=ATTAC];
+          2[label=ACA];
+          3[label=ATGAC];
           0->1 [label=1 color=red];
+          0->3 [label=2];
           1->2 [label=1 color=red];
-          2->3 [label=1 color=red];
-          3->4 [label=1 color=red];
-          0->5 [label=2];
-          5->6 [label=2];
-          6->7 [label=2];
-          7->4 [label=2];
+          3->2 [label=2];
           }
-          """, dbg)
+          """,
+        dbg,
+    )
 
   def test_pruning_1(self):
     """Test that pruning removes a path traced by only one read."""
@@ -128,22 +146,17 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
         start=1,
         cigar=[(len(read_str), 'M')],
         quals=[30] * len(read_str),
-        name='read')
+        name='read',
+    )
     dbg = debruijn_graph.build(ref_str, [read], self.single_k_dbg_options(3))
     self.assertGraphEqual(
         """\
         digraph G {
-        0[label=GAT];
-        1[label=ATT];
-        2[label=TTA];
-        3[label=TAC];
-        4[label=ACA];
-        0->1 [label=1 color=red];
-        1->2 [label=1 color=red];
-        2->3 [label=1 color=red];
-        3->4 [label=1 color=red];
+        0[label=GATTACA];
         }
-        """, dbg)
+        """,
+        dbg,
+    )
 
   def test_pruning_2(self):
     """Test that pruning removes edges not between source and sink."""
@@ -155,67 +168,56 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
         start=1,
         cigar=[(len(read_str), 'M')],
         quals=[30] * len(read_str),
-        name='read')
+        name='read',
+    )
     # Use two reads so read path doesn't get pruned.
-    dbg = debruijn_graph.build(ref_str, [read, read],
-                               self.single_k_dbg_options(3))
+    dbg = debruijn_graph.build(
+        ref_str, [read, read], self.single_k_dbg_options(3)
+    )
 
     self.assertGraphEqual(
         """\
         digraph G {
         0[label=GAT];
-        1[label=ATT];
-        2[label=TTA];
-        3[label=TAC];
-        4[label=ACA];
-        5[label=ATG];
-        6[label=TGA];
-        7[label=GAC];
+        1[label=ATTAC];
+        2[label=ACA];
+        3[label=ATGAC];
         0->1 [label=1 color=red];
+        0->3 [label=2];
         1->2 [label=1 color=red];
-        2->3 [label=1 color=red];
-        3->4 [label=1 color=red];
-        0->5 [label=2];
-        5->6 [label=2];
-        6->7 [label=2];
-        7->4 [label=2];
+        3->2 [label=2];
         }
-        """, dbg)
+        """,
+        dbg,
+    )
 
   @parameterized.parameters(
       # No bad positions => all edges get +1 to counts.
       dict(bad_position=None, dropped_edges={}),
-
       # Ref and read are   GATTACA
       # Bad position: 0 => *
       # Breaks kmers:      GA->AT
       dict(bad_position=0, dropped_edges={'GA->AT'}),
-
       # Ref and read are   GATTACA
       # Bad position: 1 =>  *
       # Breaks kmers:      GA->AT, AT->TT
       dict(bad_position=1, dropped_edges={'GA->AT', 'AT->TT'}),
-
       # Ref and read are   GATTACA
       # Bad position: 2 =>   *
       # Breaks kmers:      GA->AT, AT->TT, TT->TA
       dict(bad_position=2, dropped_edges={'GA->AT', 'AT->TT', 'TT->TA'}),
-
       # Ref and read are   GATTACA
       # Bad position: 3 =>    *
       # Breaks kmers:      AT->TT, TT->TA, TA->AC
       dict(bad_position=3, dropped_edges={'AT->TT', 'TT->TA', 'TA->AC'}),
-
       # Ref and read are   GATTACA
       # Bad position: 4 =>     *
       # Breaks kmers:      TT->TA, TA->AC, AC->CA
       dict(bad_position=4, dropped_edges={'TT->TA', 'TA->AC', 'AC->CA'}),
-
       # Ref and read are   GATTACA
       # Bad position: 5 =>      *
       # Breaks kmers:      TA->AC, AC->CA
       dict(bad_position=5, dropped_edges={'TA->AC', 'AC->CA'}),
-
       # Ref and read are   GATTACA
       # Bad position: 6 =>       *
       # Breaks kmers:      AC->CA
@@ -254,29 +256,22 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
           raise ValueError('Unexpected base type')
 
       read = test_utils.make_read(
-          ''.join(bases), start=0, cigar=cigar, quals=quals)
+          ''.join(bases), start=0, cigar=cigar, quals=quals
+      )
 
       # Use two reads so read path doesn't get pruned.
-      dbg = debruijn_graph.build(ref_str, [read, read],
-                                 self.single_k_dbg_options(2))
-
-      expected_edges = '\n'.join(
-          '{} [label={} color=red];'.format(edge, 1 if edge in
-                                            dropped_edges else 3)
-          for edge in ['0->1', '1->2', '2->3', '3->4', '4->5'])
+      dbg = debruijn_graph.build(
+          ref_str, [read, read], self.single_k_dbg_options(2)
+      )
 
       self.assertGraphEqual(
           """\
             digraph G {
-            0[label=GA];
-            1[label=AT];
-            2[label=TT];
-            3[label=TA];
-            4[label=AC];
-            5[label=CA];
-            %s
+            0[label=GATTACA];
             }
-            """ % expected_edges, dbg)
+            """,
+          dbg,
+      )
 
   def test_straightforward_region(self):
     ref_reader = fasta.IndexedFastaReader(testdata.CHR20_FASTA)
@@ -285,8 +280,9 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
     ref_seq = ref_reader.query(region)
 
     all_reads = list(bam_reader.query(region))
-    dbg30 = debruijn_graph.build(ref_seq, all_reads,
-                                 self.single_k_dbg_options(30))
+    dbg30 = debruijn_graph.build(
+        ref_seq, all_reads, self.single_k_dbg_options(30)
+    )
     self.assertIsNotNone(dbg30)
     self.assertEqual([ref_seq], dbg30.candidate_haplotypes())
 
@@ -316,9 +312,11 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
         start=1,
         cigar=[(len(read_str), 'M')],
         quals=[30] * len(read_str),
-        name='read')
-    dbg = debruijn_graph.build(ref_str, [read, read],
-                               self.single_k_dbg_options(8))
+        name='read',
+    )
+    dbg = debruijn_graph.build(
+        ref_str, [read, read], self.single_k_dbg_options(8)
+    )
     self.assertIsNotNone(dbg)
 
   def test_k_exceeds_ref_length(self):
@@ -342,8 +340,10 @@ class DeBruijnGraphWrapTest(parameterized.TestCase):
           ref=(
               'TGGTAAGTTTATAAGGTTATAAGCTGAGAGGTTTTGCTGATCTTGGCTGAGCTCAGCTGGGCAGGTC'
               'TTCCGGTCTTGGCTGGGGTTCACTGACACACAAGCAGCTGACAGTTGGCTGATCTAGGATGGCCTCA'
-              'GCTGGG'),
-          smallest_good_k=11),
+              'GCTGGG'
+          ),
+          smallest_good_k=11,
+      ),
   )
   def test_ref_cycle_detector(self, ref, smallest_good_k):
     min_k = max(smallest_good_k - 5, 1)

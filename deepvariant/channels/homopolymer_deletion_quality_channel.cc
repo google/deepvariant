@@ -36,6 +36,7 @@
 
 #include "deepvariant/channels/channel.h"
 #include "deepvariant/channels/homopolymer_indel_quality_channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 
 namespace learning {
@@ -49,7 +50,7 @@ HomopolymerDeletionQualityChannel::HomopolymerDeletionQualityChannel(
 void HomopolymerDeletionQualityChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!homopolymer_deletion_quality_vector_.has_value()) {
     homopolymer_deletion_quality_vector_ =

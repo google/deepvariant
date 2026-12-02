@@ -66,8 +66,6 @@ from absl import logging
 
 from deepvariant.labeler import variant_labeler
 from deepvariant.protos import deepvariant_pb2
-from third_party.nucleus.io import fasta
-from third_party.nucleus.util import ranges
 from third_party.nucleus.util import variant_utils
 from third_party.nucleus.util import variantcall_utils
 
@@ -130,11 +128,12 @@ class SoftLabeler(variant_labeler.VariantLabeler):
       ValueError: if vcf_reader is None.
     """
     super().__init__(
-        truth_vcf_reader=truth_vcf_reader, confident_regions=confident_regions
+        truth_vcf_reader=truth_vcf_reader,
+        confident_regions=confident_regions,
+        ref_reader=ref_reader,
     )
     if confident_regions is None:
       raise ValueError('confident_regions cannot be None for SoftLabeler.')
-    self._ref_reader = ref_reader
     self.max_group_size = max_group_size
     self.max_separation = max_separation
     self.max_gt_options_product = max_gt_options_product
@@ -311,39 +310,8 @@ class SoftLabeler(variant_labeler.VariantLabeler):
       elif _has_alt_genotypes(genotype):
         self._metrics.n_inexact_position_matches += 1
 
-  def make_labeler_ref(self, candidates, true_variants, bufsize=20):
-    all_variants = candidates + true_variants
-    contig = all_variants[0].reference_name
-    start = min(x.start for x in all_variants)
-    end = max(x.end for x in all_variants)
-    contig_nbp = self._ref_reader.contig(contig).n_bases
-    region = ranges.make_range(
-        contig, max(start - 1, 0), min(end + bufsize, contig_nbp)
-    )
-    ref_bases = self._ref_reader.query(region)
-    return ReferenceRegion(ref_bases, start=region.start)
 
-
-class ReferenceRegion(fasta.InMemoryFastaReader):
-  """Allows us to get bases from a cached reference interval."""
-
-  # We don't want to worry about the chromosome we are working on for code
-  # clarity, so we create an InMemoryFastaReader that has a single chromosome
-  # named _PLACEHOLDER_CHROM_NAME which allows us to provide a bases(start, end)
-  # function for convenient reading of bases.
-  _PLACEHOLDER_CHROM_NAME = '*'
-
-  def __init__(self, bases, start):
-    super(ReferenceRegion, self).__init__(
-        [(self._PLACEHOLDER_CHROM_NAME, start, bases)]
-    )
-    self.start = start
-    self.end = start + len(bases)
-
-  def bases(self, start, end):
-    return self.query(
-        ranges.make_range(self._PLACEHOLDER_CHROM_NAME, start, end)
-    )
+ReferenceRegion = variant_labeler.ReferenceRegion
 
 
 _CANDIDATE_MARKER = 'candidate'

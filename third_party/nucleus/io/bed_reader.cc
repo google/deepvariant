@@ -40,22 +40,21 @@
 #include <utility>
 #include <vector>
 
-#include "absl/strings/str_cat.h"
-#include "htslib/hts.h"
-#include "htslib/tbx.h"
-#include "htslib/kstring.h"
-
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
+#include "htslib/hts.h"
+#include "htslib/kstring.h"
+#include "htslib/tbx.h"
+#include "third_party/nucleus/core/status.h"
+#include "third_party/nucleus/core/statusor.h"
+#include "third_party/nucleus/io/range_struct.h"
 #include "third_party/nucleus/io/reader_base.h"
 #include "third_party/nucleus/platform/types.h"
 #include "third_party/nucleus/protos/bed.pb.h"
-#include "third_party/nucleus/util/utils.h"
-#include "third_party/nucleus/io/hts_path.h"
-#include "third_party/nucleus/core/status.h"
-#include "third_party/nucleus/core/statusor.h"
 #include "third_party/nucleus/protos/range.pb.h"
+#include "third_party/nucleus/util/utils.h"
 
 namespace {
   bool FileTypeIsIndexable(htsFormat format) {
@@ -246,6 +245,11 @@ BedReader::~BedReader() {
 
 StatusOr<std::shared_ptr<BedIterable>> BedReader::Query(
     const Range& region) {
+  return Query(ProtoToRangeStruct(region));
+}
+
+StatusOr<std::shared_ptr<BedIterable>> BedReader::Query(
+    const RangeStruct& region) {
   fp_ = bed_reader_->GetHtsFile();
   if (fp_ == nullptr)
     return ::nucleus::FailedPrecondition("Cannot Query a closed BedReader.");
@@ -253,10 +257,10 @@ StatusOr<std::shared_ptr<BedIterable>> BedReader::Query(
     return ::nucleus::FailedPrecondition("Cannot query without an index");
   }
 
-  const char* reference_name = region.reference_name().c_str();
-  if (region.start() < 0 || region.start() >= region.end())
+  const char* reference_name = region.reference_name.c_str();
+  if (region.start < 0 || region.start >= region.end)
     return ::nucleus::InvalidArgument(
-        absl::StrCat("Malformed region '", region.ShortDebugString(), "'"));
+        absl::StrCat("Malformed region '", region.ToString(), "'"));
 
   // Get the tid (index of reference_name in our tabix index),
   const int tid = tbx_name2id(idx_, reference_name);
@@ -264,10 +268,10 @@ StatusOr<std::shared_ptr<BedIterable>> BedReader::Query(
   if (tid >= 0) {
     // Note that query is 0-based inclusive on start and exclusive on end,
     // matching exactly the logic of our Range.
-    iter = tbx_itr_queryi(idx_, tid, region.start(), region.end());
+    iter = tbx_itr_queryi(idx_, tid, region.start, region.end);
     if (iter == nullptr) {
       return ::nucleus::NotFound(
-          absl::StrCat("region '", region.ShortDebugString(),
+          absl::StrCat("region '", region.ToString(),
                        "' returned an invalid hts_itr_queryi result"));
     }
   }  // implicit else case:
@@ -276,7 +280,6 @@ StatusOr<std::shared_ptr<BedIterable>> BedReader::Query(
   return StatusOr<std::shared_ptr<BedQueryIterable>>(
       MakeIterable<BedQueryIterable>(this, fp_, idx_, iter));
 }
-
 
 ::nucleus::Status BedReader::Close() {
   if (!bed_reader_) {

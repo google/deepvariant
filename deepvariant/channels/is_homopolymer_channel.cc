@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "deepvariant/channels/channel.h"
+#include "deepvariant/deep_variant_call_struct.h"
 #include "deepvariant/protos/deepvariant.pb.h"
 #include "absl/strings/string_view.h"
 
@@ -55,7 +56,7 @@ IsHomopolymerChannel::IsHomopolymerChannel(
 void IsHomopolymerChannel::FillReadBase(
     std::vector<unsigned char>& data, int col, char read_base, char ref_base,
     int base_quality, const Read& read, int read_index,
-    const DeepVariantCall& dv_call,
+    const DeepVariantCallStruct& dv_call,
     const std::vector<std::string>& alt_alleles) {
   if (!read_is_homopolymer_color_vector_.has_value()) {
     std::vector<std::uint8_t> is_homopolymer = IsHomopolymer(read);
@@ -71,7 +72,7 @@ void IsHomopolymerChannel::FillRefBase(std::vector<unsigned char>& ref_data,
                                        const std::string& ref_bases) {
   if (!ref_is_homopolymer_color_vector_.has_value()) {
     Read refRead;
-    refRead.set_aligned_sequence(ref_bases);
+    refRead.aligned_sequence = ref_bases;
     std::vector<std::uint8_t> is_homopolymer = IsHomopolymer(refRead);
     ref_is_homopolymer_color_vector_ = std::optional<std::vector<std::uint8_t>>{
         ScaleColorVector(is_homopolymer, kMaxIsHomopolymer)};
@@ -84,8 +85,8 @@ std::vector<std::uint8_t> IsHomopolymerChannel::IsHomopolymer(
   // Generates a vector indicating homopolymers of 3 or more.
   // ATCGGGAG
   // 00011100
-  std::vector<std::uint8_t> homopolymer(read.aligned_sequence().size(), 0);
-  absl::string_view seq = read.aligned_sequence();
+  std::vector<std::uint8_t> homopolymer(read.aligned_sequence.size(), 0);
+  absl::string_view seq = read.aligned_sequence;
   for (int i = 2; i < seq.size(); i++) {
     if (seq[i] == seq[i - 1] && seq[i - 1] == seq[i - 2]) {
       homopolymer[i] = 1;
