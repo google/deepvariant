@@ -261,3 +261,6 @@ This is not an official Google product.
 NOTE: the content of this research code repository (i) is not intended to be a
 medical device; and (ii) is not intended for clinical use of any kind, including
 but not limited to diagnosis or prognosis.
+## Related MCP resources
+
+- [NCBI ClinVar Genetics MCP](https://mcpstamp.com/free-servers/ncbi-clinvar-genetics-mcp/) provides zero-key lookups of human genetic variant clinical significance and review status from NCBI ClinVar for MCP clients.
